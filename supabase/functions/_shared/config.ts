@@ -94,7 +94,8 @@ export function getEdgeConfig(): EdgeEnvConfig {
   const paystackSecretKey = env("PAYSTACK_SECRET_KEY");
   const paystackPublicKey = env("PAYSTACK_PUBLIC_KEY");
   const paystackWebhookSecret = env("PAYSTACK_WEBHOOK_SECRET") || paystackSecretKey;
-  const paystackConfigured = Boolean(paystackSecretKey);
+  const paystackExplicitlyDisabled = env("PAYSTACK_ENABLED").toLowerCase() === "false";
+  const paystackConfigured = !paystackExplicitlyDisabled && Boolean(paystackSecretKey);
   const paystackMode = !paystackConfigured
     ? "unconfigured"
     : paystackSecretKey.startsWith("sk_live_")
