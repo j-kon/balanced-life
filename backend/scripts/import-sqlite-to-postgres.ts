@@ -254,16 +254,16 @@ function generateMigrationSql(db: Database.Database): {
     `UPDATE public.password_reset_codes SET status = 'invalidated', invalidated_at = '${new Date().toISOString()}' WHERE status IN ('active', 'verified');`,
   );
   lines.push(
-    `UPDATE public.email_queue SET status = 'cancelled', locked_until = NULL, last_error = 'Cancelled during migration to prevent historical redelivery', updated_at = '${new Date().toISOString()}' WHERE status IN ('pending', 'retrying', 'sending');`,
+    `UPDATE public.email_queue SET status = 'cancelled', locked_until = NULL, last_error = 'Cancelled during migration to prevent historical redelivery', updated_at = '${new Date().toISOString()}' WHERE status IN ('pending', 'processing', 'retrying');`,
   );
   lines.push(
-    `UPDATE public.email_campaigns SET status = 'paused', pause_reason = 'Paused during migration', updated_at = '${new Date().toISOString()}' WHERE status IN ('queued', 'scheduled', 'sending');`,
+    `UPDATE public.email_campaigns SET status = 'paused', pause_reason = 'Paused during migration', updated_at = '${new Date().toISOString()}' WHERE status IN ('scheduled', 'queued', 'enqueueing', 'sending');`,
   );
   lines.push(
-    `UPDATE public.notification_events SET push_status = 'skipped', locked_until = NULL WHERE push_status IN ('pending', 'retrying', 'sending');`,
+    `UPDATE public.notification_events SET push_status = 'skipped', locked_until = NULL WHERE push_status IN ('pending', 'processing');`,
   );
   lines.push(
-    `UPDATE public.admin_notification_campaigns SET status = 'cancelled', updated_at = '${new Date().toISOString()}' WHERE status IN ('queued', 'scheduled', 'sending');`,
+    `UPDATE public.admin_notification_campaigns SET status = 'cancelled', updated_at = '${new Date().toISOString()}' WHERE status IN ('scheduled', 'queued', 'enqueueing');`,
   );
 
   lines.push("\n-- Reset all PostgreSQL identity sequences");

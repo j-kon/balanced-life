@@ -57,7 +57,7 @@ export function registerAdminRoutes(router: EdgeRouter, sql: SqlClient) {
       getEmailQuotaSnapshot(sql, ctx.config),
       sql`
         SELECT
-          COUNT(*) FILTER (WHERE status IN ('pending', 'retrying', 'sending'))::int AS queued,
+          COUNT(*) FILTER (WHERE status IN ('pending', 'retrying', 'processing'))::int AS queued,
           COUNT(*) FILTER (WHERE status = 'sent')::int AS sent,
           COUNT(*) FILTER (WHERE status = 'failed')::int AS failed
         FROM public.email_queue
@@ -208,7 +208,7 @@ export function registerAdminRoutes(router: EdgeRouter, sql: SqlClient) {
         granted_by_admin_id, grant_reason, granted_at, updated_at
       ) VALUES (
         ${userId}, 2027, 'complimentary', 'edition_2027',
-        ${win.startsAt > nowIso ? "scheduled" : "active"},
+        'active',
         ${win.startsAt}, ${win.expiresAt}, ${data.months}, 0,
         false, false, ${admin.id}, ${data.reason}, ${nowIso}, ${nowIso}
       )

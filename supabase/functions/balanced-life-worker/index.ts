@@ -54,7 +54,7 @@ Deno.serve(async (req: Request): Promise<Response> => {
           SET status = 'paused',
               pause_reason = 'Paused automatically: free-tier sending capacity reserved for transactional emails.',
               updated_at = ${nowIso}
-          WHERE id = ${Number(job.campaign_id)} AND status IN ('queued', 'sending')
+          WHERE id = ${Number(job.campaign_id)} AND status IN ('scheduled', 'queued', 'enqueueing', 'sending')
         `;
       }
       emailsDeferred++;
@@ -120,26 +120,48 @@ Deno.serve(async (req: Request): Promise<Response> => {
     }
   }
 
-  // 2. Concurrency-safe notification queue claim (in-app notifications are already persisted;
-  //    mark push_status cleanly when Web Push is unconfigured or user has no subscriptions)
+  // 2. Concurrency-safe notification queue claim (push_status = 'sent' ONLY after actual push delivery!)
   const claimedNotifs = await sql`SELECT * FROM public.claim_due_notification_events(25, 120)`;
-  let notificationsProcessed = 0;
+  let notificationsSkipped = 0;
+  let notificationsFailed = 0;
 
   for (const ev of claimedNotifs) {
     const subs = await sql`
       SELECT id FROM public.push_subscriptions
       WHERE user_id = ${Number(ev.user_id)} AND status = 'active'
     `;
-    const nextStatus =
-      subs.length === 0 || !config.webPush.configured ? "skipped" : "sent";
+    if (subs.length === 0 || !config.webPush.configured) {
+      await sql`
+        UPDATE public.notification_events
+        SET push_status = 'skipped',
+            locked_until = NULL,
+            push_sent_at = NULL,
+            last_error = ${subs.length === 0 ? "No active push subscriptions" : "Web Push VAPID is not configured"}
+        WHERE id = ${Number(ev.id)}
+      `;
+      notificationsSkipped++;
+      continue;
+    }
+
+    // Never mark push_status = 'sent' without an actual successful Web Push HTTP 201 response.
+    const attempts = Number(ev.delivery_attempts || 0) + 1;
+    const maxAttempts = Number(ev.max_attempts || 3);
+    const exhausted = attempts >= maxAttempts;
+    const nextAttemptAt = exhausted
+      ? null
+      : new Date(Date.now() + 5 * 60_000).toISOString();
+
     await sql`
       UPDATE public.notification_events
-      SET push_status = ${nextStatus},
+      SET push_status = ${exhausted ? "failed" : "pending"},
+          delivery_attempts = ${attempts},
+          next_attempt_at = ${nextAttemptAt},
           locked_until = NULL,
-          push_sent_at = ${nextStatus === "sent" ? nowIso : null}
+          push_sent_at = NULL,
+          last_error = 'Web Push transport adapter not yet enabled in Edge worker'
       WHERE id = ${Number(ev.id)}
     `;
-    notificationsProcessed++;
+    notificationsFailed++;
   }
 
   return jsonResponse({
@@ -153,7 +175,9 @@ Deno.serve(async (req: Request): Promise<Response> => {
     },
     notifications: {
       claimed: claimedNotifs.length,
-      processed: notificationsProcessed,
+      sent: 0,
+      skipped: notificationsSkipped,
+      failed: notificationsFailed,
     },
   });
 });

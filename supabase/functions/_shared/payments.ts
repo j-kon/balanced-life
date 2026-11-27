@@ -208,7 +208,7 @@ export async function settleDigitalPurchaseTransactionally(
         UPDATE public.digital_entitlements
         SET expires_at = ${expiresAt},
             purchase_id = ${Number(purchase.id)},
-            status = ${startsAt > nowIso ? "scheduled" : "active"},
+            status = 'active',
             renewal_count = renewal_count + 1,
             updated_at = ${nowIso}
         WHERE id = ${Number(currentEnt.id)}
@@ -225,7 +225,7 @@ export async function settleDigitalPurchaseTransactionally(
           legacy_persistent, legacy_review_required, grant_reason, granted_at, updated_at
         ) VALUES (
           ${userId}, ${Number(purchase.id)}, 2027, 'paid', 'edition_2027',
-          ${startsAt > nowIso ? "scheduled" : "active"},
+          'active',
           ${startsAt}, ${expiresAt}, ${durationMonths}, 0,
           false, false, '', ${nowIso}, ${nowIso}
         )

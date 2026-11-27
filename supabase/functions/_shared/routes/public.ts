@@ -373,7 +373,7 @@ export function registerPublicRoutes(router: EdgeRouter, sql: SqlClient) {
       throw new HttpError(403, "Order access verification is required.");
     }
 
-    if (order.final_total_kobo === null || order.delivery_quote_status !== "approved") {
+    if (order.final_total_kobo === null || order.delivery_quote_status !== "customer_approved") {
       throw new HttpError(400, "Delivery quotation must be approved before payment.");
     }
 

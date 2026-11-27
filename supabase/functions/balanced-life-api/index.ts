@@ -27,14 +27,34 @@ let initializedRouter: EdgeRouter | null = null;
 // Per-isolate sliding-window rate limiter (400 req/min general, 30 req/min auth endpoints)
 const rateBuckets = new Map<string, { count: number; resetAt: number }>();
 
-function enforceRateLimit(ip: string, pathname: string): void {
+async function enforceRateLimit(
+  sql: ReturnType<typeof getSql>,
+  ip: string,
+  method: string,
+  pathname: string,
+): Promise<void> {
+  const isSensitiveAuth =
+    method === "POST" &&
+    (pathname.startsWith("/api/v1/auth/") ||
+      pathname.startsWith("/api/v1/admin/auth/"));
+
+  if (isSensitiveAuth) {
+    // Persistent, concurrency-safe PostgreSQL rate limiting across all Edge isolates
+    const bucketKey = `auth:${pathname}:${ip || "unknown"}`;
+    const [row] = await sql`SELECT * FROM public.consume_auth_rate_limit(${bucketKey}, 20, 60)`;
+    if (row && row.allowed === false) {
+      throw new HttpError(
+        429,
+        `Too many authentication attempts. Please wait ${Number(row.retry_after_seconds || 60)} seconds and try again.`,
+      );
+    }
+    return;
+  }
+
   const now = Date.now();
-  const isAuthPath =
-    pathname.startsWith("/api/v1/auth/") ||
-    pathname.startsWith("/api/v1/admin/auth/");
-  const limit = isAuthPath ? 30 : 400;
+  const limit = 400;
   const windowMs = 60_000;
-  const bucketKey = `${isAuthPath ? "auth" : "api"}:${ip || "unknown"}`;
+  const bucketKey = `api:${ip || "unknown"}`;
 
   const existing = rateBuckets.get(bucketKey);
   if (!existing || existing.resetAt <= now) {
@@ -135,7 +155,7 @@ Deno.serve(async (req: Request): Promise<Response> => {
       req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ||
       req.headers.get("cf-connecting-ip") ||
       "";
-    enforceRateLimit(ip, pathname);
+    await enforceRateLimit(sql, ip, method, pathname);
     const userAgent = req.headers.get("user-agent") || "";
 
     let user = null;
