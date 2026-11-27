@@ -15,6 +15,7 @@
     "db:migrate": "npm run db:migrate -w backend",
     "db:backup": "npm run db:backup -w backend --",
     "db:restore-verify": "npm run db:restore-verify -w backend --",
+    "db:import-postgres": "npm run db:import-postgres -w backend --",
     "admin:create": "npm run admin:create -w backend --",
     "import:manuscript": "npm run import:manuscript -w backend --",
     "notifications:run": "npm run notifications:run -w backend --",

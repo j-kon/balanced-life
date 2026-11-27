@@ -1,0 +1,367 @@
+import { z } from "zod";
+import type { SqlClient } from "../db.ts";
+import { EdgeRouter, HttpError } from "../http.ts";
+import {
+  buildOtpAuthUri,
+  decryptMfaSecret,
+  encryptMfaSecret,
+  generateRecoveryCodes,
+  generateTotpSecret,
+  hashPassword,
+  hashRecoveryCode,
+  tokenHash,
+  verifyPassword,
+  verifyTotpCode,
+} from "../crypto.ts";
+import {
+  ADMIN_SESSION_COOKIE,
+  assertStrongAdminPassword,
+  clearAdminCookie,
+  establishAdminSession,
+  logAdminAudit,
+  requireAdmin,
+  requireAdminSessionPendingOk,
+  toPublicAdmin,
+} from "../auth.ts";
+import { requestPasswordResetCode, verifyPasswordResetCode } from "../email.ts";
+
+export function registerAdminAuthRoutes(router: EdgeRouter, sql: SqlClient) {
+  router.get("/api/v1/admin/auth/me", async (ctx) => {
+    if (!ctx.admin) {
+      return {
+        admin: null,
+        mfaEnrollmentRequired: false,
+        mfaChallengeRequired: false,
+        unusedRecoveryCodesCount: 0,
+        idleTimeoutMinutes: ctx.config.adminSessionIdleMinutes,
+      };
+    }
+    const [rc] = await sql`
+      SELECT COUNT(*)::int AS n FROM public.admin_mfa_recovery_codes
+      WHERE admin_id = ${ctx.admin.id} AND used_at IS NULL
+    `;
+    return {
+      admin: ctx.admin,
+      mfaEnrollmentRequired: !ctx.admin.mfaEnabled,
+      mfaChallengeRequired: ctx.admin.mfaEnabled && !ctx.admin.mfaVerified,
+      unusedRecoveryCodesCount: Number(rc?.n || 0),
+      idleTimeoutMinutes: ctx.config.adminSessionIdleMinutes,
+    };
+  });
+
+  router.post("/api/v1/admin/auth/login", async (ctx) => {
+    const data = z
+      .object({
+        email: z.email().max(254).transform((v) => v.toLowerCase()),
+        password: z.string().min(1).max(128),
+      })
+      .parse(ctx.body);
+
+    const rows = await sql`
+      SELECT * FROM public.admin_users WHERE email = ${data.email} LIMIT 1
+    `;
+    const adminRow = rows[0];
+    if (!adminRow) {
+      throw new HttpError(401, "Invalid administrator email or password.");
+    }
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    if (adminRow.locked_until && String(adminRow.locked_until) > nowIso) {
+      throw new HttpError(
+        429,
+        "Administrator account is temporarily locked due to repeated failed attempts.",
+      );
+    }
+
+    const valid = await verifyPassword(data.password, String(adminRow.password_hash));
+    if (!valid) {
+      const nextAttempts = Number(adminRow.failed_login_attempts || 0) + 1;
+      const lockedUntil =
+        nextAttempts >= 5 ? new Date(nowMs + 15 * 60_000).toISOString() : null;
+      await sql`
+        UPDATE public.admin_users
+        SET failed_login_attempts = ${nextAttempts},
+            locked_until = ${lockedUntil},
+            updated_at = ${nowIso}
+        WHERE id = ${Number(adminRow.id)}
+      `;
+      throw new HttpError(401, "Invalid administrator email or password.");
+    }
+
+    await sql`
+      UPDATE public.admin_users
+      SET failed_login_attempts = 0, locked_until = NULL, updated_at = ${nowIso}
+      WHERE id = ${Number(adminRow.id)}
+    `;
+
+    const publicAdmin = await establishAdminSession(sql, adminRow, ctx, false);
+    const nextStep = publicAdmin.mfaEnabled ? "verify_mfa" : "enroll_mfa";
+    return { admin: publicAdmin, nextStep };
+  });
+
+  router.post("/api/v1/admin/auth/mfa/enroll", async (ctx) => {
+    const admin = requireAdminSessionPendingOk(ctx);
+    const secret = generateTotpSecret();
+    const encrypted = encryptMfaSecret(
+      secret,
+      ctx.config.adminMfaEncryptionKey,
+      ctx.config.isProduction,
+    );
+    await sql`
+      UPDATE public.admin_users
+      SET mfa_pending_secret_enc = ${encrypted}, updated_at = ${new Date().toISOString()}
+      WHERE id = ${admin.id}
+    `;
+    return {
+      manualEntryKey: secret,
+      otpauthUri: buildOtpAuthUri({ secret, email: admin.email }),
+    };
+  });
+
+  router.post("/api/v1/admin/auth/mfa/confirm", async (ctx) => {
+    const admin = requireAdminSessionPendingOk(ctx);
+    const { code } = z.object({ code: z.string().trim().min(6).max(12) }).parse(ctx.body);
+    const [row] = await sql`SELECT * FROM public.admin_users WHERE id = ${admin.id} LIMIT 1`;
+    if (!row || !row.mfa_pending_secret_enc) {
+      throw new HttpError(400, "No pending MFA enrollment found.");
+    }
+    const secret = decryptMfaSecret(
+      String(row.mfa_pending_secret_enc),
+      ctx.config.adminMfaEncryptionKey,
+      ctx.config.isProduction,
+    );
+    if (!verifyTotpCode(secret, code)) {
+      throw new HttpError(400, "Invalid authenticator code.");
+    }
+
+    const recoveryCodes = generateRecoveryCodes(8);
+    const nowIso = new Date().toISOString();
+    const updatedRow = await sql.begin(async (tx) => {
+      const [u] = await tx`
+        UPDATE public.admin_users
+        SET mfa_enabled = true,
+            mfa_secret_enc = mfa_pending_secret_enc,
+            mfa_pending_secret_enc = NULL,
+            mfa_verified_at = ${nowIso},
+            updated_at = ${nowIso}
+        WHERE id = ${admin.id}
+        RETURNING *
+      `;
+      await tx`DELETE FROM public.admin_mfa_recovery_codes WHERE admin_id = ${admin.id}`;
+      for (const rc of recoveryCodes) {
+        await tx`
+          INSERT INTO public.admin_mfa_recovery_codes (admin_id, code_hash, created_at)
+          VALUES (${admin.id}, ${hashRecoveryCode(rc)}, ${nowIso})
+        `;
+      }
+      if (ctx.adminSessionTokenHash) {
+        await tx`
+          UPDATE public.admin_sessions
+          SET mfa_verified = true, last_activity_at = ${nowIso}
+          WHERE token_hash = ${ctx.adminSessionTokenHash}
+        `;
+      }
+      return u;
+    });
+
+    await logAdminAudit(sql, admin, "Completed MFA enrollment", "admin_user", admin.id);
+    return { admin: toPublicAdmin(updatedRow, true), recoveryCodes };
+  });
+
+  router.post("/api/v1/admin/auth/mfa/verify", async (ctx) => {
+    const admin = requireAdminSessionPendingOk(ctx);
+    const { code } = z.object({ code: z.string().trim().min(6).max(12) }).parse(ctx.body);
+    const [row] = await sql`SELECT * FROM public.admin_users WHERE id = ${admin.id} LIMIT 1`;
+    if (!row || !row.mfa_enabled || !row.mfa_secret_enc) {
+      throw new HttpError(400, "MFA is not enrolled on this administrator account.");
+    }
+    const secret = decryptMfaSecret(
+      String(row.mfa_secret_enc),
+      ctx.config.adminMfaEncryptionKey,
+      ctx.config.isProduction,
+    );
+    if (!verifyTotpCode(secret, code)) {
+      throw new HttpError(401, "Invalid authenticator code.");
+    }
+    const nowIso = new Date().toISOString();
+    if (ctx.adminSessionTokenHash) {
+      await sql`
+        UPDATE public.admin_sessions
+        SET mfa_verified = true, last_activity_at = ${nowIso}
+        WHERE token_hash = ${ctx.adminSessionTokenHash}
+      `;
+    }
+    return { admin: toPublicAdmin(row, true) };
+  });
+
+  router.post("/api/v1/admin/auth/mfa/recover", async (ctx) => {
+    const admin = requireAdminSessionPendingOk(ctx);
+    const { recoveryCode } = z.object({ recoveryCode: z.string().trim().min(6).max(64) }).parse(ctx.body);
+    const codeHash = hashRecoveryCode(recoveryCode);
+    const nowIso = new Date().toISOString();
+
+    const updated = await sql.begin(async (tx) => {
+      const codes = await tx`
+        SELECT id FROM public.admin_mfa_recovery_codes
+        WHERE admin_id = ${admin.id} AND code_hash = ${codeHash} AND used_at IS NULL
+        LIMIT 1 FOR UPDATE
+      `;
+      if (codes.length === 0) {
+        throw new HttpError(401, "Invalid or already used recovery code.");
+      }
+      await tx`
+        UPDATE public.admin_mfa_recovery_codes
+        SET used_at = ${nowIso}
+        WHERE id = ${Number(codes[0].id)}
+      `;
+      if (ctx.adminSessionTokenHash) {
+        await tx`
+          UPDATE public.admin_sessions
+          SET mfa_verified = true, last_activity_at = ${nowIso}
+          WHERE token_hash = ${ctx.adminSessionTokenHash}
+        `;
+      }
+      const [row] = await tx`SELECT * FROM public.admin_users WHERE id = ${admin.id} LIMIT 1`;
+      return row;
+    });
+
+    await logAdminAudit(sql, admin, "Verified admin session using MFA recovery code", "admin_user", admin.id);
+    return { admin: toPublicAdmin(updated, true) };
+  });
+
+  router.post("/api/v1/admin/auth/logout", async (ctx) => {
+    const token = ctx.cookies[ADMIN_SESSION_COOKIE];
+    if (token) {
+      await sql`DELETE FROM public.admin_sessions WHERE token_hash = ${tokenHash(token)}`;
+    }
+    clearAdminCookie(ctx);
+    return { ok: true };
+  });
+
+  router.post("/api/v1/admin/auth/logout-all", async (ctx) => {
+    const admin = requireAdmin(ctx);
+    await sql`DELETE FROM public.admin_sessions WHERE admin_id = ${admin.id}`;
+    clearAdminCookie(ctx);
+    await logAdminAudit(sql, admin, "Signed out all administrator sessions", "admin_user", admin.id);
+    return { ok: true };
+  });
+
+  router.get("/api/v1/admin/auth/sessions", async (ctx) => {
+    const admin = requireAdmin(ctx);
+    const sessions = await sql`
+      SELECT token_hash, mfa_verified AS "mfaVerified", ip_address AS "ipAddress",
+             user_agent AS "userAgent", last_activity_at AS "lastActivityAt",
+             expires_at AS "expiresAt", created_at AS "createdAt"
+      FROM public.admin_sessions
+      WHERE admin_id = ${admin.id} AND expires_at > ${new Date().toISOString()}
+      ORDER BY last_activity_at DESC
+    `;
+    return {
+      sessions: sessions.map((s) => ({
+        current: s.token_hash === ctx.adminSessionTokenHash,
+        mfaVerified: Boolean(s.mfaVerified),
+        ipAddress: String(s.ipAddress || ""),
+        userAgent: String(s.userAgent || ""),
+        lastActivityAt: String(s.lastActivityAt),
+        expiresAt: String(s.expiresAt),
+        createdAt: String(s.createdAt),
+      })),
+    };
+  });
+
+  router.post("/api/v1/admin/auth/forgot-password", async (ctx) => {
+    const { email } = z
+      .object({ email: z.email().max(254).transform((v) => v.toLowerCase()) })
+      .parse(ctx.body);
+    return await requestPasswordResetCode(sql, ctx.config, {
+      actorType: "admin",
+      email,
+      ip: ctx.ip,
+    });
+  });
+
+  router.post("/api/v1/admin/auth/verify-reset-code", async (ctx) => {
+    const data = z
+      .object({
+        email: z.email().max(254).transform((v) => v.toLowerCase()),
+        code: z.string().trim().transform((v) => v.replace(/\D/g, "")).refine((v) => /^\d{6}$/.test(v)),
+      })
+      .parse(ctx.body);
+    return await verifyPasswordResetCode(sql, ctx.config, {
+      actorType: "admin",
+      email: data.email,
+      code: data.code,
+    });
+  });
+
+  router.post("/api/v1/admin/auth/reset-password", async (ctx) => {
+    const data = z
+      .object({
+        email: z.email().max(254).transform((v) => v.toLowerCase()),
+        resetProofToken: z.string().trim().min(32).max(256),
+        password: z.string().min(12).max(128),
+      })
+      .parse(ctx.body);
+    assertStrongAdminPassword(data.password);
+
+    const nowIso = new Date().toISOString();
+    const newHash = await hashPassword(data.password);
+
+    await sql.begin(async (tx) => {
+      const rows = await tx`
+        SELECT * FROM public.password_reset_codes
+        WHERE actor_type = 'admin'
+          AND email = ${data.email}
+          AND status = 'verified'
+          AND proof_token_hash = ${tokenHash(data.resetProofToken)}
+        ORDER BY id DESC LIMIT 1 FOR UPDATE
+      `;
+      const row = rows[0];
+      if (!row || !row.admin_id || String(row.expires_at) <= nowIso) {
+        throw new HttpError(400, "Admin reset verification has expired.");
+      }
+      await tx`
+        UPDATE public.admin_users
+        SET password_hash = ${newHash}, failed_login_attempts = 0, locked_until = NULL, updated_at = ${nowIso}
+        WHERE id = ${Number(row.admin_id)}
+      `;
+      // Revoke ALL admin sessions; MFA remains mandatory on next login!
+      await tx`DELETE FROM public.admin_sessions WHERE admin_id = ${Number(row.admin_id)}`;
+      await tx`
+        UPDATE public.password_reset_codes
+        SET status = 'used', used_at = ${nowIso}
+        WHERE id = ${Number(row.id)}
+      `;
+    });
+
+    clearAdminCookie(ctx);
+    return {
+      ok: true,
+      message: "Administrator password updated. Sign in with your new password and authenticator MFA.",
+    };
+  });
+
+  router.post("/api/v1/admin/auth/change-password", async (ctx) => {
+    const admin = requireAdmin(ctx);
+    const data = z
+      .object({
+        currentPassword: z.string().min(1).max(128),
+        newPassword: z.string().min(12).max(128),
+      })
+      .parse(ctx.body);
+    assertStrongAdminPassword(data.newPassword);
+    const [row] = await sql`SELECT password_hash FROM public.admin_users WHERE id = ${admin.id} LIMIT 1`;
+    if (!row || !(await verifyPassword(data.currentPassword, String(row.password_hash)))) {
+      throw new HttpError(400, "Current password is incorrect.");
+    }
+    const newHash = await hashPassword(data.newPassword);
+    await sql`
+      UPDATE public.admin_users
+      SET password_hash = ${newHash}, updated_at = ${new Date().toISOString()}
+      WHERE id = ${admin.id}
+    `;
+    await logAdminAudit(sql, admin, "Changed administrator password", "admin_user", admin.id);
+    return { ok: true };
+  });
+}
+

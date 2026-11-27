@@ -763,12 +763,25 @@ export function DevotionalsPage({
           <button
             type="button"
             className="button outline small"
-            onClick={() => {
+            onClick={async () => {
               setCalendarMonth(2);
               if (feb13) {
-                openEntryPreview(feb13.id);
+                await openEntryPreview(feb13.id);
               } else {
                 setEntrySearch("2027-02-13");
+                try {
+                  const res = await api<{ items: Entry[] }>(
+                    "/admin/devotionals?search=2027-02-13",
+                  );
+                  const match = res.items.find(
+                    (item) => item.date === "2027-02-13",
+                  );
+                  if (match) {
+                    await openEntryPreview(match.id);
+                  }
+                } catch {
+                  // search fallback already applied
+                }
               }
             }}
           >
