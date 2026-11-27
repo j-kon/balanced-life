@@ -19,8 +19,10 @@ import {
   type EmailTemplateId,
 } from "../email.ts";
 import { computeEntitlementWindow } from "../access.ts";
+import { registerAdminExtendedRoutes } from "./adminExtended.ts";
 
 export function registerAdminRoutes(router: EdgeRouter, sql: SqlClient) {
+  registerAdminExtendedRoutes(router, sql);
   router.get("/api/v1/admin/overview", async (ctx) => {
     requireAdminPermission(ctx, "overview.read");
     const [

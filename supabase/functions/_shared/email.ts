@@ -257,7 +257,7 @@ export async function getEmailQuotaSnapshot(sql: SqlClient, config: EdgeEnvConfi
 
 export async function sendViaProvider(
   config: EdgeEnvConfig,
-  msg: { to: string; subject: string; html: string; text: string },
+  msg: { to: string; subject: string; html: string; text: string; idempotencyKey?: string },
 ): Promise<{ ok: boolean; providerMessageId: string; error?: string }> {
   if (!config.email.configured) {
     return {
@@ -281,12 +281,16 @@ export async function sendViaProvider(
     return { ok: true, providerMessageId: `capture_${newToken(8)}` };
   }
   if (config.email.provider === "resend") {
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${config.email.apiKey}`,
+      "Content-Type": "application/json",
+    };
+    if (msg.idempotencyKey) {
+      headers["Idempotency-Key"] = msg.idempotencyKey.slice(0, 256);
+    }
     const res = await fetch("https://api.resend.com/emails", {
       method: "POST",
-      headers: {
-        Authorization: `Bearer ${config.email.apiKey}`,
-        "Content-Type": "application/json",
-      },
+      headers,
       body: JSON.stringify({
         from: `${config.email.fromName} <${config.email.from}>`,
         to: [msg.to],
@@ -314,6 +318,33 @@ export async function sendViaProvider(
     providerMessageId: "",
     error: `Unsupported email provider: ${config.email.provider}`,
   };
+}
+
+export function createUnsubscribeToken(
+  config: EdgeEnvConfig,
+  userId: number,
+  scope = "all_optional",
+): string {
+  const secret = config.security.unsubscribeHmacKey || "balanced-life-unsub-hmac";
+  const payload = `${userId}:${scope}`;
+  const sig = hmacHex("sha256", secret, payload).slice(0, 32);
+  return `${payload}:${sig}`;
+}
+
+export function verifyUnsubscribeToken(
+  config: EdgeEnvConfig,
+  token: string,
+): { userId: number; scope: string } | null {
+  const parts = token.trim().split(":");
+  if (parts.length !== 3) return null;
+  const userId = Number(parts[0]);
+  const scope = parts[1];
+  const sig = parts[2];
+  if (!Number.isInteger(userId) || userId <= 0 || !scope || !sig) return null;
+  const secret = config.security.unsubscribeHmacKey || "balanced-life-unsub-hmac";
+  const expected = hmacHex("sha256", secret, `${userId}:${scope}`).slice(0, 32);
+  if (!safeEqualStrings(expected, sig)) return null;
+  return { userId, scope };
 }
 
 export async function enqueueEmail(

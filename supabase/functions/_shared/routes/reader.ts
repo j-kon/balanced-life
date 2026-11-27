@@ -212,6 +212,141 @@ export function registerReaderRoutes(router: EdgeRouter, sql: SqlClient) {
     );
   });
 
+  router.post("/api/v1/subscriptions/checkout", () => {
+    throw new HttpError(
+      410,
+      "Recurring subscription checkout has been retired. Use the one-time 12-month Digital Edition purchase (₦3,500) instead.",
+    );
+  });
+
+  router.post("/api/v1/subscriptions/verify", () => {
+    throw new HttpError(
+      410,
+      "Recurring subscription verification has been retired. Use /api/v1/digital-purchases/verify instead.",
+    );
+  });
+
+  router.get("/api/v1/me/subscription", async (ctx) => {
+    const user = requireUser(ctx);
+    const [access, subRows, paymentRows] = await Promise.all([
+      getReaderAccessSummary(sql, user.id),
+      sql`SELECT * FROM public.subscriptions WHERE user_id = ${user.id} ORDER BY id DESC LIMIT 1`,
+      sql`SELECT * FROM public.payments WHERE user_id = ${user.id} ORDER BY id DESC LIMIT 20`,
+    ]);
+    return {
+      access,
+      subscription: subRows[0] || null,
+      payments: paymentRows,
+      autoRenewalSupported: false,
+    };
+  });
+
+  router.patch("/api/v1/me/subscription", async (ctx) => {
+    const user = requireUser(ctx);
+    const data = z.object({
+      renewalMode: z.enum(["manual", "automatic"]).optional(),
+      cancelAtPeriodEnd: z.boolean().optional(),
+    }).parse(ctx.body || {});
+    if (data.renewalMode === "automatic") {
+      throw new HttpError(400, "Automatic recurring charges are not enabled. Renewal is manual only.");
+    }
+    const nowIso = new Date().toISOString();
+    const [updated] = await sql`
+      UPDATE public.subscriptions
+      SET renewal_mode = 'manual',
+          cancel_at_period_end = COALESCE(${data.cancelAtPeriodEnd ?? null}, cancel_at_period_end),
+          updated_at = ${nowIso}
+      WHERE user_id = ${user.id}
+      RETURNING *
+    `;
+    return { subscription: updated || null };
+  });
+
+  // Canonical digital-purchases routes (matching original Fastify paths)
+  router.post("/api/v1/digital-purchases/checkout", async (ctx) => {
+    const user = requireUser(ctx);
+    const data = z.object({
+      paymentMethod: z.enum(["paystack", "bank_transfer"]).default("paystack"),
+      currency: z.enum(["NGN", "USD", "GBP"]).default("NGN"),
+      transferReference: z.string().trim().max(120).default(""),
+      payerNote: z.string().trim().max(1000).default(""),
+    }).parse(ctx.body || {});
+    const settings = await getAppSettings(sql);
+    const nowIso = new Date().toISOString();
+    const reference = `BLD_${user.id}_${newToken(6)}`;
+
+    if (data.paymentMethod === "bank_transfer") {
+      if (!settings.bankTransferEnabled) {
+        throw new HttpError(400, "Bank transfer is currently disabled.");
+      }
+      const [purchase] = await sql`
+        INSERT INTO public.digital_purchases (
+          user_id, product_code, product_name, amount_kobo, currency,
+          payment_method, reference, transfer_reference, payer_note,
+          status, duration_months, is_renewal, created_at, updated_at
+        ) VALUES (
+          ${user.id}, 'digital_2027', 'The Balanced Life Devotional — 2027 Digital Edition',
+          ${settings.digitalEditionPriceKobo}, ${data.currency},
+          'bank_transfer', ${reference}, ${data.transferReference}, ${data.payerNote},
+          ${data.transferReference ? "verifying_transfer" : "pending"},
+          ${settings.digitalAccessDurationMonths}, false, ${nowIso}, ${nowIso}
+        )
+        RETURNING *
+      `;
+      return { purchase, reference };
+    }
+
+    const init = await initializePaystackTransaction(ctx.config, {
+      email: user.email,
+      amountKobo: settings.digitalEditionPriceKobo,
+      reference,
+      callbackUrl: `${ctx.config.appOrigin}/online-access?reference=${encodeURIComponent(reference)}`,
+      metadata: { kind: "digital_2027", userId: user.id },
+    });
+
+    const [purchase] = await sql`
+      INSERT INTO public.digital_purchases (
+        user_id, product_code, product_name, amount_kobo, currency,
+        payment_method, reference, authorization_url, status,
+        duration_months, is_renewal, created_at, updated_at
+      ) VALUES (
+        ${user.id}, 'digital_2027', 'The Balanced Life Devotional — 2027 Digital Edition',
+        ${settings.digitalEditionPriceKobo}, 'NGN',
+        'paystack', ${init.reference}, ${init.authorizationUrl}, 'pending',
+        ${settings.digitalAccessDurationMonths}, false, ${nowIso}, ${nowIso}
+      )
+      RETURNING *
+    `;
+    return { purchase, reference: init.reference, authorizationUrl: init.authorizationUrl };
+  });
+
+  router.post("/api/v1/digital-purchases/verify", async (ctx) => {
+    requireUser(ctx);
+    const { reference } = z.object({ reference: z.string().trim().min(6).max(120) }).parse(ctx.body);
+    return await settleDigitalPurchaseTransactionally(sql, reference, await verifyPaystackTransaction(ctx.config, reference));
+  });
+
+  router.post("/api/v1/digital-purchases/:id/transfer-proof", async (ctx) => {
+    const user = requireUser(ctx);
+    const id = z.coerce.number().int().positive().parse(ctx.params.id);
+    const data = z.object({
+      transferReference: z.string().trim().min(3).max(120),
+      payerNote: z.string().trim().max(1000).default(""),
+    }).parse(ctx.body);
+    const nowIso = new Date().toISOString();
+    const [updated] = await sql`
+      UPDATE public.digital_purchases
+      SET transfer_reference = ${data.transferReference},
+          payer_note = ${data.payerNote},
+          status = 'verifying_transfer',
+          updated_at = ${nowIso}
+      WHERE id = ${id} AND user_id = ${user.id} AND payment_method = 'bank_transfer'
+      RETURNING *
+    `;
+    if (!updated) throw new HttpError(404, "Bank transfer purchase not found.");
+    return { purchase: updated };
+  });
+
   router.get("/api/v1/me/digital-edition", async (ctx) => {
     const user = requireUser(ctx);
     const [access, purchases, settings] = await Promise.all([
@@ -358,6 +493,87 @@ export function registerReaderRoutes(router: EdgeRouter, sql: SqlClient) {
       RETURNING *
     `;
     return { preferences: updated };
+  });
+
+  router.post("/api/v1/me/notifications/push-subscribe", async (ctx) => {
+    const user = requireUser(ctx);
+    const body = (ctx.body || {}) as {
+      endpoint?: string;
+      p256dhKey?: string;
+      authKey?: string;
+      p256dh?: string;
+      auth?: string;
+      keys?: { p256dh?: string; auth?: string };
+      userAgent?: string;
+      deviceLabel?: string;
+    };
+    const endpoint = String(body.endpoint || "").trim();
+    const p256dhKey = String(body.p256dhKey || body.p256dh || body.keys?.p256dh || "").trim();
+    const authKey = String(body.authKey || body.auth || body.keys?.auth || "").trim();
+    if (!endpoint || !p256dhKey || !authKey) {
+      throw new HttpError(400, "Push subscription endpoint and keys (p256dh, auth) are required.");
+    }
+    const nowIso = new Date().toISOString();
+    const [sub] = await sql`
+      INSERT INTO public.push_subscriptions (
+        user_id, endpoint, p256dh_key, auth_key, user_agent, device_label,
+        status, failure_count, last_error, created_at, updated_at
+      ) VALUES (
+        ${user.id}, ${endpoint}, ${p256dhKey}, ${authKey},
+        ${String(body.userAgent || ctx.userAgent || "").slice(0, 500)},
+        ${String(body.deviceLabel || "Browser Device").slice(0, 80)},
+        'active', 0, '', ${nowIso}, ${nowIso}
+      )
+      ON CONFLICT (endpoint) DO UPDATE
+      SET user_id = ${user.id},
+          p256dh_key = EXCLUDED.p256dh_key,
+          auth_key = EXCLUDED.auth_key,
+          status = 'active',
+          failure_count = 0,
+          last_error = '',
+          updated_at = ${nowIso}
+      RETURNING *
+    `;
+    return { subscription: sub };
+  });
+
+  router.post("/api/v1/me/notifications/push-unsubscribe", async (ctx) => {
+    const user = requireUser(ctx);
+    const { endpoint } = z.object({ endpoint: z.string().trim().min(1) }).parse(ctx.body);
+    await sql`
+      DELETE FROM public.push_subscriptions
+      WHERE user_id = ${user.id} AND endpoint = ${endpoint}
+    `;
+    return { ok: true };
+  });
+
+  router.delete("/api/v1/me/notifications/devices/:id", async (ctx) => {
+    const user = requireUser(ctx);
+    const id = z.coerce.number().int().positive().parse(ctx.params.id);
+    const deleted = await sql`
+      DELETE FROM public.push_subscriptions
+      WHERE id = ${id} AND user_id = ${user.id}
+      RETURNING id
+    `;
+    if (deleted.length === 0) throw new HttpError(404, "Push device not found.");
+    return { ok: true };
+  });
+
+  router.post("/api/v1/me/notifications/test", async (ctx) => {
+    const user = requireUser(ctx);
+    const nowIso = new Date().toISOString();
+    const dedupeKey = `test_${user.id}_${Date.now()}_${newToken(4)}`;
+    const [event] = await sql`
+      INSERT INTO public.notification_events (
+        user_id, category, title, body, action_url, dedupe_key, push_status, created_at
+      ) VALUES (
+        ${user.id}, 'system', 'Test Notification',
+        'Your Balanced Life notifications are active on this device.',
+        '/notifications', ${dedupeKey}, 'pending', ${nowIso}
+      )
+      RETURNING *
+    `;
+    return { ok: true, notification: event };
   });
 }
 

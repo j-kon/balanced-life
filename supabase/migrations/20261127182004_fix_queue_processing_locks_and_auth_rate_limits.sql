@@ -166,3 +166,4 @@ $$;
 REVOKE ALL ON FUNCTION public.consume_auth_rate_limit(text, integer, integer) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.consume_auth_rate_limit(text, integer, integer) FROM anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.consume_auth_rate_limit(text, integer, integer) TO service_role;
+

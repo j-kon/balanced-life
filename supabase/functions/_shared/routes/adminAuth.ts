@@ -363,5 +363,39 @@ export function registerAdminAuthRoutes(router: EdgeRouter, sql: SqlClient) {
     await logAdminAudit(sql, admin, "Changed administrator password", "admin_user", admin.id);
     return { ok: true };
   });
+
+  router.post("/api/v1/admin/auth/mfa/recovery-codes/regenerate", async (ctx) => {
+    const admin = requireAdmin(ctx);
+    const body = (ctx.body || {}) as { password?: string; code?: string };
+    const [row] = await sql`SELECT * FROM public.admin_users WHERE id = ${admin.id} LIMIT 1`;
+    if (!row) throw new HttpError(404, "Administrator account not found.");
+    let verified = false;
+    if (body.password && (await verifyPassword(body.password, String(row.password_hash)))) {
+      verified = true;
+    } else if (body.code && row.mfa_secret_enc) {
+      const secret = decryptMfaSecret(
+        String(row.mfa_secret_enc),
+        ctx.config.adminMfaEncryptionKey,
+        ctx.config.isProduction,
+      );
+      verified = verifyTotpCode(secret, body.code);
+    }
+    if (!verified) {
+      throw new HttpError(401, "Confirm your password or authenticator code to regenerate recovery codes.");
+    }
+    const recoveryCodes = generateRecoveryCodes(8);
+    const nowIso = new Date().toISOString();
+    await sql.begin(async (tx) => {
+      await tx`DELETE FROM public.admin_mfa_recovery_codes WHERE admin_id = ${admin.id}`;
+      for (const rc of recoveryCodes) {
+        await tx`
+          INSERT INTO public.admin_mfa_recovery_codes (admin_id, code_hash, created_at)
+          VALUES (${admin.id}, ${hashRecoveryCode(rc)}, ${nowIso})
+        `;
+      }
+    });
+    await logAdminAudit(sql, admin, "Regenerated MFA recovery codes", "admin_user", admin.id);
+    return { recoveryCodes };
+  });
 }
 

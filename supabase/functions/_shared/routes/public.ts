@@ -4,6 +4,7 @@ import { EdgeRouter, HttpError } from "../http.ts";
 import { getAppSettings } from "../settings.ts";
 import { getReaderAccessSummary } from "../access.ts";
 import { newToken, tokenHash } from "../crypto.ts";
+import { verifyUnsubscribeToken } from "../email.ts";
 import {
   initializePaystackTransaction,
   settleDigitalPurchaseTransactionally,
@@ -320,6 +321,167 @@ export function registerPublicRoutes(router: EdgeRouter, sql: SqlClient) {
       order: created,
       orderAccessToken: accessToken,
     };
+  });
+
+  router.get("/api/v1/printed-orders/lookup", async (ctx) => {
+    const orderNumber = (ctx.query.get("orderNumber") || "").trim();
+    const token = (ctx.query.get("token") || "").trim();
+    if (!orderNumber) throw new HttpError(400, "Order number is required.");
+    const [order] = await sql`SELECT * FROM public.printed_orders WHERE order_number = ${orderNumber} LIMIT 1`;
+    if (!order) throw new HttpError(404, "Printed order not found.");
+    const isOwner = ctx.user && Number(order.user_id) === ctx.user.id;
+    let validToken = false;
+    if (token) {
+      validToken = (await sql`
+        SELECT 1 FROM public.printed_order_access_tokens
+        WHERE token_hash = ${tokenHash(token)} AND order_id = ${Number(order.id)}
+          AND expires_at > ${new Date().toISOString()} LIMIT 1
+      `).length > 0;
+    }
+    if (!isOwner && !validToken) {
+      throw new HttpError(403, "Valid order access link or account sign-in is required.");
+    }
+    const items = await sql`SELECT * FROM public.printed_order_items WHERE order_id = ${Number(order.id)} ORDER BY id ASC`;
+    return { order, items };
+  });
+
+  router.post("/api/v1/printed-orders/request-access", async (ctx) => {
+    const data = z.object({
+      orderNumber: z.string().trim().min(4).max(60),
+      email: z.email().max(254).transform((v) => v.toLowerCase()),
+    }).parse(ctx.body);
+    const [order] = await sql`
+      SELECT id, email FROM public.printed_orders
+      WHERE order_number = ${data.orderNumber} AND lower(email) = ${data.email} LIMIT 1
+    `;
+    if (order) {
+      const accessToken = newToken(24);
+      const nowIso = new Date().toISOString();
+      await sql`
+        INSERT INTO public.printed_order_access_tokens (token_hash, order_id, expires_at, created_at)
+        VALUES (${tokenHash(accessToken)}, ${Number(order.id)}, ${new Date(Date.now() + 7 * 86400000).toISOString()}, ${nowIso})
+      `;
+    }
+    return {
+      ok: true,
+      message: "If the order number and email match, an access link has been issued.",
+    };
+  });
+
+  router.post("/api/v1/printed-orders/:id/approve-quote", async (ctx) => {
+    const orderId = z.coerce.number().int().positive().parse(ctx.params.id);
+    const body = (ctx.body || {}) as { token?: string; orderAccessToken?: string };
+    const token = String(body.token || body.orderAccessToken || "").trim();
+    const [order] = await sql`SELECT * FROM public.printed_orders WHERE id = ${orderId} LIMIT 1`;
+    if (!order) throw new HttpError(404, "Printed order not found.");
+    const isOwner = ctx.user && Number(order.user_id) === ctx.user.id;
+    const validToken = token
+      ? (await sql`SELECT 1 FROM public.printed_order_access_tokens WHERE token_hash = ${tokenHash(token)} AND order_id = ${orderId} AND expires_at > ${new Date().toISOString()} LIMIT 1`).length > 0
+      : false;
+    if (!isOwner && !validToken) throw new HttpError(403, "Order access verification is required.");
+    if (order.delivery_fee_kobo === null || order.final_total_kobo === null) {
+      throw new HttpError(400, "Delivery quotation has not been set yet.");
+    }
+    const nowIso = new Date().toISOString();
+    const [updated] = await sql`
+      UPDATE public.printed_orders
+      SET delivery_quote_status = 'customer_approved',
+          customer_approved_quote_at = ${nowIso},
+          fulfillment_status = CASE WHEN fulfillment_status = 'awaiting_delivery_quotation' THEN 'awaiting_payment' ELSE fulfillment_status END,
+          updated_at = ${nowIso}
+      WHERE id = ${orderId}
+      RETURNING *
+    `;
+    return { order: updated };
+  });
+
+  router.post("/api/v1/printed-orders/:id/pay", async (ctx) => {
+    const orderId = z.coerce.number().int().positive().parse(ctx.params.id);
+    const body = z.object({
+      paymentMethod: z.enum(["paystack", "bank_transfer"]).default("paystack"),
+      transferReference: z.string().trim().max(120).optional(),
+      payerNote: z.string().trim().max(1000).optional(),
+      token: z.string().trim().max(200).optional(),
+      orderAccessToken: z.string().trim().max(200).optional(),
+    }).parse(ctx.body || {});
+    const token = String(body.token || body.orderAccessToken || "").trim();
+    const [order] = await sql`SELECT * FROM public.printed_orders WHERE id = ${orderId} LIMIT 1`;
+    if (!order) throw new HttpError(404, "Printed order not found.");
+    const isOwner = ctx.user && Number(order.user_id) === ctx.user.id;
+    const validToken = token
+      ? (await sql`SELECT 1 FROM public.printed_order_access_tokens WHERE token_hash = ${tokenHash(token)} AND order_id = ${orderId} AND expires_at > ${new Date().toISOString()} LIMIT 1`).length > 0
+      : false;
+    if (!isOwner && !validToken) throw new HttpError(403, "Order access verification is required.");
+    if (order.final_total_kobo === null || !["customer_approved", "not_required"].includes(String(order.delivery_quote_status))) {
+      throw new HttpError(400, "Delivery quotation must be approved before payment.");
+    }
+    const nowIso = new Date().toISOString();
+    if (body.paymentMethod === "bank_transfer") {
+      const settings = await getAppSettings(sql);
+      if (!settings.bankTransferEnabled) throw new HttpError(400, "Bank transfer is currently disabled.");
+      const [updated] = await sql`
+        UPDATE public.printed_orders
+        SET payment_method = 'bank_transfer',
+            transfer_reference = ${body.transferReference || ""},
+            payer_note = ${body.payerNote || ""},
+            payment_status = ${body.transferReference ? "awaiting_verification" : "pending"},
+            updated_at = ${nowIso}
+        WHERE id = ${orderId}
+        RETURNING *
+      `;
+      return { order: updated };
+    }
+    const reference = `BLP_${orderId}_${newToken(6)}`;
+    const init = await initializePaystackTransaction(ctx.config, {
+      email: String(order.email),
+      amountKobo: Number(order.final_total_kobo),
+      reference,
+      callbackUrl: `${ctx.config.appOrigin}/order-printed?order=${encodeURIComponent(String(order.order_number))}&reference=${encodeURIComponent(reference)}`,
+      metadata: { kind: "printed_order", orderId, orderNumber: String(order.order_number) },
+    });
+    await sql`
+      UPDATE public.printed_orders
+      SET payment_method = 'paystack', payment_reference = ${init.reference}, authorization_url = ${init.authorizationUrl}, updated_at = ${nowIso}
+      WHERE id = ${orderId}
+    `;
+    return init;
+  });
+
+  router.post("/api/v1/printed-orders/verify", async (ctx) => {
+    const { reference } = z.object({ reference: z.string().trim().min(6).max(120) }).parse(ctx.body);
+    return await settlePrintedOrderTransactionally(sql, reference, await verifyPaystackTransaction(ctx.config, reference));
+  });
+
+  router.get("/api/v1/email/unsubscribe", async (ctx) => {
+    const token = (ctx.query.get("token") || "").trim();
+    const verified = verifyUnsubscribeToken(ctx.config, token);
+    if (!verified) return { valid: false };
+    const [u] = await sql`SELECT id, email FROM public.users WHERE id = ${verified.userId} LIMIT 1`;
+    if (!u) return { valid: false };
+    const [prefs] = await sql`SELECT * FROM public.notification_preferences WHERE user_id = ${verified.userId} LIMIT 1`;
+    return { valid: true, email: String(u.email), scope: verified.scope, preferences: prefs || null };
+  });
+
+  router.post("/api/v1/email/unsubscribe", async (ctx) => {
+    const data = z.object({
+      token: z.string().trim().min(10).max(512),
+      scope: z.enum(["daily_reminder", "announcements", "community_updates", "expiry_reminder", "all_optional"]).optional(),
+    }).parse(ctx.body);
+    const verified = verifyUnsubscribeToken(ctx.config, data.token);
+    if (!verified) throw new HttpError(400, "Invalid or expired unsubscribe link.");
+    const scope = data.scope || verified.scope;
+    const nowIso = new Date().toISOString();
+    await sql`INSERT INTO public.notification_preferences (user_id, updated_at) VALUES (${verified.userId}, ${nowIso}) ON CONFLICT (user_id) DO NOTHING`;
+    const [updated] = await sql`
+      UPDATE public.notification_preferences
+      SET email_daily_reminder_enabled = CASE WHEN ${scope} IN ('daily_reminder', 'all_optional') THEN false ELSE email_daily_reminder_enabled END,
+          email_announcements_enabled = CASE WHEN ${scope} IN ('announcements', 'all_optional') THEN false ELSE email_announcements_enabled END,
+          email_community_updates_enabled = CASE WHEN ${scope} IN ('community_updates', 'all_optional') THEN false ELSE email_community_updates_enabled END,
+          updated_at = ${nowIso}
+      WHERE user_id = ${verified.userId}
+      RETURNING *
+    `;
+    return { ok: true, scope, preferences: updated };
   });
 
   router.get("/api/v1/printed-orders/:orderNumber", async (ctx) => {
