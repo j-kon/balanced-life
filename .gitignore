@@ -11,3 +11,6 @@ private/Devotional_Website_Content.pdf
 tmp/
 test-results/
 playwright-report/
+.vercel/
+.vercel
+.env*

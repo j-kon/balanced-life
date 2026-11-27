@@ -1,0 +1,11 @@
+node_modules
+.git
+private
+backend
+supabase
+tmp
+test-results
+playwright-report
+*.sqlite*
+.env
+.env.local
