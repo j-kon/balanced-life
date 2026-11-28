@@ -1,0 +1,646 @@
+import { z } from "zod";
+import type { SqlClient } from "../db.ts";
+import { EdgeRouter, HttpError } from "../http.ts";
+import { getAppSettings } from "../settings.ts";
+import { getReaderAccessSummary } from "../access.ts";
+import { newToken, tokenHash } from "../crypto.ts";
+import { verifyUnsubscribeToken } from "../email.ts";
+import {
+  initializePaystackTransaction,
+  settleDigitalPurchaseTransactionally,
+  settlePrintedOrderTransactionally,
+  verifyPaystackTransaction,
+  verifyPaystackWebhookSignature,
+} from "../payments.ts";
+
+const inquirySchema = z.object({
+  name: z.string().trim().min(2).max(100),
+  email: z.email().max(254).transform((v) => v.toLowerCase()),
+  phone: z.string().trim().max(40).default(""),
+  quantity: z.coerce.number().int().min(1).max(10000).default(1),
+  deliveryLocation: z.string().trim().max(200).default(""),
+  message: z.string().trim().max(2000).default(""),
+  inquiryType: z.enum(["hardcover", "general"]).default("hardcover"),
+});
+
+const bulkOrderSchema = z.object({
+  contactName: z.string().trim().min(2).max(100),
+  organizationName: z.string().trim().min(2).max(160),
+  organizationType: z.enum([
+    "parent",
+    "school",
+    "church",
+    "youth_organization",
+    "other",
+  ]),
+  email: z.email().max(254).transform((v) => v.toLowerCase()),
+  phone: z.string().trim().min(5).max(40),
+  quantity: z.coerce.number().int().min(1).max(50000),
+  preferredFormat: z.enum(["printed", "digital", "mixed"]).default("printed"),
+  deliveryLocation: z.string().trim().min(2).max(240),
+  notes: z.string().trim().max(3000).default(""),
+});
+
+const printedOrderCreateSchema = z.object({
+  fullName: z.string().trim().min(2).max(120),
+  email: z.email().max(254).transform((v) => v.toLowerCase()),
+  phone: z.string().trim().min(5).max(40),
+  streetAddress: z.string().trim().min(4).max(300),
+  city: z.string().trim().min(2).max(100),
+  state: z.string().trim().min(2).max(100),
+  country: z.string().trim().min(2).max(100).default("Nigeria"),
+  deliveryLandmark: z.string().trim().max(240).default(""),
+  quantity: z.coerce.number().int().min(1).max(10000),
+  customerDeliveryNotes: z.string().trim().max(2000).default(""),
+});
+
+export function registerPublicRoutes(router: EdgeRouter, sql: SqlClient) {
+  router.get("/health", async () => {
+    await sql`SELECT 1`;
+    return { status: "ok" };
+  });
+
+  router.get("/api/v1/health", async () => {
+    await sql`SELECT 1`;
+    return { status: "ok" };
+  });
+
+  router.get("/api/v1/config", async (ctx) => {
+    const [settings, themes, counts] = await Promise.all([
+      getAppSettings(sql),
+      sql`SELECT month, title, description FROM public.monthly_themes ORDER BY month ASC`,
+      sql`
+        SELECT
+          COUNT(*)::int AS total_entries,
+          COUNT(*) FILTER (WHERE published = true)::int AS published_count
+        FROM public.devotionals
+      `,
+    ]);
+    const currentDate = new Date().toISOString().slice(0, 10);
+    return {
+      currentDate,
+      isUpcomingYear: currentDate < "2027-01-01",
+      cover: "/brand/book-cover.png",
+      authorPortrait: "/brand/author-profile.png",
+      publishedCount: Number(counts[0]?.published_count || 0),
+      totalEntriesCount: Number(counts[0]?.total_entries || 0),
+      themes,
+      settings,
+      payments: {
+        configured: ctx.config.paystack.configured,
+        mode: ctx.config.paystack.mode,
+        provider: "paystack",
+        publicKey: ctx.config.paystack.publicKey,
+      },
+      email: {
+        configured: ctx.config.email.configured,
+        provider: ctx.config.email.provider,
+      },
+      webPush: {
+        configured: ctx.config.webPush.configured,
+        publicKey: ctx.config.webPush.publicKey,
+      },
+    };
+  });
+
+  router.get("/api/v1/plans", () => []);
+
+  router.get("/api/v1/themes", async () => {
+    const [themes, rows] = await Promise.all([
+      sql`SELECT month, title, description FROM public.monthly_themes ORDER BY month ASC`,
+      sql`SELECT date FROM public.devotionals WHERE published = true`,
+    ]);
+    return themes.map((t) => ({
+      month: Number(t.month),
+      title: String(t.title),
+      description: String(t.description),
+      publishedReadings: rows.filter(
+        (r) => Number(String(r.date).slice(5, 7)) === Number(t.month),
+      ).length,
+    }));
+  });
+
+  router.get("/api/v1/devotionals", async (ctx) => {
+    const month = ctx.query.get("month");
+    const theme = ctx.query.get("theme");
+    const search = ctx.query.get("search")?.trim().toLowerCase() || "";
+    const sortDesc = ctx.query.get("sort") === "desc";
+
+    const rows = sortDesc
+      ? await sql`
+          SELECT id, date, title, theme, sample, published
+          FROM public.devotionals
+          WHERE published = true
+          ORDER BY date DESC
+        `
+      : await sql`
+          SELECT id, date, title, theme, sample, published
+          FROM public.devotionals
+          WHERE published = true
+          ORDER BY date ASC
+        `;
+
+    let completedIds = new Set<number>();
+    let savedIds = new Set<number>();
+    if (ctx.user) {
+      const [prog, bm] = await Promise.all([
+        sql`SELECT devotional_id FROM public.reading_progress WHERE user_id = ${ctx.user.id}`,
+        sql`SELECT devotional_id FROM public.bookmarks WHERE user_id = ${ctx.user.id}`,
+      ]);
+      completedIds = new Set(prog.map((r) => Number(r.devotional_id)));
+      savedIds = new Set(bm.map((r) => Number(r.devotional_id)));
+    }
+
+    return rows
+      .filter((e) => {
+        const mNum = Number(String(e.date).slice(5, 7));
+        if (month && month !== "all" && !Number.isNaN(Number(month)) && mNum !== Number(month)) {
+          return false;
+        }
+        if (theme && theme !== "all" && String(e.theme) !== theme) return false;
+        if (search) {
+          const hay = `${e.date} ${e.title} ${e.theme}`.toLowerCase();
+          if (!hay.includes(search)) return false;
+        }
+        return true;
+      })
+      .map((e) => ({
+        id: Number(e.id),
+        date: String(e.date),
+        title: String(e.title),
+        theme: String(e.theme),
+        sample: Boolean(e.sample),
+        published: Boolean(e.published),
+        completed: completedIds.has(Number(e.id)),
+        saved: savedIds.has(Number(e.id)),
+      }));
+  });
+
+  router.get("/api/v1/devotionals/:id", async (ctx) => {
+    const id = z.coerce.number().int().positive().parse(ctx.params.id);
+    const rows = await sql`
+      SELECT * FROM public.devotionals
+      WHERE id = ${id} AND published = true
+      LIMIT 1
+    `;
+    const entry = rows[0];
+    if (!entry) throw new HttpError(404, "Devotional entry not found.");
+
+    const isSample = Boolean(entry.sample);
+    let hasFullAccess = isSample;
+    if (!hasFullAccess && ctx.user) {
+      const access = await getReaderAccessSummary(sql, ctx.user.id);
+      hasFullAccess = access.hasFullAccess;
+    }
+
+    if (!hasFullAccess) {
+      return {
+        id: Number(entry.id),
+        date: String(entry.date),
+        title: String(entry.title),
+        theme: String(entry.theme),
+        sample: false,
+        published: true,
+        locked: true,
+        bibleText: "",
+        memoryVerse: "",
+        reflection: "",
+        thinkAbout: "",
+        prayer: "",
+        challenge: "",
+      };
+    }
+
+    return {
+      id: Number(entry.id),
+      date: String(entry.date),
+      title: String(entry.title),
+      theme: String(entry.theme),
+      bibleText: String(entry.bible_text),
+      memoryVerse: String(entry.memory_verse),
+      reflection: String(entry.reflection),
+      thinkAbout: String(entry.think_about),
+      prayer: String(entry.prayer),
+      challenge: String(entry.challenge),
+      sample: isSample,
+      published: true,
+      locked: false,
+    };
+  });
+
+  router.post("/api/v1/inquiries", async (ctx) => {
+    const data = inquirySchema.parse(ctx.body);
+    const nowIso = new Date().toISOString();
+    const [row] = await sql`
+      INSERT INTO public.hardcover_inquiries (
+        name, email, phone, quantity, delivery_location, message, inquiry_type,
+        status, admin_notes, created_at, updated_at
+      ) VALUES (
+        ${data.name}, ${data.email}, ${data.phone}, ${data.quantity},
+        ${data.deliveryLocation}, ${data.message}, ${data.inquiryType},
+        'new', '', ${nowIso}, ${nowIso}
+      )
+      RETURNING *
+    `;
+    return { id: Number(row.id), status: String(row.status), createdAt: String(row.created_at) };
+  });
+
+  router.post("/api/v1/bulk-orders", async (ctx) => {
+    const data = bulkOrderSchema.parse(ctx.body);
+    const settings = await getAppSettings(sql);
+    const nowIso = new Date().toISOString();
+    const [row] = await sql`
+      INSERT INTO public.bulk_orders (
+        user_id, contact_name, organization_name, organization_type,
+        email, phone, quantity, preferred_format, delivery_location, notes,
+        status, unit_price_kobo, discount_percent, quoted_total_kobo, agreed_total_kobo,
+        quotation_summary, fulfillment_status, tracking_note, contact_history,
+        admin_notes, created_at, updated_at
+      ) VALUES (
+        ${ctx.user?.id ?? null}, ${data.contactName}, ${data.organizationName}, ${data.organizationType},
+        ${data.email}, ${data.phone}, ${data.quantity}, ${data.preferredFormat}, ${data.deliveryLocation}, ${data.notes},
+        'new', ${settings.hardcoverPriceKobo}, NULL, NULL, NULL,
+        '', 'pending', '', '', '', ${nowIso}, ${nowIso}
+      )
+      RETURNING *
+    `;
+    return {
+      id: Number(row.id),
+      status: String(row.status),
+      discountPercent: null,
+      quotedTotalKobo: null,
+      createdAt: String(row.created_at),
+    };
+  });
+
+  router.post("/api/v1/printed-orders", async (ctx) => {
+    const data = printedOrderCreateSchema.parse(ctx.body);
+    const settings = await getAppSettings(sql);
+    const nowIso = new Date().toISOString();
+    const unitPriceKobo = settings.hardcoverPriceKobo || 500000;
+    const subtotalKobo = unitPriceKobo * data.quantity;
+    const orderNumber = `BLP-${new Date().toISOString().slice(0, 10).replace(/-/g, "")}-${newToken(3).toUpperCase()}`;
+    const accessToken = newToken(24);
+    const expiresAt = new Date(Date.now() + 30 * 86400000).toISOString();
+
+    const created = await sql.begin(async (tx) => {
+      const [order] = await tx`
+        INSERT INTO public.printed_orders (
+          order_number, user_id, full_name, email, phone,
+          street_address, city, state, country, delivery_landmark,
+          quantity, unit_price_kobo, subtotal_kobo, delivery_fee_kobo,
+          delivery_quote_status, delivery_quote_note, final_total_kobo,
+          currency, payment_method, payment_status, fulfillment_status,
+          customer_delivery_notes, created_at, updated_at
+        ) VALUES (
+          ${orderNumber}, ${ctx.user?.id ?? null}, ${data.fullName}, ${data.email}, ${data.phone},
+          ${data.streetAddress}, ${data.city}, ${data.state}, ${data.country}, ${data.deliveryLandmark},
+          ${data.quantity}, ${unitPriceKobo}, ${subtotalKobo}, NULL,
+          'pending_quote', '', NULL,
+          'NGN', 'unselected', 'pending', 'awaiting_delivery_quotation',
+          ${data.customerDeliveryNotes}, ${nowIso}, ${nowIso}
+        )
+        RETURNING *
+      `;
+      await tx`
+        INSERT INTO public.printed_order_items (
+          order_id, product_code, product_title, quantity, unit_price_kobo, line_total_kobo, created_at
+        ) VALUES (
+          ${Number(order.id)}, 'printed_2027', 'The Balanced Life Devotional — 2027 Printed Book',
+          ${data.quantity}, ${unitPriceKobo}, ${subtotalKobo}, ${nowIso}
+        )
+      `;
+      await tx`
+        INSERT INTO public.printed_order_access_tokens (token_hash, order_id, expires_at, created_at)
+        VALUES (${tokenHash(accessToken)}, ${Number(order.id)}, ${expiresAt}, ${nowIso})
+      `;
+      return order;
+    });
+
+    return {
+      order: created,
+      orderAccessToken: accessToken,
+    };
+  });
+
+  router.get("/api/v1/printed-orders/lookup", async (ctx) => {
+    const orderNumber = (ctx.query.get("orderNumber") || "").trim();
+    const token = (ctx.query.get("token") || "").trim();
+    if (!orderNumber) throw new HttpError(400, "Order number is required.");
+    const [order] = await sql`SELECT * FROM public.printed_orders WHERE order_number = ${orderNumber} LIMIT 1`;
+    if (!order) throw new HttpError(404, "Printed order not found.");
+    const isOwner = ctx.user && Number(order.user_id) === ctx.user.id;
+    let validToken = false;
+    if (token) {
+      validToken = (await sql`
+        SELECT 1 FROM public.printed_order_access_tokens
+        WHERE token_hash = ${tokenHash(token)} AND order_id = ${Number(order.id)}
+          AND expires_at > ${new Date().toISOString()} LIMIT 1
+      `).length > 0;
+    }
+    if (!isOwner && !validToken) {
+      throw new HttpError(403, "Valid order access link or account sign-in is required.");
+    }
+    const items = await sql`SELECT * FROM public.printed_order_items WHERE order_id = ${Number(order.id)} ORDER BY id ASC`;
+    return { order, items };
+  });
+
+  router.post("/api/v1/printed-orders/request-access", async (ctx) => {
+    const data = z.object({
+      orderNumber: z.string().trim().min(4).max(60),
+      email: z.email().max(254).transform((v) => v.toLowerCase()),
+    }).parse(ctx.body);
+    const [order] = await sql`
+      SELECT id, email FROM public.printed_orders
+      WHERE order_number = ${data.orderNumber} AND lower(email) = ${data.email} LIMIT 1
+    `;
+    if (order) {
+      const accessToken = newToken(24);
+      const nowIso = new Date().toISOString();
+      await sql`
+        INSERT INTO public.printed_order_access_tokens (token_hash, order_id, expires_at, created_at)
+        VALUES (${tokenHash(accessToken)}, ${Number(order.id)}, ${new Date(Date.now() + 7 * 86400000).toISOString()}, ${nowIso})
+      `;
+    }
+    return {
+      ok: true,
+      message: "If the order number and email match, an access link has been issued.",
+    };
+  });
+
+  router.post("/api/v1/printed-orders/:id/approve-quote", async (ctx) => {
+    const orderId = z.coerce.number().int().positive().parse(ctx.params.id);
+    const body = (ctx.body || {}) as { token?: string; orderAccessToken?: string };
+    const token = String(body.token || body.orderAccessToken || "").trim();
+    const [order] = await sql`SELECT * FROM public.printed_orders WHERE id = ${orderId} LIMIT 1`;
+    if (!order) throw new HttpError(404, "Printed order not found.");
+    const isOwner = ctx.user && Number(order.user_id) === ctx.user.id;
+    const validToken = token
+      ? (await sql`SELECT 1 FROM public.printed_order_access_tokens WHERE token_hash = ${tokenHash(token)} AND order_id = ${orderId} AND expires_at > ${new Date().toISOString()} LIMIT 1`).length > 0
+      : false;
+    if (!isOwner && !validToken) throw new HttpError(403, "Order access verification is required.");
+    if (order.delivery_fee_kobo === null || order.final_total_kobo === null) {
+      throw new HttpError(400, "Delivery quotation has not been set yet.");
+    }
+    const nowIso = new Date().toISOString();
+    const [updated] = await sql`
+      UPDATE public.printed_orders
+      SET delivery_quote_status = 'customer_approved',
+          customer_approved_quote_at = ${nowIso},
+          fulfillment_status = CASE WHEN fulfillment_status = 'awaiting_delivery_quotation' THEN 'awaiting_payment' ELSE fulfillment_status END,
+          updated_at = ${nowIso}
+      WHERE id = ${orderId}
+      RETURNING *
+    `;
+    return { order: updated };
+  });
+
+  router.post("/api/v1/printed-orders/:id/pay", async (ctx) => {
+    const orderId = z.coerce.number().int().positive().parse(ctx.params.id);
+    const body = z.object({
+      paymentMethod: z.enum(["paystack", "bank_transfer"]).default("paystack"),
+      transferReference: z.string().trim().max(120).optional(),
+      payerNote: z.string().trim().max(1000).optional(),
+      token: z.string().trim().max(200).optional(),
+      orderAccessToken: z.string().trim().max(200).optional(),
+    }).parse(ctx.body || {});
+    const token = String(body.token || body.orderAccessToken || "").trim();
+    const [order] = await sql`SELECT * FROM public.printed_orders WHERE id = ${orderId} LIMIT 1`;
+    if (!order) throw new HttpError(404, "Printed order not found.");
+    const isOwner = ctx.user && Number(order.user_id) === ctx.user.id;
+    const validToken = token
+      ? (await sql`SELECT 1 FROM public.printed_order_access_tokens WHERE token_hash = ${tokenHash(token)} AND order_id = ${orderId} AND expires_at > ${new Date().toISOString()} LIMIT 1`).length > 0
+      : false;
+    if (!isOwner && !validToken) throw new HttpError(403, "Order access verification is required.");
+    if (order.final_total_kobo === null || !["customer_approved", "not_required"].includes(String(order.delivery_quote_status))) {
+      throw new HttpError(400, "Delivery quotation must be approved before payment.");
+    }
+    const nowIso = new Date().toISOString();
+    if (body.paymentMethod === "bank_transfer") {
+      const settings = await getAppSettings(sql);
+      if (!settings.bankTransferEnabled) throw new HttpError(400, "Bank transfer is currently disabled.");
+      const [updated] = await sql`
+        UPDATE public.printed_orders
+        SET payment_method = 'bank_transfer',
+            transfer_reference = ${body.transferReference || ""},
+            payer_note = ${body.payerNote || ""},
+            payment_status = ${body.transferReference ? "awaiting_verification" : "pending"},
+            updated_at = ${nowIso}
+        WHERE id = ${orderId}
+        RETURNING *
+      `;
+      return { order: updated };
+    }
+    const reference = `BLP_${orderId}_${newToken(6)}`;
+    const init = await initializePaystackTransaction(ctx.config, {
+      email: String(order.email),
+      amountKobo: Number(order.final_total_kobo),
+      reference,
+      callbackUrl: `${ctx.config.appOrigin}/order-printed?order=${encodeURIComponent(String(order.order_number))}&reference=${encodeURIComponent(reference)}`,
+      metadata: { kind: "printed_order", orderId, orderNumber: String(order.order_number) },
+    });
+    await sql`
+      UPDATE public.printed_orders
+      SET payment_method = 'paystack', payment_reference = ${init.reference}, authorization_url = ${init.authorizationUrl}, updated_at = ${nowIso}
+      WHERE id = ${orderId}
+    `;
+    return init;
+  });
+
+  router.post("/api/v1/printed-orders/verify", async (ctx) => {
+    const { reference } = z.object({ reference: z.string().trim().min(6).max(120) }).parse(ctx.body);
+    return await settlePrintedOrderTransactionally(sql, reference, await verifyPaystackTransaction(ctx.config, reference));
+  });
+
+  router.get("/api/v1/email/unsubscribe", async (ctx) => {
+    const token = (ctx.query.get("token") || "").trim();
+    const verified = verifyUnsubscribeToken(ctx.config, token);
+    if (!verified) return { valid: false };
+    const [u] = await sql`SELECT id, email FROM public.users WHERE id = ${verified.userId} LIMIT 1`;
+    if (!u) return { valid: false };
+    const [prefs] = await sql`SELECT * FROM public.notification_preferences WHERE user_id = ${verified.userId} LIMIT 1`;
+    return { valid: true, email: String(u.email), scope: verified.scope, preferences: prefs || null };
+  });
+
+  router.post("/api/v1/email/unsubscribe", async (ctx) => {
+    const data = z.object({
+      token: z.string().trim().min(10).max(512),
+      scope: z.enum(["daily_reminder", "announcements", "community_updates", "expiry_reminder", "all_optional"]).optional(),
+    }).parse(ctx.body);
+    const verified = verifyUnsubscribeToken(ctx.config, data.token);
+    if (!verified) throw new HttpError(400, "Invalid or expired unsubscribe link.");
+    const scope = data.scope || verified.scope;
+    const nowIso = new Date().toISOString();
+    await sql`INSERT INTO public.notification_preferences (user_id, updated_at) VALUES (${verified.userId}, ${nowIso}) ON CONFLICT (user_id) DO NOTHING`;
+    const [updated] = await sql`
+      UPDATE public.notification_preferences
+      SET email_daily_reminder_enabled = CASE WHEN ${scope} IN ('daily_reminder', 'all_optional') THEN false ELSE email_daily_reminder_enabled END,
+          email_announcements_enabled = CASE WHEN ${scope} IN ('announcements', 'all_optional') THEN false ELSE email_announcements_enabled END,
+          email_community_updates_enabled = CASE WHEN ${scope} IN ('community_updates', 'all_optional') THEN false ELSE email_community_updates_enabled END,
+          updated_at = ${nowIso}
+      WHERE user_id = ${verified.userId}
+      RETURNING *
+    `;
+    return { ok: true, scope, preferences: updated };
+  });
+
+  router.get("/api/v1/printed-orders/:orderNumber", async (ctx) => {
+    const orderNumber = ctx.params.orderNumber.trim();
+    const token = ctx.query.get("token")?.trim() || "";
+    const rows = await sql`
+      SELECT * FROM public.printed_orders WHERE order_number = ${orderNumber} LIMIT 1
+    `;
+    const order = rows[0];
+    if (!order) throw new HttpError(404, "Printed order not found.");
+
+    const isOwner = ctx.user && Number(order.user_id) === ctx.user.id;
+    let validToken = false;
+    if (token) {
+      const nowIso = new Date().toISOString();
+      const tRows = await sql`
+        SELECT 1 FROM public.printed_order_access_tokens
+        WHERE token_hash = ${tokenHash(token)}
+          AND order_id = ${Number(order.id)}
+          AND expires_at > ${nowIso}
+        LIMIT 1
+      `;
+      validToken = tRows.length > 0;
+    }
+    if (!isOwner && !validToken) {
+      throw new HttpError(403, "Valid order access link or account sign-in is required.");
+    }
+    return { order };
+  });
+
+  router.post("/api/v1/printed-orders/:orderNumber/pay", async (ctx) => {
+    const orderNumber = ctx.params.orderNumber.trim();
+    const body = (ctx.body || {}) as Record<string, unknown>;
+    const token = String(body.token || body.orderAccessToken || "").trim();
+    const rows = await sql`
+      SELECT * FROM public.printed_orders WHERE order_number = ${orderNumber} LIMIT 1
+    `;
+    const order = rows[0];
+    if (!order) throw new HttpError(404, "Printed order not found.");
+
+    const isOwner = ctx.user && Number(order.user_id) === ctx.user.id;
+    if (!isOwner && token) {
+      const tRows = await sql`
+        SELECT 1 FROM public.printed_order_access_tokens
+        WHERE token_hash = ${tokenHash(token)} AND order_id = ${Number(order.id)}
+          AND expires_at > ${new Date().toISOString()}
+        LIMIT 1
+      `;
+      if (tRows.length === 0) throw new HttpError(403, "Order access token is invalid or expired.");
+    } else if (!isOwner) {
+      throw new HttpError(403, "Order access verification is required.");
+    }
+
+    if (order.final_total_kobo === null || order.delivery_quote_status !== "customer_approved") {
+      throw new HttpError(400, "Delivery quotation must be approved before payment.");
+    }
+
+    const reference = `BLP_${Number(order.id)}_${newToken(6)}`;
+    const init = await initializePaystackTransaction(ctx.config, {
+      email: String(order.email),
+      amountKobo: Number(order.final_total_kobo),
+      reference,
+      callbackUrl: `${ctx.config.appOrigin}/order-printed?order=${encodeURIComponent(orderNumber)}&reference=${encodeURIComponent(reference)}`,
+      metadata: { kind: "printed_order", orderId: Number(order.id), orderNumber },
+    });
+
+    await sql`
+      UPDATE public.printed_orders
+      SET payment_method = 'paystack',
+          payment_reference = ${init.reference},
+          authorization_url = ${init.authorizationUrl},
+          updated_at = ${new Date().toISOString()}
+      WHERE id = ${Number(order.id)}
+    `;
+    return init;
+  });
+
+  router.post("/api/v1/printed-orders/:orderNumber/verify", async (ctx) => {
+    const body = z
+      .object({ reference: z.string().trim().min(6).max(120) })
+      .parse(ctx.body);
+    const verification = await verifyPaystackTransaction(ctx.config, body.reference);
+    return await settlePrintedOrderTransactionally(sql, body.reference, verification);
+  });
+
+  router.post("/api/v1/webhooks/paystack", async (ctx) => {
+    const signature = ctx.req.headers.get("x-paystack-signature");
+    if (!verifyPaystackWebhookSignature(ctx.config, ctx.rawBody, signature)) {
+      throw new HttpError(401, "Invalid Paystack webhook signature.");
+    }
+    const event = (ctx.body || {}) as {
+      event?: string;
+      data?: { reference?: string; amount?: number; currency?: string; id?: string | number; paid_at?: string; status?: string };
+    };
+    const reference = String(event.data?.reference || "").trim();
+    if (!reference || event.event !== "charge.success") {
+      return { processed: true, ignored: true };
+    }
+
+    const verification = {
+      reference,
+      status: "succeeded" as const,
+      amountKobo: Number(event.data?.amount) || 0,
+      currency: String(event.data?.currency || "NGN").toUpperCase(),
+      providerTransactionId: String(event.data?.id || ""),
+      paidAt: event.data?.paid_at || new Date().toISOString(),
+    };
+
+    const dig = await sql`SELECT id FROM public.digital_purchases WHERE reference = ${reference} LIMIT 1`;
+    if (dig.length > 0) {
+      const res = await settleDigitalPurchaseTransactionally(sql, reference, verification);
+      return { processed: true, kind: "digital", replayed: res.replayed };
+    }
+    const pr = await sql`SELECT id FROM public.printed_orders WHERE payment_reference = ${reference} LIMIT 1`;
+    if (pr.length > 0) {
+      const res = await settlePrintedOrderTransactionally(sql, reference, verification);
+      return { processed: true, kind: "printed", replayed: res.replayed };
+    }
+    return { processed: true, matched: false };
+  });
+
+  router.post("/api/v1/webhooks/email", async (ctx) => {
+    if (ctx.config.email.webhookSecret) {
+      const provided = ctx.req.headers.get("x-email-webhook-secret") || "";
+      if (provided !== ctx.config.email.webhookSecret) {
+        throw new HttpError(401, "Invalid email webhook secret.");
+      }
+    }
+    const data = z
+      .object({
+        eventType: z.enum(["delivered", "bounce", "hard_bounce", "soft_bounce", "complaint"]),
+        email: z.email().max(254).transform((v) => v.toLowerCase()),
+        detail: z.string().max(400).optional(),
+      })
+      .parse(ctx.body);
+
+    const nowIso = new Date().toISOString();
+    let suppressedUserId: number | null = null;
+    if (
+      data.eventType === "bounce" ||
+      data.eventType === "hard_bounce" ||
+      data.eventType === "complaint"
+    ) {
+      const users = await sql`SELECT id FROM public.users WHERE email = ${data.email} LIMIT 1`;
+      if (users[0]) {
+        suppressedUserId = Number(users[0].id);
+        await sql`
+          UPDATE public.notification_preferences
+          SET email_suppressed_reason = ${data.eventType},
+              email_suppressed_at = ${nowIso},
+              email_daily_reminder_enabled = false,
+              email_announcements_enabled = false,
+              email_community_updates_enabled = false,
+              updated_at = ${nowIso}
+          WHERE user_id = ${suppressedUserId}
+        `;
+      }
+    }
+    return { ok: true, suppressedUserId };
+  });
+}
+

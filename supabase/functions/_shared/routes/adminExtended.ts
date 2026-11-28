@@ -1,0 +1,705 @@
+import { z } from "zod";
+import type { SqlClient } from "../db.ts";
+import { EdgeRouter, HttpError } from "../http.ts";
+import {
+  ADMIN_ROLES,
+  GRANTABLE_CUSTOM_PERMISSIONS,
+  logAdminAudit,
+  requireAdminPermission,
+  requireOwner,
+  toPublicAdmin,
+} from "../auth.ts";
+import { computeEntitlementWindow } from "../access.ts";
+import { newToken } from "../crypto.ts";
+import {
+  createUnsubscribeToken,
+  enqueueEmail,
+  getEmailQuotaSnapshot,
+  renderEmailTemplate,
+} from "../email.ts";
+import { runEmailWorkerBatch, runNotificationWorkerBatch } from "../workers.ts";
+
+const entrySchema = z
+  .object({
+    date: z.string().regex(/^2027-\d{2}-\d{2}$/, "Use a valid date in 2027 (YYYY-MM-DD)."),
+    title: z.string().trim().min(1).max(300),
+    theme: z.string().trim().max(300).default(""),
+    bibleText: z.string().max(10000).default(""),
+    memoryVerse: z.string().max(10000).default(""),
+    reflection: z.string().max(30000).default(""),
+    thinkAbout: z.string().max(10000).default(""),
+    prayer: z.string().max(10000).default(""),
+    challenge: z.string().max(10000).default(""),
+    sample: z.boolean().default(false),
+    published: z.boolean().default(false),
+    reviewStatus: z.enum(["pending_review", "needs_revision", "approved"]).default("pending_review"),
+    reviewerNotes: z.string().trim().max(2000).default(""),
+  })
+  .refine(
+    (d) =>
+      !d.published ||
+      [d.bibleText, d.memoryVerse, d.reflection, d.thinkAbout, d.prayer, d.challenge].every(
+        (v) => v.trim().length > 0,
+      ),
+    "All six devotional reading sections are required before publishing.",
+  )
+  .refine(
+    (d) => !d.published || d.reviewStatus === "approved",
+    "Entries must be explicitly reviewed and marked Approved before publishing.",
+  );
+
+export function registerAdminExtendedRoutes(router: EdgeRouter, sql: SqlClient) {
+  // --- 1. Devotional Creation, Editing & Monthly Themes ---
+  router.post("/api/v1/admin/devotionals", async (ctx) => {
+    const admin = requireAdminPermission(ctx, "devotionals.write");
+    const d = entrySchema.parse(ctx.body);
+    const nowIso = new Date().toISOString();
+    const [created] = await sql`
+      INSERT INTO public.devotionals (
+        date, title, theme, bible_text, memory_verse, reflection,
+        think_about, prayer, challenge, sample, published,
+        review_status, reviewer_notes, reviewed_at, created_at, updated_at
+      ) VALUES (
+        ${d.date}, ${d.title}, ${d.theme}, ${d.bibleText}, ${d.memoryVerse}, ${d.reflection},
+        ${d.thinkAbout}, ${d.prayer}, ${d.challenge}, ${d.sample}, ${d.published},
+        ${d.reviewStatus}, ${d.reviewerNotes}, ${d.reviewStatus === "approved" ? nowIso : null},
+        ${nowIso}, ${nowIso}
+      )
+      RETURNING *
+    `;
+    await logAdminAudit(sql, admin, `Created devotional for ${d.date}`, "devotional", Number(created.id));
+    return created;
+  });
+
+  router.put("/api/v1/admin/devotionals/:id", async (ctx) => {
+    const admin = requireAdminPermission(ctx, "devotionals.write");
+    const id = z.coerce.number().int().positive().parse(ctx.params.id);
+    const d = entrySchema.parse(ctx.body);
+    const nowIso = new Date().toISOString();
+    const [updated] = await sql`
+      UPDATE public.devotionals
+      SET date = ${d.date},
+          title = ${d.title},
+          theme = ${d.theme},
+          bible_text = ${d.bibleText},
+          memory_verse = ${d.memoryVerse},
+          reflection = ${d.reflection},
+          think_about = ${d.thinkAbout},
+          prayer = ${d.prayer},
+          challenge = ${d.challenge},
+          sample = ${d.sample},
+          published = ${d.published},
+          review_status = ${d.reviewStatus},
+          reviewer_notes = ${d.reviewerNotes},
+          reviewed_at = CASE WHEN ${d.reviewStatus} = 'approved' THEN COALESCE(reviewed_at, ${nowIso}) ELSE reviewed_at END,
+          updated_at = ${nowIso}
+      WHERE id = ${id}
+      RETURNING *
+    `;
+    if (!updated) throw new HttpError(404, "Devotional entry not found.");
+    await logAdminAudit(sql, admin, `Updated devotional #${id} (${d.date})`, "devotional", id);
+    return updated;
+  });
+
+  router.put("/api/v1/admin/themes/:month", async (ctx) => {
+    const admin = requireAdminPermission(ctx, "devotionals.write");
+    const month = z.coerce.number().int().min(1).max(12).parse(ctx.params.month);
+    const data = z.object({
+      title: z.string().trim().min(1).max(300),
+      description: z.string().trim().max(1000).default(""),
+    }).parse(ctx.body);
+    const [updated] = await sql`
+      INSERT INTO public.monthly_themes (month, title, description)
+      VALUES (${month}, ${data.title}, ${data.description})
+      ON CONFLICT (month) DO UPDATE
+      SET title = EXCLUDED.title, description = EXCLUDED.description
+      RETURNING *
+    `;
+    await logAdminAudit(sql, admin, `Updated monthly theme for month ${month}`, "monthly_theme", month);
+    return updated;
+  });
+
+  // --- 2. Reader Suspension, Online Access Grant/Revoke & Legacy Plans ---
+  router.patch("/api/v1/admin/users/:id/status", async (ctx) => {
+    const admin = requireAdminPermission(ctx, "readers.write");
+    const userId = z.coerce.number().int().positive().parse(ctx.params.id);
+    const data = z.object({
+      status: z.enum(["active", "suspended"]),
+      reason: z.string().trim().max(500).default(""),
+    }).parse(ctx.body);
+    const nowIso = new Date().toISOString();
+    const updated = await sql.begin(async (tx) => {
+      const [row] = await tx`
+        UPDATE public.users
+        SET status = ${data.status},
+            suspended_reason = ${data.status === "suspended" ? data.reason : ""},
+            updated_at = ${nowIso}
+        WHERE id = ${userId} AND role = 'reader'
+        RETURNING id, name, email, status, suspended_reason AS "suspendedReason", updated_at AS "updatedAt"
+      `;
+      if (!row) throw new HttpError(404, "Reader account not found.");
+      if (data.status === "suspended") {
+        await tx`DELETE FROM public.sessions WHERE user_id = ${userId}`;
+      }
+      return row;
+    });
+    await logAdminAudit(sql, admin, `Set reader #${userId} status to ${data.status}`, "user", userId);
+    return { user: updated };
+  });
+
+  router.post("/api/v1/admin/users/:id/online-access/grant", async (ctx) => {
+    const admin = requireAdminPermission(ctx, "readers.write");
+    const userId = z.coerce.number().int().positive().parse(ctx.params.id);
+    const data = z.object({
+      months: z.coerce.number().int().min(1).max(60).default(12),
+      startsAt: z.string().trim().max(60).optional(),
+      expiresAt: z.string().trim().max(60).optional(),
+      reason: z.string().trim().min(2).max(500),
+    }).parse(ctx.body);
+    const now = new Date();
+    const nowIso = now.toISOString();
+    const win = computeEntitlementWindow(now, data.months);
+    const startsAt = data.startsAt || win.startsAt;
+    const expiresAt = data.expiresAt || win.expiresAt;
+    const [entitlement] = await sql`
+      INSERT INTO public.digital_entitlements (
+        user_id, edition_year, access_type, access_scope, status,
+        starts_at, expires_at, duration_months, renewal_count,
+        legacy_persistent, legacy_review_required,
+        granted_by_admin_id, grant_reason, granted_at, updated_at
+      ) VALUES (
+        ${userId}, 2027, 'complimentary', 'edition_2027', 'active',
+        ${startsAt}, ${expiresAt}, ${data.months}, 0,
+        false, false, ${admin.id}, ${data.reason}, ${nowIso}, ${nowIso}
+      )
+      RETURNING *
+    `;
+    await logAdminAudit(sql, admin, `Granted online access (${data.months}m): ${data.reason}`, "user", userId);
+    return { entitlement };
+  });
+
+  router.post("/api/v1/admin/users/:id/online-access/revoke", async (ctx) => {
+    const admin = requireAdminPermission(ctx, "readers.write");
+    const userId = z.coerce.number().int().positive().parse(ctx.params.id);
+    const { reason } = z.object({ reason: z.string().trim().min(2).max(500).default("Revoked by administrator") }).parse(ctx.body || {});
+    const nowIso = new Date().toISOString();
+    const [entitlement] = await sql`
+      UPDATE public.digital_entitlements
+      SET status = 'revoked', revoked_at = ${nowIso}, revoke_reason = ${reason}, updated_at = ${nowIso}
+      WHERE user_id = ${userId} AND status <> 'revoked'
+      RETURNING *
+    `;
+    await logAdminAudit(sql, admin, `Revoked online access: ${reason}`, "user", userId);
+    return { entitlement: entitlement || null };
+  });
+
+  router.patch("/api/v1/admin/plans/:id", async (ctx) => {
+    const admin = requireAdminPermission(ctx, "settings.write");
+    const id = z.coerce.number().int().positive().parse(ctx.params.id);
+    const data = z.object({
+      name: z.string().trim().min(1).max(80),
+      amountKobo: z.number().int().min(100).max(100000000),
+      active: z.boolean(),
+    }).parse(ctx.body);
+    const [updated] = await sql`
+      UPDATE public.subscription_plans
+      SET name = ${data.name}, amount_kobo = ${data.amountKobo}, active = ${data.active}
+      WHERE id = ${id}
+      RETURNING *
+    `;
+    if (!updated) throw new HttpError(404, "Plan not found.");
+    await logAdminAudit(sql, admin, `Updated legacy plan #${id}`, "plan", id);
+    return updated;
+  });
+
+  // --- 3. Online Access, Digital Reconciliation, Payments, Printed/Bulk Orders & Inquiries ---
+  router.get("/api/v1/admin/online-access", async (ctx) => {
+    requireAdminPermission(ctx, "digital_orders.read");
+    const [entitlements, purchases] = await Promise.all([
+      sql`
+        SELECT de.*, u.name AS "userName", u.email AS "userEmail"
+        FROM public.digital_entitlements de
+        INNER JOIN public.users u ON u.id = de.user_id
+        ORDER BY de.id DESC LIMIT 200
+      `,
+      sql`
+        SELECT dp.*, u.name AS "userName", u.email AS "userEmail"
+        FROM public.digital_purchases dp
+        INNER JOIN public.users u ON u.id = dp.user_id
+        ORDER BY dp.id DESC LIMIT 200
+      `,
+    ]);
+    return { entitlements, purchases, items: purchases };
+  });
+
+  router.post("/api/v1/admin/digital-purchases/:id/reconcile", async (ctx) => {
+    const admin = requireAdminPermission(ctx, "digital_orders.write");
+    const id = z.coerce.number().int().positive().parse(ctx.params.id);
+    const data = z.object({
+      action: z.enum(["approve", "reject", "refund", "revoke"]),
+      adminNotes: z.string().trim().max(2000).optional(),
+    }).parse(ctx.body);
+    const nowIso = new Date().toISOString();
+
+    const result = await sql.begin(async (tx) => {
+      const [purchase] = await tx`SELECT * FROM public.digital_purchases WHERE id = ${id} FOR UPDATE`;
+      if (!purchase) throw new HttpError(404, "Digital purchase not found.");
+      const nextStatus =
+        data.action === "approve"
+          ? "succeeded"
+          : data.action === "reject"
+            ? "failed"
+            : data.action === "refund"
+              ? "refunded"
+              : "revoked";
+
+      const [updated] = await tx`
+        UPDATE public.digital_purchases
+        SET status = ${nextStatus},
+            admin_notes = COALESCE(${data.adminNotes ?? null}, admin_notes),
+            verified_by_admin_id = ${admin.id},
+            verified_at = ${data.action === "approve" ? nowIso : purchase.verified_at},
+            updated_at = ${nowIso}
+        WHERE id = ${id}
+        RETURNING *
+      `;
+
+      let entitlement = null;
+      if (data.action === "approve") {
+        const win = computeEntitlementWindow(new Date(), Number(purchase.duration_months) || 12);
+        [entitlement] = await tx`
+          INSERT INTO public.digital_entitlements (
+            user_id, purchase_id, edition_year, access_type, access_scope, status,
+            starts_at, expires_at, duration_months, renewal_count,
+            legacy_persistent, legacy_review_required,
+            granted_by_admin_id, grant_reason, granted_at, updated_at
+          ) VALUES (
+            ${Number(purchase.user_id)}, ${id}, 2027, 'paid', 'edition_2027', 'active',
+            ${win.startsAt}, ${win.expiresAt}, ${Number(purchase.duration_months) || 12}, 0,
+            false, false, ${admin.id}, ${data.adminNotes || "Admin reconciled bank transfer"}, ${nowIso}, ${nowIso}
+          )
+          RETURNING *
+        `;
+      } else if (data.action === "refund" || data.action === "revoke") {
+        await tx`
+          UPDATE public.digital_entitlements
+          SET status = ${data.action === "refund" ? "refunded" : "revoked"},
+              revoked_at = ${nowIso},
+              revoke_reason = ${data.adminNotes || `Admin ${data.action}`},
+              updated_at = ${nowIso}
+          WHERE purchase_id = ${id}
+        `;
+      }
+      return { purchase: updated, entitlement };
+    });
+
+    await logAdminAudit(sql, admin, `Reconciled digital purchase #${id} (${data.action})`, "digital_purchase", id);
+    return { ...result, status: result.purchase.status };
+  });
+
+  router.get("/api/v1/admin/payments", async (ctx) => {
+    requireAdminPermission(ctx, "payments.read");
+    const [digital, printed, legacy] = await Promise.all([
+      sql`SELECT dp.*, u.name AS "userName", u.email AS "userEmail" FROM public.digital_purchases dp INNER JOIN public.users u ON u.id = dp.user_id ORDER BY dp.id DESC LIMIT 200`,
+      sql`SELECT * FROM public.printed_orders WHERE payment_status <> 'pending' ORDER BY id DESC LIMIT 200`,
+      sql`SELECT * FROM public.payments ORDER BY id DESC LIMIT 100`,
+    ]);
+    return { digitalPurchases: digital, printedOrders: printed, legacyPayments: legacy, items: digital };
+  });
+
+  router.get("/api/v1/admin/printed-orders/:id", async (ctx) => {
+    requireAdminPermission(ctx, "printed_orders.read");
+    const id = z.coerce.number().int().positive().parse(ctx.params.id);
+    const [order] = await sql`SELECT * FROM public.printed_orders WHERE id = ${id} LIMIT 1`;
+    if (!order) throw new HttpError(404, "Printed order not found.");
+    const items = await sql`SELECT * FROM public.printed_order_items WHERE order_id = ${id} ORDER BY id ASC`;
+    return { order, items };
+  });
+
+  router.patch("/api/v1/admin/printed-orders/:id", async (ctx) => {
+    const admin = requireAdminPermission(ctx, "printed_orders.write");
+    const id = z.coerce.number().int().positive().parse(ctx.params.id);
+    const data = z.object({
+      deliveryFeeKobo: z.coerce.number().int().min(0).max(1000000000).nullable().optional(),
+      finalTotalKobo: z.coerce.number().int().min(0).max(1000000000).nullable().optional(),
+      paymentStatus: z.enum(["pending", "awaiting_verification", "paid", "failed", "refunded"]).optional(),
+      fulfillmentStatus: z.enum(["new", "awaiting_delivery_quotation", "awaiting_payment", "processing", "ready_for_dispatch", "shipped", "delivered", "cancelled"]).optional(),
+      dispatchExceptionNote: z.string().trim().max(1000).optional(),
+      courierName: z.string().trim().max(120).optional(),
+      trackingReference: z.string().trim().max(160).optional(),
+      adminNotes: z.string().trim().max(3000).optional(),
+    }).parse(ctx.body || {});
+    const nowIso = new Date().toISOString();
+
+    const updated = await sql.begin(async (tx) => {
+      const [existing] = await tx`SELECT * FROM public.printed_orders WHERE id = ${id} FOR UPDATE`;
+      if (!existing) throw new HttpError(404, "Printed order not found.");
+
+      const nextPayment = data.paymentStatus ?? String(existing.payment_status);
+      const nextFulfillment = data.fulfillmentStatus ?? String(existing.fulfillment_status);
+      if (["ready_for_dispatch", "shipped", "delivered"].includes(nextFulfillment) && nextPayment !== "paid") {
+        throw new HttpError(400, "Printed orders cannot be dispatched before payment is confirmed.");
+      }
+
+      const nextFee = data.deliveryFeeKobo !== undefined ? data.deliveryFeeKobo : existing.delivery_fee_kobo;
+      const computedTotal =
+        data.finalTotalKobo !== undefined
+          ? data.finalTotalKobo
+          : nextFee !== null
+            ? Number(existing.subtotal_kobo) + Number(nextFee)
+            : existing.final_total_kobo;
+      const nextQuoteStatus =
+        data.deliveryFeeKobo !== undefined && data.deliveryFeeKobo !== null && existing.delivery_quote_status === "pending_quote"
+          ? "quoted"
+          : String(existing.delivery_quote_status);
+
+      const [row] = await tx`
+        UPDATE public.printed_orders
+        SET delivery_fee_kobo = ${nextFee},
+            final_total_kobo = ${computedTotal},
+            delivery_quote_status = ${nextQuoteStatus},
+            payment_status = ${nextPayment},
+            fulfillment_status = ${nextFulfillment},
+            dispatch_exception_note = COALESCE(${data.dispatchExceptionNote ?? null}, dispatch_exception_note),
+            courier_name = COALESCE(${data.courierName ?? null}, courier_name),
+            tracking_reference = COALESCE(${data.trackingReference ?? null}, tracking_reference),
+            admin_notes = COALESCE(${data.adminNotes ?? null}, admin_notes),
+            verified_by_admin_id = CASE WHEN ${nextPayment} = 'paid' THEN COALESCE(verified_by_admin_id, ${admin.id}) ELSE verified_by_admin_id END,
+            paid_at = CASE WHEN ${nextPayment} = 'paid' THEN COALESCE(paid_at, ${nowIso}) ELSE paid_at END,
+            shipped_at = CASE WHEN ${nextFulfillment} = 'shipped' THEN COALESCE(shipped_at, ${nowIso}) ELSE shipped_at END,
+            delivered_at = CASE WHEN ${nextFulfillment} = 'delivered' THEN COALESCE(delivered_at, ${nowIso}) ELSE delivered_at END,
+            cancelled_at = CASE WHEN ${nextFulfillment} = 'cancelled' THEN COALESCE(cancelled_at, ${nowIso}) ELSE cancelled_at END,
+            refunded_at = CASE WHEN ${nextPayment} = 'refunded' THEN COALESCE(refunded_at, ${nowIso}) ELSE refunded_at END,
+            updated_at = ${nowIso}
+        WHERE id = ${id}
+        RETURNING *
+      `;
+      if (nextPayment === "paid") {
+        await tx`SELECT public.deduct_printed_book_stock_if_available(${id})`;
+      }
+      return row;
+    });
+
+    await logAdminAudit(sql, admin, `Updated printed order #${id}`, "printed_order", id);
+    return { order: updated };
+  });
+
+  router.patch("/api/v1/admin/bulk-orders/:id", async (ctx) => {
+    const admin = requireAdminPermission(ctx, "bulk_orders.write");
+    const id = z.coerce.number().int().positive().parse(ctx.params.id);
+    const data = z.object({
+      status: z.enum(["new", "contacted", "quoted", "approved", "converted", "fulfilled", "archived"]).optional(),
+      unitPriceKobo: z.coerce.number().int().min(100).max(100000000).optional(),
+      discountPercent: z.coerce.number().min(0).max(100).nullable().optional(),
+      quotedTotalKobo: z.coerce.number().int().min(0).max(1000000000).nullable().optional(),
+      agreedTotalKobo: z.coerce.number().int().min(0).max(1000000000).nullable().optional(),
+      quotationSummary: z.string().trim().max(3000).optional(),
+      fulfillmentStatus: z.enum(["pending", "processing", "shipped", "delivered", "cancelled"]).optional(),
+      trackingNote: z.string().trim().max(1000).optional(),
+      contactHistory: z.string().trim().max(4000).optional(),
+      adminNotes: z.string().trim().max(3000).optional(),
+    }).parse(ctx.body || {});
+    const nowIso = new Date().toISOString();
+    const [updated] = await sql`
+      UPDATE public.bulk_orders
+      SET status = COALESCE(${data.status ?? null}, status),
+          unit_price_kobo = COALESCE(${data.unitPriceKobo ?? null}, unit_price_kobo),
+          discount_percent = CASE WHEN ${data.discountPercent !== undefined} THEN ${data.discountPercent ?? null} ELSE discount_percent END,
+          quoted_total_kobo = CASE WHEN ${data.quotedTotalKobo !== undefined} THEN ${data.quotedTotalKobo ?? null} ELSE quoted_total_kobo END,
+          agreed_total_kobo = CASE WHEN ${data.agreedTotalKobo !== undefined} THEN ${data.agreedTotalKobo ?? null} ELSE agreed_total_kobo END,
+          quotation_summary = COALESCE(${data.quotationSummary ?? null}, quotation_summary),
+          fulfillment_status = COALESCE(${data.fulfillmentStatus ?? null}, fulfillment_status),
+          tracking_note = COALESCE(${data.trackingNote ?? null}, tracking_note),
+          contact_history = COALESCE(${data.contactHistory ?? null}, contact_history),
+          admin_notes = COALESCE(${data.adminNotes ?? null}, admin_notes),
+          updated_at = ${nowIso}
+      WHERE id = ${id}
+      RETURNING *
+    `;
+    if (!updated) throw new HttpError(404, "Bulk order not found.");
+    await logAdminAudit(sql, admin, `Updated bulk order #${id}`, "bulk_order", id);
+    return updated;
+  });
+
+  router.get("/api/v1/admin/inquiries", async (ctx) => {
+    requireAdminPermission(ctx, "printed_orders.read");
+    const items = await sql`SELECT * FROM public.hardcover_inquiries ORDER BY id DESC LIMIT 200`;
+    return { items, total: items.length };
+  });
+
+  router.patch("/api/v1/admin/inquiries/:id", async (ctx) => {
+    const admin = requireAdminPermission(ctx, "printed_orders.write");
+    const id = z.coerce.number().int().positive().parse(ctx.params.id);
+    const data = z.object({
+      status: z.enum(["new", "reviewed", "contacted", "fulfilled", "archived"]),
+      adminNotes: z.string().trim().max(2000).optional(),
+    }).parse(ctx.body);
+    const [updated] = await sql`
+      UPDATE public.hardcover_inquiries
+      SET status = ${data.status},
+          admin_notes = COALESCE(${data.adminNotes ?? null}, admin_notes),
+          updated_at = ${new Date().toISOString()}
+      WHERE id = ${id}
+      RETURNING *
+    `;
+    if (!updated) throw new HttpError(404, "Inquiry not found.");
+    await logAdminAudit(sql, admin, `Updated inquiry #${id} (${data.status})`, "inquiry", id);
+    return updated;
+  });
+
+  // --- 4. Admin Notification Campaigns & Worker ---
+  router.get("/api/v1/admin/notifications/readers", async (ctx) => {
+    requireAdminPermission(ctx, "notifications.read");
+    const q = (ctx.query.get("search") || ctx.query.get("q") || "").trim().toLowerCase();
+    const rows = await sql`
+      SELECT id, name, email, status FROM public.users
+      WHERE role = 'reader' ORDER BY id DESC LIMIT 200
+    `;
+    const items = q
+      ? rows.filter((r) => `${r.name} ${r.email}`.toLowerCase().includes(q))
+      : rows;
+    return { items };
+  });
+
+  router.post("/api/v1/admin/notifications/preview", async (ctx) => {
+    requireAdminPermission(ctx, "notifications.read");
+    const data = z.object({
+      targetType: z.enum(["individual", "all", "segment"]),
+      targetUserId: z.coerce.number().int().positive().optional(),
+      category: z.enum(["announcement", "account", "system", "subscription"]).default("announcement"),
+    }).parse(ctx.body || {});
+    const users = data.targetType === "individual" && data.targetUserId
+      ? await sql`SELECT u.id, COALESCE(np.announcements_enabled, false) AS announcements_enabled FROM public.users u LEFT JOIN public.notification_preferences np ON np.user_id = u.id WHERE u.id = ${data.targetUserId} AND u.role = 'reader' AND u.status = 'active'`
+      : await sql`SELECT u.id, COALESCE(np.announcements_enabled, false) AS announcements_enabled FROM public.users u LEFT JOIN public.notification_preferences np ON np.user_id = u.id WHERE u.role = 'reader' AND u.status = 'active'`;
+    const eligible = data.category === "announcement" ? users.filter((u) => Boolean(u.announcements_enabled)) : users;
+    return { eligibleCount: eligible.length, skippedOptOutCount: users.length - eligible.length, totalMatched: users.length };
+  });
+
+  router.get("/api/v1/admin/notifications/campaigns", async (ctx) => {
+    requireAdminPermission(ctx, "notifications.read");
+    const items = await sql`SELECT * FROM public.admin_notification_campaigns ORDER BY id DESC LIMIT 50`;
+    return { items };
+  });
+
+  router.post("/api/v1/admin/notifications/campaigns", async (ctx) => {
+    const admin = requireAdminPermission(ctx, "notifications.broadcast");
+    const data = z.object({
+      targetType: z.enum(["individual", "all", "segment"]),
+      targetSegment: z.string().trim().max(40).optional(),
+      targetUserId: z.coerce.number().int().positive().optional(),
+      category: z.enum(["announcement", "account", "system", "subscription"]).default("announcement"),
+      title: z.string().trim().min(2).max(120),
+      body: z.string().trim().min(4).max(600),
+      actionUrl: z.string().trim().max(240).default("/dashboard"),
+      scheduledFor: z.string().trim().max(64).nullable().optional(),
+      idempotencyKey: z.string().trim().min(8).max(120).optional(),
+    }).parse(ctx.body);
+    const nowIso = new Date().toISOString();
+    if (data.scheduledFor && data.scheduledFor <= nowIso) {
+      throw new HttpError(400, "Scheduled delivery time must be in the future.");
+    }
+    const idempotencyKey = data.idempotencyKey || `nc_${admin.id}_${Date.now()}_${newToken(4)}`;
+    const status = data.scheduledFor ? "scheduled" : "queued";
+    const [campaign] = await sql`
+      INSERT INTO public.admin_notification_campaigns (
+        created_by_admin_id, actor_name, actor_email, target_type, target_segment,
+        target_user_id, category, title, body, action_url, idempotency_key,
+        status, scheduled_for, confirmed_by_admin, created_at, updated_at
+      ) VALUES (
+        ${admin.id}, ${admin.name}, ${admin.email}, ${data.targetType}, ${data.targetSegment || ""},
+        ${data.targetUserId ?? null}, ${data.category}, ${data.title}, ${data.body}, ${data.actionUrl},
+        ${idempotencyKey}, ${status}, ${data.scheduledFor || null}, true, ${nowIso}, ${nowIso}
+      )
+      RETURNING *
+    `;
+    await logAdminAudit(sql, admin, `Created notification campaign #${Number(campaign.id)}`, "notification_campaign", Number(campaign.id));
+    return { campaign };
+  });
+
+  router.post("/api/v1/admin/notifications/campaigns/:id/cancel", async (ctx) => {
+    const admin = requireAdminPermission(ctx, "notifications.write");
+    const id = z.coerce.number().int().positive().parse(ctx.params.id);
+    const [campaign] = await sql`
+      UPDATE public.admin_notification_campaigns
+      SET status = 'cancelled', updated_at = ${new Date().toISOString()}
+      WHERE id = ${id} AND status IN ('scheduled', 'queued')
+      RETURNING *
+    `;
+    if (!campaign) throw new HttpError(404, "Cancellable notification campaign not found.");
+    await logAdminAudit(sql, admin, `Cancelled notification campaign #${id}`, "notification_campaign", id);
+    return { campaign };
+  });
+
+  router.post("/api/v1/admin/notifications/run-worker", async (ctx) => {
+    requireAdminPermission(ctx, "notifications.write");
+    return await runNotificationWorkerBatch(sql, ctx.config, 25);
+  });
+
+  // --- 5. Admin Email Campaigns & Worker ---
+  router.post("/api/v1/admin/email/campaigns/preview", async (ctx) => {
+    requireAdminPermission(ctx, "notifications.read");
+    const data = z.object({
+      targetType: z.enum(["individual", "segment", "all"]),
+      targetUserId: z.coerce.number().int().positive().optional(),
+      audienceChannel: z.enum(["announcements", "community_updates"]).default("announcements"),
+    }).parse(ctx.body || {});
+    const users = data.targetType === "individual" && data.targetUserId
+      ? await sql`SELECT u.id, COALESCE(np.email_announcements_enabled, false) AS ann, COALESCE(np.email_community_updates_enabled, false) AS comm, COALESCE(np.email_suppressed_reason, '') AS supp FROM public.users u LEFT JOIN public.notification_preferences np ON np.user_id = u.id WHERE u.id = ${data.targetUserId} AND u.role = 'reader' AND u.status = 'active'`
+      : await sql`SELECT u.id, COALESCE(np.email_announcements_enabled, false) AS ann, COALESCE(np.email_community_updates_enabled, false) AS comm, COALESCE(np.email_suppressed_reason, '') AS supp FROM public.users u LEFT JOIN public.notification_preferences np ON np.user_id = u.id WHERE u.role = 'reader' AND u.status = 'active'`;
+    const eligible = users.filter((u) => !u.supp && (data.audienceChannel === "announcements" ? Boolean(u.ann) : Boolean(u.comm)));
+    const quota = await getEmailQuotaSnapshot(sql, ctx.config);
+    return { eligibleCount: eligible.length, skippedOptOutCount: users.length - eligible.length, quota };
+  });
+
+  router.post("/api/v1/admin/email/campaigns", async (ctx) => {
+    const admin = requireAdminPermission(ctx, "notifications.broadcast");
+    const data = z.object({
+      targetType: z.enum(["individual", "segment", "all"]),
+      targetSegment: z.string().trim().max(40).optional(),
+      targetUserId: z.coerce.number().int().positive().optional(),
+      audienceChannel: z.enum(["announcements", "community_updates"]).default("announcements"),
+      title: z.string().trim().min(2).max(140),
+      body: z.string().trim().min(4).max(4000),
+      actionPath: z.string().trim().max(240).default("/dashboard"),
+      actionLabel: z.string().trim().min(2).max(60).default("Open Balanced Life App"),
+      scheduledFor: z.string().trim().max(64).nullable().optional(),
+      idempotencyKey: z.string().trim().min(8).max(120).optional(),
+    }).parse(ctx.body);
+    const nowIso = new Date().toISOString();
+    if (data.scheduledFor && data.scheduledFor <= nowIso) {
+      throw new HttpError(400, "Scheduled delivery time must be in the future.");
+    }
+    const idempotencyKey = data.idempotencyKey || `ec_${admin.id}_${Date.now()}_${newToken(4)}`;
+    const users = data.targetType === "individual" && data.targetUserId
+      ? await sql`SELECT u.id, u.name, u.email, COALESCE(np.email_announcements_enabled, false) AS ann, COALESCE(np.email_community_updates_enabled, false) AS comm, COALESCE(np.email_suppressed_reason, '') AS supp FROM public.users u LEFT JOIN public.notification_preferences np ON np.user_id = u.id WHERE u.id = ${data.targetUserId} AND u.role = 'reader' AND u.status = 'active'`
+      : await sql`SELECT u.id, u.name, u.email, COALESCE(np.email_announcements_enabled, false) AS ann, COALESCE(np.email_community_updates_enabled, false) AS comm, COALESCE(np.email_suppressed_reason, '') AS supp FROM public.users u LEFT JOIN public.notification_preferences np ON np.user_id = u.id WHERE u.role = 'reader' AND u.status = 'active'`;
+    const eligible = users.filter((u) => !u.supp && (data.audienceChannel === "announcements" ? Boolean(u.ann) : Boolean(u.comm)));
+
+    const [campaign] = await sql`
+      INSERT INTO public.email_campaigns (
+        created_by_admin_id, actor_name, actor_email, target_type, target_segment,
+        target_user_id, email_type, subject, body_text, action_label, action_url,
+        idempotency_key, status, scheduled_for, eligible_count, skipped_opt_out_count,
+        confirmed_by_admin, created_at, updated_at
+      ) VALUES (
+        ${admin.id}, ${admin.name}, ${admin.email}, ${data.targetType}, ${data.targetSegment || ""},
+        ${data.targetUserId ?? null}, ${data.audienceChannel === "community_updates" ? "community_update" : "announcement"},
+        ${data.title}, ${data.body}, ${data.actionLabel}, ${data.actionPath},
+        ${idempotencyKey}, ${data.scheduledFor ? "scheduled" : "queued"}, ${data.scheduledFor || null},
+        ${eligible.length}, ${users.length - eligible.length}, true, ${nowIso}, ${nowIso}
+      )
+      RETURNING *
+    `;
+
+    if (!data.scheduledFor) {
+      for (const u of eligible) {
+        const unsubToken = createUnsubscribeToken(ctx.config, Number(u.id), data.audienceChannel);
+        const rendered = renderEmailTemplate("admin_announcement", {
+          name: String(u.name || "Reader"),
+          subject: data.title,
+          body: data.body,
+          actionLabel: data.actionLabel,
+          actionUrl: `${ctx.config.appOrigin}${data.actionPath.startsWith("/") ? data.actionPath : "/" + data.actionPath}`,
+          unsubscribeUrl: `${ctx.config.appOrigin}/unsubscribe?token=${encodeURIComponent(unsubToken)}`,
+        });
+        await enqueueEmail(sql, {
+          userId: Number(u.id),
+          campaignId: Number(campaign.id),
+          createdByAdminId: admin.id,
+          recipientEmail: String(u.email),
+          recipientName: String(u.name || ""),
+          templateKey: "admin_announcement",
+          channelKind: "optional",
+          subject: rendered.subject,
+          htmlBody: rendered.html,
+          textBody: rendered.text,
+          idempotencyKey: `camp_${Number(campaign.id)}_u_${Number(u.id)}`,
+        });
+      }
+    }
+
+    await logAdminAudit(sql, admin, `Created email campaign #${Number(campaign.id)}`, "email_campaign", Number(campaign.id));
+    return { campaign };
+  });
+
+  router.post("/api/v1/admin/email/campaigns/:id/cancel", async (ctx) => {
+    const admin = requireAdminPermission(ctx, "notifications.write");
+    const id = z.coerce.number().int().positive().parse(ctx.params.id);
+    const nowIso = new Date().toISOString();
+    const [campaign] = await sql`
+      UPDATE public.email_campaigns
+      SET status = 'cancelled', updated_at = ${nowIso}
+      WHERE id = ${id} AND status IN ('scheduled', 'queued', 'paused')
+      RETURNING *
+    `;
+    if (!campaign) throw new HttpError(404, "Cancellable email campaign not found.");
+    await sql`UPDATE public.email_queue SET status = 'cancelled', locked_until = NULL, updated_at = ${nowIso} WHERE campaign_id = ${id} AND status IN ('pending', 'retrying')`;
+    await logAdminAudit(sql, admin, `Cancelled email campaign #${id}`, "email_campaign", id);
+    return { campaign };
+  });
+
+  router.post("/api/v1/admin/email/campaigns/:id/resume", async (ctx) => {
+    const admin = requireAdminPermission(ctx, "notifications.write");
+    const id = z.coerce.number().int().positive().parse(ctx.params.id);
+    const nowIso = new Date().toISOString();
+    const [campaign] = await sql`
+      UPDATE public.email_campaigns
+      SET status = 'queued', pause_reason = '', updated_at = ${nowIso}
+      WHERE id = ${id} AND status = 'paused'
+      RETURNING *
+    `;
+    if (!campaign) throw new HttpError(404, "Paused email campaign not found.");
+    await logAdminAudit(sql, admin, `Resumed email campaign #${id}`, "email_campaign", id);
+    return { campaign };
+  });
+
+  router.post("/api/v1/admin/email/run-worker", async (ctx) => {
+    requireAdminPermission(ctx, "notifications.write");
+    return await runEmailWorkerBatch(sql, ctx.config, 25);
+  });
+
+  // --- 6. Staff RBAC Update ---
+  router.patch("/api/v1/admin/staff/:id", async (ctx) => {
+    const owner = requireOwner(ctx);
+    const staffId = z.coerce.number().int().positive().parse(ctx.params.id);
+    const data = z.object({
+      name: z.string().trim().min(2).max(100).optional(),
+      role: z.enum(ADMIN_ROLES as [string, ...string[]]).optional(),
+      status: z.enum(["active", "suspended"]).optional(),
+      suspendedReason: z.string().trim().max(500).optional(),
+      customPermissions: z.array(z.enum(GRANTABLE_CUSTOM_PERMISSIONS)).optional(),
+      unlock: z.boolean().optional(),
+    }).parse(ctx.body || {});
+
+    if (staffId === owner.id) {
+      if (data.status === "suspended") throw new HttpError(400, "You cannot suspend your own owner account.");
+      if (data.role && data.role !== "owner") throw new HttpError(400, "You cannot demote your own owner role.");
+    }
+
+    const nowIso = new Date().toISOString();
+    const updated = await sql.begin(async (tx) => {
+      const [row] = await tx`
+        UPDATE public.admin_users
+        SET name = COALESCE(${data.name ?? null}, name),
+            role = COALESCE(${data.role ?? null}, role),
+            status = COALESCE(${data.status ?? null}, status),
+            suspended_reason = CASE WHEN ${data.status === "suspended"} THEN COALESCE(${data.suspendedReason ?? ""}, suspended_reason) WHEN ${data.status === "active"} THEN '' ELSE suspended_reason END,
+            custom_permissions_json = COALESCE(${data.customPermissions ? JSON.stringify(data.customPermissions) : null}, custom_permissions_json),
+            failed_login_attempts = CASE WHEN ${Boolean(data.unlock)} THEN 0 ELSE failed_login_attempts END,
+            locked_until = CASE WHEN ${Boolean(data.unlock)} THEN NULL ELSE locked_until END,
+            updated_at = ${nowIso}
+        WHERE id = ${staffId}
+        RETURNING *
+      `;
+      if (!row) throw new HttpError(404, "Staff administrator not found.");
+      if (data.status === "suspended") {
+        await tx`DELETE FROM public.admin_sessions WHERE admin_id = ${staffId}`;
+      }
+      return row;
+    });
+
+    await logAdminAudit(sql, owner, `Updated staff administrator #${staffId}`, "admin_user", staffId);
+    return { staff: toPublicAdmin(updated, false) };
+  });
+}
+

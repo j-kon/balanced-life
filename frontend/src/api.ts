@@ -31,16 +31,18 @@ async function executeRequest<T>(
   body: unknown,
   method: string,
 ): Promise<T> {
+  const isMutation = !["GET", "HEAD", "OPTIONS"].includes(method.toUpperCase());
+  const headers: Record<string, string> = {};
+  if (isMutation) {
+    headers["X-Requested-With"] = "BalancedLife";
+  }
+  if (body !== undefined) {
+    headers["Content-Type"] = "application/json";
+  }
   const res = await fetch("/api/v1" + path, {
     method,
     credentials: "same-origin",
-    headers:
-      body === undefined
-        ? {}
-        : {
-            "Content-Type": "application/json",
-            "X-Requested-With": "BalancedLife",
-          },
+    headers,
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   const rawText = await res.text();

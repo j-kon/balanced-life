@@ -2,16 +2,25 @@
 
 Production-oriented full-stack web application and mobile Progressive Web App (PWA) for **Cossy Teens Consult Enterprises** (*Building Minds. Shaping Character. Creating Balanced Lives.*), featuring the 2027 daily devotional by **Mrs. Adindu Ogechukwu Constance Nwisi**.
 
-Built with **React 19, Vite, TypeScript, and Tailwind CSS** on the frontend, and **Fastify, TypeScript, Drizzle ORM, SQLite, and Zod** on the backend.
+Built with **React 19, Vite, TypeScript, and Tailwind CSS** on the frontend, hosted on **Cloudflare Pages Free**, and powered in production by **Supabase PostgreSQL + Supabase Edge Functions** (with a local **Fastify + Drizzle ORM + SQLite** development stack in `backend/`).
+
+## Production Architecture & Live URLs
+
+- **Reader PWA (Cloudflare Pages Free)**: `https://balanced-life-reader.pages.dev` (`frontend/`)
+- **Administration Portal (Cloudflare Pages Free)**: `https://balanced-life-admin.pages.dev` (`admin/`)
+- **Database & Serverless API (Supabase Free)**: Project `balanced-life` (`aoymshvnjqdpdyyisqxy`), PostgreSQL 17 with RLS enabled and zero direct client privileges across all 38 tables, plus `balanced-life-api` and `balanced-life-worker` Edge Functions.
+- **Same-Origin Authenticated API Proxy**: Both Cloudflare Pages apps proxy `/api/v1/*` exclusively via Pages Functions (`frontend/functions/api/v1/[[path]].ts` and `admin/functions/api/v1/[[path]].ts`), scoped by `_routes.json` to conserve the free-tier Workers allowance. Each proxy authenticates to `balanced-life-api` using a shared encrypted secret (`CLOUDFLARE_PROXY_SECRET`) and forwards only Cloudflare's authoritative `cf-connecting-ip` (`X-Balanced-Client-IP`) so sensitive PostgreSQL auth rate limits cannot be bypassed with spoofed `X-Forwarded-For` headers.
+- **Security & PWA Headers**: Configured via `frontend/public/_headers` and `admin/public/_headers` (CSP, HSTS, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy`, `Cache-Control: no-cache` + `Service-Worker-Allowed: /` on `/sw.js`, and `X-Robots-Tag: noindex, nofollow` on Admin).
 
 ## Repository Structure
 
 ```text
 CTC/
-  frontend/             # Public & Reader React + Vite PWA (localhost:5173 -> https://cossyteens.com)
-  admin/                # Separate Administration React + Vite Portal (localhost:5174 -> https://admin.cossyteens.com)
-  backend/              # Fastify + Drizzle + SQLite API, migrations, CLI scripts & tests (localhost:4000)
-  private/              # Private PDF manuscript and local SQLite backups (never served publicly)
+  frontend/             # Public & Reader React + Vite PWA + Cloudflare Pages Function (/api/v1/*)
+  admin/                # Separate Administration React + Vite Portal + Cloudflare Pages Function (/api/v1/*)
+  supabase/             # PostgreSQL migrations, Edge Functions (balanced-life-api, balanced-life-worker) & runbook
+  backend/              # Local Fastify + Drizzle + SQLite API, migrations, CLI scripts & tests (localhost:4000)
+  private/              # Private PDF manuscript and local SQLite backups (gitignored, never served publicly)
   package.json          # Workspace scripts and shared dev dependencies
   package-lock.json
   README.md
@@ -49,13 +58,35 @@ npm run admin:create
 2. Choose an administrator role: `owner`, `content_editor`, `orders_manager`, or `finance_manager`.
 3. Sign in at the Administration Portal (`http://localhost:5174/login`), scan the TOTP QR code with Google Authenticator / 1Password / Authy on your first login, verify your 6-digit code, and save your 8 single-use backup recovery codes.
 
-## Production Deployment & Reverse Proxy Separation
+## Production Deployment (Cloudflare Pages + Supabase)
 
-Deploy two independent static builds (`frontend/dist` for `https://cossyteens.com` and `admin/dist` for `https://admin.cossyteens.com`), each proxying `/api/` on its **own origin** to the Fastify backend:
+Both frontends deploy to **Cloudflare Pages Free** and proxy `/api/v1/*` to the **Supabase Edge Function** (`balanced-life-api`) over an authenticated proxy channel (`CLOUDFLARE_PROXY_SECRET`):
 
-- Proxy `https://cossyteens.com/api/*` -> backend (`APP_ORIGIN=https://cossyteens.com`, sends `balanced_session` host-only HTTP-only Strict cookie).
-- Proxy `https://admin.cossyteens.com/api/*` -> backend (`ADMIN_ORIGIN=https://admin.cossyteens.com`, sends `balanced_admin_session` host-only HTTP-only Strict cookie).
-- Set `NODE_ENV=production` and a strong random `ADMIN_MFA_ENCRYPTION_KEY` (32+ bytes) in production so `Secure` cookies and AES-256-GCM MFA encryption keys are enforced.
+- **Reader Origin**: `https://balanced-life-reader.pages.dev` (`APP_ORIGIN`, host-only `HttpOnly; Secure; SameSite=Strict` `balanced_session` cookie).
+- **Admin Origin**: `https://balanced-life-admin.pages.dev` (`ADMIN_ORIGIN`, host-only `HttpOnly; Secure; SameSite=Strict` `balanced_admin_session` cookie + TOTP MFA).
+
+### Deployment Commands
+
+```bash
+# 1. Build both React/Vite applications
+(cd frontend && ../node_modules/.bin/vite build)
+(cd admin && ../node_modules/.bin/vite build)
+
+# 2. Deploy Supabase Edge Functions
+npx supabase functions deploy balanced-life-api --no-verify-jwt --import-map supabase/functions/deno.json
+npx supabase functions deploy balanced-life-worker --no-verify-jwt --import-map supabase/functions/deno.json
+
+# 3. Deploy Reader and Admin apps (with Pages Functions, _routes.json, and _headers) to Cloudflare Pages
+(cd frontend && npx wrangler pages deploy dist --project-name balanced-life-reader --branch main)
+(cd admin && npx wrangler pages deploy dist --project-name balanced-life-admin --branch main)
+
+# 4. Configure shared proxy secret & allowed origins (never commit secrets)
+npx supabase secrets set APP_ORIGIN="https://balanced-life-reader.pages.dev" ADMIN_ORIGIN="https://balanced-life-admin.pages.dev" CLOUDFLARE_PROXY_SECRET="<32-byte-secret>"
+npx wrangler pages secret put CLOUDFLARE_PROXY_SECRET --project-name balanced-life-reader
+npx wrangler pages secret put CLOUDFLARE_PROXY_SECRET --project-name balanced-life-admin
+```
+
+> **Note:** Paystack (`PAYSTACK_ENABLED=false`) and transactional/campaign email delivery remain intentionally disabled in production until payment keys and verified sender DNS records are configured.
 
 ## Root Commands
 

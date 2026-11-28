@@ -1,0 +1,22 @@
+project_id = "aoymshvnjqdpdyyisqxy"
+
+[api]
+enabled = true
+port = 54321
+schemas = ["public"]
+extra_search_path = ["public"]
+max_rows = 1000
+
+[db]
+port = 54322
+major_version = 15
+
+[functions.balanced-life-api]
+verify_jwt = false
+
+[functions.balanced-life-worker]
+verify_jwt = false
+
+[functions.balanced-life-preview]
+verify_jwt = true
+

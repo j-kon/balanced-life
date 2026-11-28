@@ -234,6 +234,17 @@ function ensureSeededE2EDevotionals(sqlite: Database.Database, now: string) {
       sample: 0,
       published: 0,
       reviewStatus: "pending_review",
+      reviewerNotes: "",
+      reviewedAt: null as string | null,
+    },
+    {
+      date: "2027-02-13",
+      title: "Purity of Heart",
+      sample: 0,
+      published: 0,
+      reviewStatus: "needs_revision",
+      reviewerNotes:
+        "Nested section label detected during extraction; verify field boundaries against manuscript page 27 before approval.",
       reviewedAt: null as string | null,
     },
   ];
@@ -242,7 +253,7 @@ function ensureSeededE2EDevotionals(sqlite: Database.Database, now: string) {
     `INSERT INTO devotionals (
       date, title, theme, bible_text, memory_verse, reflection, think_about, prayer, challenge,
       sample, published, source_pages, created_at, updated_at, review_status, reviewer_notes, reviewed_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'e2e-seed', ?, ?, ?, '', ?)`,
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'e2e-seed', ?, ?, ?, ?, ?)`,
   );
 
   for (const entry of seedEntries) {
@@ -265,6 +276,7 @@ function ensureSeededE2EDevotionals(sqlite: Database.Database, now: string) {
         now,
         now,
         entry.reviewStatus,
+        entry.reviewerNotes || "",
         entry.reviewedAt,
       );
     }
@@ -1974,6 +1986,28 @@ test.describe("End-to-End Production Workflows", () => {
     const resetPage = await readerResetCtx.newPage();
 
     // Verify Send Verification Code remains clickable and shows honest error when email is unconfigured
+    await resetPage.route("**/api/v1/config", async (route) => {
+      const response = await route.fetch();
+      const json = (await response.json()) as Record<string, unknown>;
+      json.email = {
+        configured: false,
+        provider: "none",
+        fromName: "The Balanced Life Devotional",
+        replyTo: "cossyteensconsult@gmail.com",
+      };
+      await route.fulfill({ response, json });
+    });
+    await resetPage.route("**/api/v1/auth/forgot-password", async (route) => {
+      await route.fulfill({
+        status: 503,
+        contentType: "application/json",
+        body: JSON.stringify({
+          error:
+            "Automated password recovery emails are not configured. Contact cossyteensconsult@gmail.com for recovery support.",
+        }),
+      });
+    });
+
     await resetPage.goto("/forgot-password");
     await expect(
       resetPage.getByText(/Email delivery not configured yet/i),
@@ -1988,6 +2022,8 @@ test.describe("End-to-End Production Workflows", () => {
       resetPage.getByText(/Automated password recovery emails are not configured/i),
     ).toBeVisible();
 
+    await resetPage.unroute("**/api/v1/config");
+    await resetPage.unroute("**/api/v1/auth/forgot-password");
     await resetPage.route("**/api/v1/config", async (route) => {
       const response = await route.fetch();
       const json = (await response.json()) as Record<string, unknown>;

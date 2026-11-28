@@ -8,6 +8,7 @@
     "db:migrate": "node --import tsx scripts/migrate.ts",
     "db:backup": "node --import tsx scripts/backup-db.ts",
     "db:restore-verify": "node --import tsx scripts/backup-db.ts --verify",
+    "db:import-postgres": "node --import tsx scripts/import-sqlite-to-postgres.ts",
     "admin:create": "node --import tsx scripts/create-admin.ts",
     "test": "node --import tsx --test tests/*.test.ts",
     "lint": "tsc --noEmit && eslint src tests scripts",

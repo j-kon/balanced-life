@@ -192,7 +192,7 @@ export function DigitalEditionPage() {
 
   const priceKobo = config.settings.digitalEditionPriceKobo;
   const durationMonths =
-    data?.product.durationMonths ||
+    data?.product?.durationMonths ||
     config.settings.digitalAccessDurationMonths ||
     12;
   const available = config.settings.digitalEditionAvailability === "available";
@@ -476,11 +476,13 @@ export function DigitalEditionPage() {
                       <div className="notice">
                         <AlertCircle size={20} />
                         <div>
-                          <strong>Online checkout is not available yet</strong>
+                          <strong>Online payments are coming soon</strong>
                           <p>
-                            Online payments are not available yet. Please
-                            contact us or use bank transfer below; no payment
-                            has been taken.
+                            Online checkout is not available yet while we
+                            finalize live payment setup. Existing paid and
+                            administrator-granted access remains active. Please
+                            contact us for assistance; no payment has been
+                            taken.
                           </p>
                         </div>
                       </div>
@@ -1121,7 +1123,11 @@ export function BookstorePage() {
                 <div className="stack">
                   <div className="panel stack">
                     <div className="section-title" style={{ margin: 0 }}>
-                      <h4>Pay Online via Paystack</h4>
+                      <h4>
+                        {config.payments.configured
+                          ? "Pay Online via Paystack"
+                          : "Online Payments"}
+                      </h4>
                       <CreditCard size={18} />
                     </div>
                     {config.payments.configured ? (
@@ -1168,10 +1174,18 @@ export function BookstorePage() {
                         via Paystack <ArrowRight size={16} />
                       </button>
                     ) : (
-                      <p className="muted">
-                        Online card checkout is not configured yet. Please use
-                        official bank transfer below.
-                      </p>
+                      <div className="notice">
+                        <AlertCircle size={18} />
+                        <div>
+                          <strong>Online payments are coming soon</strong>
+                          <p>
+                            Online card checkout is temporarily unavailable
+                            while we finalize live payment setup. Please contact
+                            our team or use bank transfer when enabled; no
+                            payment has been taken.
+                          </p>
+                        </div>
+                      </div>
                     )}
                   </div>
 

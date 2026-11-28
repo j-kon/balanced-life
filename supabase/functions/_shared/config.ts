@@ -1,0 +1,189 @@
+// Server-side configuration for Supabase Edge Functions.
+// Never expose service role keys or secrets to client responses.
+
+export type EdgeEnvConfig = {
+  environment: string;
+  isProduction: boolean;
+  appOrigin: string;
+  adminOrigin: string;
+  allowedReaderOrigins: Set<string>;
+  allowedAdminOrigins: Set<string>;
+  supabaseUrl: string;
+  supabaseDbUrl: string;
+  adminMfaEncryptionKey: string;
+  adminSessionIdleMinutes: number;
+  adminSessionMaxHours: number;
+  workerSecret: string;
+  cloudflareProxySecret: string;
+  paystack: {
+    configured: boolean;
+    mode: "test" | "live" | "unconfigured";
+    secretKey: string;
+    publicKey: string | null;
+    webhookSecret: string;
+  };
+  email: {
+    configured: boolean;
+    provider: "resend" | "postmark" | "webhook" | "capture" | "none";
+    apiKey: string;
+    webhookUrl: string;
+    webhookSecret: string;
+    from: string;
+    fromName: string;
+    replyTo: string;
+    domainVerified: boolean;
+    dailyLimit: number;
+    monthlyLimit: number;
+    transactionalReserve: number;
+  };
+  security: {
+    passwordResetHmacKey: string;
+    unsubscribeHmacKey: string;
+  };
+  webPush: {
+    configured: boolean;
+    publicKey: string | null;
+    privateKey: string;
+    subject: string;
+  };
+};
+
+function env(key: string): string {
+  return (Deno.env.get(key) || "").trim();
+}
+
+function parseOriginList(raw: string, fallback: string): string[] {
+  const list = raw
+    .split(",")
+    .map((s) => s.trim().replace(/\/$/, ""))
+    .filter(Boolean);
+  return list.length > 0 ? list : [fallback];
+}
+
+function parseQuotaInt(raw: string, fallback: number, min: number): number {
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || !Number.isInteger(parsed) || parsed < min) {
+    return fallback;
+  }
+  return parsed;
+}
+
+export function getEdgeConfig(): EdgeEnvConfig {
+  const environment = env("APP_ENV") || env("NODE_ENV") || "production";
+  const isProduction = environment === "production";
+
+  const readerOrigins = parseOriginList(
+    env("APP_ORIGIN"),
+    "https://balanced-life-reader.pages.dev",
+  );
+  const adminOrigins = parseOriginList(
+    env("ADMIN_ORIGIN"),
+    "https://balanced-life-admin.pages.dev",
+  );
+
+  const allowedReaderOrigins = new Set(
+    isProduction
+      ? readerOrigins
+      : [...readerOrigins, "http://localhost:5173", "http://127.0.0.1:5173"],
+  );
+  const allowedAdminOrigins = new Set(
+    isProduction
+      ? adminOrigins
+      : [...adminOrigins, "http://localhost:5174", "http://127.0.0.1:5174"],
+  );
+
+  const paystackSecretKey = env("PAYSTACK_SECRET_KEY");
+  const paystackPublicKey = env("PAYSTACK_PUBLIC_KEY");
+  const paystackWebhookSecret = env("PAYSTACK_WEBHOOK_SECRET") || paystackSecretKey;
+  const paystackExplicitlyDisabled = env("PAYSTACK_ENABLED").toLowerCase() === "false";
+  const paystackConfigured = !paystackExplicitlyDisabled && Boolean(paystackSecretKey);
+  const paystackMode = !paystackConfigured
+    ? "unconfigured"
+    : paystackSecretKey.startsWith("sk_live_")
+      ? "live"
+      : "test";
+
+  const emailApiKey =
+    env("EMAIL_API_KEY") || env("RESEND_API_KEY") || env("POSTMARK_SERVER_TOKEN");
+  const emailWebhookUrl =
+    env("EMAIL_WEBHOOK_URL") || env("PASSWORD_RESET_WEBHOOK_URL");
+  const rawProvider = env("EMAIL_PROVIDER").toLowerCase();
+  const emailProvider: EdgeEnvConfig["email"]["provider"] =
+    rawProvider === "resend" ||
+    rawProvider === "postmark" ||
+    rawProvider === "webhook" ||
+    rawProvider === "capture" ||
+    rawProvider === "none"
+      ? rawProvider
+      : env("POSTMARK_SERVER_TOKEN")
+        ? "postmark"
+        : emailApiKey
+          ? "resend"
+          : emailWebhookUrl
+            ? "webhook"
+            : "none";
+
+  const dailyLimit = parseQuotaInt(env("EMAIL_DAILY_LIMIT"), 100, 1);
+  const monthlyLimit = parseQuotaInt(env("EMAIL_MONTHLY_LIMIT"), 3000, dailyLimit);
+  const transactionalReserve = Math.min(
+    dailyLimit,
+    parseQuotaInt(env("EMAIL_TRANSACTIONAL_RESERVE"), Math.min(20, dailyLimit), 0),
+  );
+
+  const emailConfigured =
+    (emailProvider === "resend" && Boolean(emailApiKey)) ||
+    (emailProvider === "postmark" && Boolean(emailApiKey)) ||
+    (emailProvider === "webhook" && Boolean(emailWebhookUrl)) ||
+    emailProvider === "capture";
+
+  const vapidPublicKey = env("VAPID_PUBLIC_KEY");
+  const vapidPrivateKey = env("VAPID_PRIVATE_KEY");
+
+  return {
+    environment,
+    isProduction,
+    appOrigin: readerOrigins[0],
+    adminOrigin: adminOrigins[0],
+    allowedReaderOrigins,
+    allowedAdminOrigins,
+    supabaseUrl: env("SUPABASE_URL"),
+    supabaseDbUrl: env("SUPABASE_DB_URL"),
+    adminMfaEncryptionKey: env("ADMIN_MFA_ENCRYPTION_KEY"),
+    adminSessionIdleMinutes: Math.max(5, Number(env("ADMIN_SESSION_IDLE_MINUTES")) || 30),
+    adminSessionMaxHours: Math.max(1, Number(env("ADMIN_SESSION_MAX_HOURS")) || 8),
+    workerSecret: env("WORKER_SECRET"),
+    cloudflareProxySecret: env("CLOUDFLARE_PROXY_SECRET"),
+    paystack: {
+      configured: paystackConfigured,
+      mode: paystackMode,
+      secretKey: paystackSecretKey,
+      publicKey: paystackPublicKey || null,
+      webhookSecret: paystackWebhookSecret,
+    },
+    email: {
+      configured: emailConfigured,
+      provider: emailProvider,
+      apiKey: emailApiKey,
+      webhookUrl: emailWebhookUrl,
+      webhookSecret: env("EMAIL_WEBHOOK_SECRET"),
+      from: env("EMAIL_FROM") || "noreply@cossyteens.com",
+      fromName: env("EMAIL_FROM_NAME") || "The Balanced Life Devotional",
+      replyTo: env("EMAIL_REPLY_TO") || "cossyteensconsult@gmail.com",
+      domainVerified: env("EMAIL_DOMAIN_VERIFIED") === "true",
+      dailyLimit,
+      monthlyLimit,
+      transactionalReserve,
+    },
+    security: {
+      passwordResetHmacKey: env("PASSWORD_RESET_HMAC_KEY"),
+      unsubscribeHmacKey: env("UNSUBSCRIBE_HMAC_KEY"),
+    },
+    webPush: {
+      configured: Boolean(vapidPublicKey && vapidPrivateKey),
+      publicKey: vapidPublicKey || null,
+      privateKey: vapidPrivateKey,
+      subject: env("VAPID_SUBJECT") || "mailto:cossyteensconsult@gmail.com",
+    },
+  };
+}
+
