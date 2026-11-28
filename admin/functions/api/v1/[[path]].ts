@@ -11,8 +11,29 @@ const FORWARDED_REQUEST_HEADERS = [
   "x-requested-with",
 ];
 
-export const onRequest = async (context: { request: Request }): Promise<Response> => {
-  const { request } = context;
+type PagesEnv = {
+  CLOUDFLARE_PROXY_SECRET?: string;
+};
+
+export const onRequest = async (context: {
+  request: Request;
+  env: PagesEnv;
+}): Promise<Response> => {
+  const { request, env } = context;
+  const proxySecret = (env.CLOUDFLARE_PROXY_SECRET || "").trim();
+  if (!proxySecret) {
+    return new Response(
+      JSON.stringify({ message: "API proxy is not configured." }),
+      {
+        status: 503,
+        headers: {
+          "Content-Type": "application/json; charset=utf-8",
+          "Cache-Control": "no-store",
+        },
+      },
+    );
+  }
+
   const incomingUrl = new URL(request.url);
   const targetUrl = `${UPSTREAM_BASE}${incomingUrl.pathname}${incomingUrl.search}`;
 
@@ -21,12 +42,13 @@ export const onRequest = async (context: { request: Request }): Promise<Response
     const val = request.headers.get(name);
     if (val !== null) headers.set(name, val);
   }
-  const clientIp =
-    request.headers.get("cf-connecting-ip") ||
-    request.headers.get("x-forwarded-for") ||
-    "";
-  if (clientIp) {
-    headers.set("x-forwarded-for", clientIp);
+  headers.set("x-balanced-proxy-secret", proxySecret);
+  headers.set("x-balanced-proxy-app", "admin");
+
+  // Only forward Cloudflare's authoritative client IP; never trust client-supplied X-Forwarded-For.
+  const cfClientIp = (request.headers.get("cf-connecting-ip") || "").trim();
+  if (cfClientIp) {
+    headers.set("x-balanced-client-ip", cfClientIp);
   }
 
   const method = request.method.toUpperCase();

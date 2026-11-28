@@ -1,5 +1,6 @@
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import { getEdgeConfig } from "../_shared/config.ts";
+import { safeEqualStrings } from "../_shared/crypto.ts";
 import { getSql } from "../_shared/db.ts";
 import {
   EdgeRouter,
@@ -100,8 +101,30 @@ Deno.serve(async (req: Request): Promise<Response> => {
     const isExternalWebhook =
       pathname.startsWith("/api/v1/webhooks/paystack") ||
       pathname.startsWith("/api/v1/webhooks/email");
+    const isHealthCheck = pathname === "/api/v1/health";
     const isAdminRoute =
       pathname === "/api/v1/admin" || pathname.startsWith("/api/v1/admin/");
+
+    // Authenticate Cloudflare Pages proxy requests in production so callers cannot
+    // bypass the Pages Functions edge or spoof forwarded client IPs.
+    const suppliedProxySecret = (req.headers.get("x-balanced-proxy-secret") || "").trim();
+    const proxyAuthenticated = Boolean(
+      config.cloudflareProxySecret &&
+        suppliedProxySecret &&
+        safeEqualStrings(suppliedProxySecret, config.cloudflareProxySecret),
+    );
+    if (config.cloudflareProxySecret && !isExternalWebhook && !isHealthCheck) {
+      if (!proxyAuthenticated) {
+        throw new HttpError(403, "Direct upstream API access is not permitted.");
+      }
+      const proxyApp = (req.headers.get("x-balanced-proxy-app") || "").trim();
+      if (proxyApp === "reader" && isAdminRoute) {
+        throw new HttpError(403, "Administrator routes are not accessible from the reader portal.");
+      }
+      if (proxyApp === "admin" && !isAdminRoute) {
+        throw new HttpError(403, "Reader routes are not accessible from the administrator portal.");
+      }
+    }
 
     // Same-origin CSRF & origin isolation check for all mutating browser requests
     if (!["GET", "HEAD", "OPTIONS"].includes(method) && !isExternalWebhook) {
@@ -151,10 +174,14 @@ Deno.serve(async (req: Request): Promise<Response> => {
 
     const cookies = parseCookies(req.headers.get("cookie"));
     const sql = getSql();
+    // Never trust client-spoofable X-Forwarded-For for rate limiting or audit logging.
+    // Only trust X-Balanced-Client-IP when authenticated by CLOUDFLARE_PROXY_SECRET.
     const ip =
-      req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ||
-      req.headers.get("cf-connecting-ip") ||
-      "";
+      (proxyAuthenticated
+        ? req.headers.get("x-balanced-client-ip")?.trim()
+        : "") ||
+      req.headers.get("cf-connecting-ip")?.trim() ||
+      "unknown";
     await enforceRateLimit(sql, ip, method, pathname);
     const userAgent = req.headers.get("user-agent") || "";
 

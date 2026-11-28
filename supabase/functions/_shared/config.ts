@@ -14,6 +14,7 @@ export type EdgeEnvConfig = {
   adminSessionIdleMinutes: number;
   adminSessionMaxHours: number;
   workerSecret: string;
+  cloudflareProxySecret: string;
   paystack: {
     configured: boolean;
     mode: "test" | "live" | "unconfigured";
@@ -73,11 +74,11 @@ export function getEdgeConfig(): EdgeEnvConfig {
 
   const readerOrigins = parseOriginList(
     env("APP_ORIGIN"),
-    "https://balanced-life-reader.vercel.app",
+    "https://balanced-life-reader.pages.dev",
   );
   const adminOrigins = parseOriginList(
     env("ADMIN_ORIGIN"),
-    "https://balanced-life-admin.vercel.app",
+    "https://balanced-life-admin.pages.dev",
   );
 
   const allowedReaderOrigins = new Set(
@@ -151,6 +152,7 @@ export function getEdgeConfig(): EdgeEnvConfig {
     adminSessionIdleMinutes: Math.max(5, Number(env("ADMIN_SESSION_IDLE_MINUTES")) || 30),
     adminSessionMaxHours: Math.max(1, Number(env("ADMIN_SESSION_MAX_HOURS")) || 8),
     workerSecret: env("WORKER_SECRET"),
+    cloudflareProxySecret: env("CLOUDFLARE_PROXY_SECRET"),
     paystack: {
       configured: paystackConfigured,
       mode: paystackMode,
