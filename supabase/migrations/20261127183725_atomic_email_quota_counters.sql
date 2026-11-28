@@ -87,3 +87,4 @@ GRANT EXECUTE ON FUNCTION public.reserve_email_quota_slot(text, integer, integer
 REVOKE ALL ON FUNCTION public.release_email_quota_slot() FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.release_email_quota_slot() FROM anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.release_email_quota_slot() TO service_role;
+

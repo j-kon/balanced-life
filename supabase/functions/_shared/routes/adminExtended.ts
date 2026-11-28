@@ -702,3 +702,4 @@ export function registerAdminExtendedRoutes(router: EdgeRouter, sql: SqlClient) 
     return { staff: toPublicAdmin(updated, false) };
   });
 }
+

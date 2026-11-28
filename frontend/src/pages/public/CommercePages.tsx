@@ -192,7 +192,7 @@ export function DigitalEditionPage() {
 
   const priceKobo = config.settings.digitalEditionPriceKobo;
   const durationMonths =
-    data?.product.durationMonths ||
+    data?.product?.durationMonths ||
     config.settings.digitalAccessDurationMonths ||
     12;
   const available = config.settings.digitalEditionAvailability === "available";

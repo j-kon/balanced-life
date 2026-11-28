@@ -349,14 +349,57 @@ export function registerReaderRoutes(router: EdgeRouter, sql: SqlClient) {
 
   router.get("/api/v1/me/digital-edition", async (ctx) => {
     const user = requireUser(ctx);
-    const [access, purchases, settings] = await Promise.all([
+    const [access, purchases, entitlements, settings] = await Promise.all([
       getReaderAccessSummary(sql, user.id),
       sql`SELECT * FROM public.digital_purchases WHERE user_id = ${user.id} ORDER BY id DESC LIMIT 10`,
+      sql`SELECT * FROM public.digital_entitlements WHERE user_id = ${user.id} ORDER BY id DESC LIMIT 1`,
       getAppSettings(sql),
     ]);
+    const latestEnt = entitlements[0] ?? null;
+    const nowMs = Date.now();
+    const expiresMs = latestEnt?.expires_at ? Date.parse(String(latestEnt.expires_at)) : NaN;
+    const daysRemaining = Number.isFinite(expiresMs)
+      ? Math.max(0, Math.ceil((expiresMs - nowMs) / 86400000))
+      : null;
+    const entitlement = latestEnt
+      ? {
+          id: Number(latestEnt.id),
+          userId: Number(latestEnt.user_id),
+          editionYear: Number(latestEnt.edition_year || 2027),
+          accessScope: String(latestEnt.access_scope || settings.digitalEditionScope || "edition_2027"),
+          status: String(latestEnt.status || "active"),
+          source: String(latestEnt.source || "paystack"),
+          startsAt: latestEnt.starts_at ? String(latestEnt.starts_at) : null,
+          expiresAt: latestEnt.expires_at ? String(latestEnt.expires_at) : null,
+          grantedAt: String(latestEnt.granted_at || latestEnt.created_at),
+          legacyPersistent: Boolean(latestEnt.legacy_persistent),
+          revokeReason: latestEnt.revoke_reason ? String(latestEnt.revoke_reason) : null,
+          daysRemaining,
+        }
+      : null;
     return {
+      entitlement,
+      active: Boolean(access.hasFullAccess),
       access,
       purchases,
+      product: {
+        editionYear: 2027,
+        amountKobo: settings.digitalEditionPriceKobo,
+        durationMonths: settings.digitalAccessDurationMonths,
+        available: settings.digitalEditionAvailability === "available",
+        accessScope: settings.digitalEditionScope || "edition_2027",
+        note: settings.digitalEditionNote || "",
+      },
+      paymentProvider: {
+        name: "paystack",
+        configured: ctx.config.paystack.configured,
+        publicKey: ctx.config.paystack.publicKey,
+      },
+      bankTransfer: {
+        enabled: Boolean(settings.bankTransferEnabled),
+        instructions: settings.bankTransferInstructions || "",
+        accounts: settings.bankAccounts || [],
+      },
       priceKobo: settings.digitalEditionPriceKobo,
       durationMonths: settings.digitalAccessDurationMonths,
       availability: settings.digitalEditionAvailability,

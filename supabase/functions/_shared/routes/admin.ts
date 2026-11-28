@@ -27,71 +27,309 @@ export function registerAdminRoutes(router: EdgeRouter, sql: SqlClient) {
     requireAdminPermission(ctx, "overview.read");
     const [
       settings,
-      readerCounts,
-      devCounts,
-      printedCounts,
-      digitalCounts,
+      userRows,
+      entRows,
+      devRows,
+      themeRows,
+      planRows,
+      paymentRows,
+      digitalRows,
+      printedRows,
+      bulkRows,
+      inquiryRows,
       quota,
       queueCounts,
-      recentAudit,
+      pushDevicesRow,
+      recentNotifEvents,
+      notifCampaigns,
+      recentAuditRows,
+      completionCountRow,
+      bookmarkCountRow,
     ] = await Promise.all([
       getAppSettings(sql),
-      sql`SELECT COUNT(*)::int AS total FROM public.users WHERE role = 'reader'`,
-      sql`
-        SELECT
-          COUNT(*)::int AS total,
-          COUNT(*) FILTER (WHERE published = true)::int AS published,
-          COUNT(*) FILTER (WHERE review_status = 'approved')::int AS approved
-        FROM public.devotionals
-      `,
-      sql`
-        SELECT
-          COUNT(*)::int AS total,
-          COALESCE(SUM(final_total_kobo) FILTER (WHERE payment_status = 'paid'), 0)::bigint AS revenue_kobo
-        FROM public.printed_orders
-      `,
-      sql`
-        SELECT
-          COUNT(*)::int AS total,
-          COALESCE(SUM(amount_kobo) FILTER (WHERE status = 'succeeded'), 0)::bigint AS revenue_kobo
-        FROM public.digital_purchases
-      `,
+      sql`SELECT * FROM public.users WHERE role = 'reader' ORDER BY id DESC LIMIT 500`,
+      sql`SELECT * FROM public.digital_entitlements ORDER BY id DESC`,
+      sql`SELECT * FROM public.devotionals ORDER BY date ASC`,
+      sql`SELECT * FROM public.monthly_themes ORDER BY month ASC`,
+      sql`SELECT * FROM public.subscription_plans ORDER BY id ASC`,
+      sql`SELECT * FROM public.payments ORDER BY id DESC LIMIT 200`,
+      sql`SELECT * FROM public.digital_purchases ORDER BY id DESC LIMIT 200`,
+      sql`SELECT * FROM public.printed_orders ORDER BY id DESC LIMIT 200`,
+      sql`SELECT * FROM public.bulk_orders ORDER BY id DESC LIMIT 200`,
+      sql`SELECT * FROM public.hardcover_inquiries ORDER BY id DESC LIMIT 200`,
       getEmailQuotaSnapshot(sql, ctx.config),
       sql`
         SELECT
+          COUNT(*) FILTER (WHERE status = 'pending')::int AS pending,
+          COUNT(*) FILTER (WHERE status = 'retrying')::int AS retrying,
           COUNT(*) FILTER (WHERE status IN ('pending', 'retrying', 'processing'))::int AS queued,
           COUNT(*) FILTER (WHERE status = 'sent')::int AS sent,
-          COUNT(*) FILTER (WHERE status = 'failed')::int AS failed
+          COUNT(*) FILTER (WHERE status = 'failed')::int AS failed,
+          COUNT(*) FILTER (WHERE status = 'bounced')::int AS bounced,
+          COUNT(*) FILTER (WHERE status = 'suppressed')::int AS suppressed
         FROM public.email_queue
       `,
-      sql`SELECT * FROM public.admin_audit_logs ORDER BY id DESC LIMIT 15`,
+      sql`SELECT COUNT(*)::int AS total FROM public.push_subscriptions WHERE status = 'active'`,
+      sql`SELECT * FROM public.notification_events ORDER BY id DESC LIMIT 20`,
+      sql`SELECT * FROM public.admin_notification_campaigns ORDER BY id DESC LIMIT 20`,
+      sql`SELECT * FROM public.admin_audit_logs ORDER BY id DESC LIMIT 50`,
+      sql`SELECT COUNT(*)::int AS total FROM public.reading_progress`,
+      sql`SELECT COUNT(*)::int AS total FROM public.bookmarks`,
     ]);
 
-    const verifiedRevenueKobo =
-      Number(printedCounts[0]?.revenue_kobo || 0) +
-      Number(digitalCounts[0]?.revenue_kobo || 0);
+    const entByUser = new Map<number, Record<string, unknown>>();
+    for (const e of entRows) {
+      const uid = Number(e.user_id);
+      if (!entByUser.has(uid)) entByUser.set(uid, e);
+    }
+
+    const nowIso = new Date().toISOString();
+    let activeOnlineReaders = 0;
+    let scheduledOnlineReaders = 0;
+    let paidOnlineReaders = 0;
+    let complimentaryOnlineReaders = 0;
+    let expiredOnlineAccess = 0;
+    let revokedOnlineAccess = 0;
+
+    const users = userRows.map((u) => {
+      const uid = Number(u.id);
+      const ent = entByUser.get(uid) ?? null;
+      let onlineAccessStatus: "active" | "scheduled" | "expired" | "revoked" | "pending_payment" | "none" = "none";
+      if (ent) {
+        const st = String(ent.status || "");
+        const startsAt = ent.starts_at ? String(ent.starts_at) : null;
+        const expiresAt = ent.expires_at ? String(ent.expires_at) : null;
+        const legacy = Boolean(ent.legacy_persistent);
+        if (st === "revoked" || st === "refunded") {
+          onlineAccessStatus = "revoked";
+          revokedOnlineAccess += 1;
+        } else if (legacy || (startsAt && startsAt <= nowIso && (!expiresAt || expiresAt > nowIso))) {
+          onlineAccessStatus = "active";
+          activeOnlineReaders += 1;
+          if (String(ent.access_type || "paid") === "complimentary") complimentaryOnlineReaders += 1;
+          else paidOnlineReaders += 1;
+        } else if (startsAt && startsAt > nowIso) {
+          onlineAccessStatus = "scheduled";
+          scheduledOnlineReaders += 1;
+        } else {
+          onlineAccessStatus = "expired";
+          expiredOnlineAccess += 1;
+        }
+      }
+      return {
+        id: uid,
+        name: String(u.name || ""),
+        email: String(u.email || ""),
+        role: "reader" as const,
+        status: (u.status === "suspended" ? "suspended" : "active") as "active" | "suspended",
+        suspendedReason: String(u.suspended_reason || ""),
+        ageGroup: String(u.age_group || "18_25"),
+        guardianConsentConfirmed: Boolean(u.guardian_consent_confirmed),
+        createdAt: String(u.created_at || ""),
+        subscription: null,
+        digitalEntitlement: ent
+          ? {
+              id: Number(ent.id),
+              userId: uid,
+              editionYear: Number(ent.edition_year || 2027),
+              status: String(ent.status || "active"),
+              startsAt: ent.starts_at ? String(ent.starts_at) : null,
+              expiresAt: ent.expires_at ? String(ent.expires_at) : null,
+              grantedAt: String(ent.granted_at || ent.created_at || ""),
+              legacyPersistent: Boolean(ent.legacy_persistent),
+            }
+          : null,
+        hasDigitalEdition: onlineAccessStatus === "active" || onlineAccessStatus === "scheduled",
+        onlineAccessActive: onlineAccessStatus === "active",
+        onlineAccessStatus,
+        onlineAccessStartsAt: ent?.starts_at ? String(ent.starts_at) : null,
+        onlineAccessExpiresAt: ent?.expires_at ? String(ent.expires_at) : null,
+        onlineAccessDaysRemaining: null,
+        planName: null,
+        accessType: ent ? (String(ent.access_type || "paid") === "complimentary" ? "complimentary" : "paid") : null,
+        subscriptionStatus: onlineAccessStatus,
+        expiresAt: ent?.expires_at ? String(ent.expires_at) : null,
+        renewalMode: "manual" as const,
+        cancelAtPeriodEnd: false,
+        grantReason: String(ent?.grant_reason || ""),
+      };
+    });
+
+    const devotionals = devRows.map((d) => ({
+      id: Number(d.id),
+      date: String(d.date),
+      month: Number(String(d.date).slice(5, 7)) || 1,
+      title: String(d.title || ""),
+      theme: String(d.theme || ""),
+      bibleText: String(d.bible_text || ""),
+      memoryVerse: String(d.memory_verse || ""),
+      reflection: String(d.reflection || ""),
+      thinkAbout: String(d.think_about || ""),
+      prayer: String(d.prayer || ""),
+      challenge: String(d.challenge || ""),
+      sample: Boolean(d.sample),
+      published: Boolean(d.published),
+      reviewStatus: String(d.review_status || "draft"),
+      authorNotes: String(d.author_notes || ""),
+      updatedAt: String(d.updated_at || d.created_at || ""),
+    }));
+
+    const themes = themeRows.map((t) => ({
+      month: Number(t.month),
+      title: String(t.title || ""),
+      description: String(t.description || ""),
+    }));
+
+    const published = devotionals.filter((d) => d.published).length;
+    const approvedReadings = devotionals.filter((d) => d.reviewStatus === "approved").length;
+    const approvedUnpublishedReadings = devotionals.filter((d) => d.reviewStatus === "approved" && !d.published).length;
+    const pendingReviewReadings = devotionals.filter((d) => d.reviewStatus === "pending_review").length;
+    const needsRevisionReadings = devotionals.filter((d) => d.reviewStatus === "needs_revision").length;
+    const drafts = devotionals.length - published;
+
+    const printedBookRevenueKobo = printedRows
+      .filter((o) => String(o.payment_status) === "paid")
+      .reduce((acc, o) => acc + Number(o.final_total_kobo || 0), 0);
+    const digitalRevenueKobo = digitalRows
+      .filter((p) => String(p.status) === "succeeded")
+      .reduce((acc, p) => acc + Number(p.amount_kobo || 0), 0);
+    const verifiedRevenueKobo = printedBookRevenueKobo + digitalRevenueKobo;
+
+    const qc = queueCounts[0] || {
+      pending: 0,
+      retrying: 0,
+      queued: 0,
+      sent: 0,
+      failed: 0,
+      bounced: 0,
+      suppressed: 0,
+    };
+
+    const audit = recentAuditRows.map((a) => ({
+      id: Number(a.id),
+      actorAdminId: a.actor_admin_id ? Number(a.actor_admin_id) : null,
+      actorName: String(a.actor_name || ""),
+      actorEmail: String(a.actor_email || ""),
+      action: String(a.action || ""),
+      targetType: String(a.target_type || ""),
+      targetId: a.target_id ? String(a.target_id) : null,
+      details: a.details_json ? String(a.details_json) : "",
+      ipAddress: String(a.ip_address || ""),
+      createdAt: String(a.created_at || ""),
+    }));
 
     return {
       settings,
+      paymentsConfig: {
+        configured: ctx.config.paystack.configured,
+        provider: "paystack" as const,
+      },
       metrics: {
-        totalReaders: Number(readerCounts[0]?.total || 0),
-        totalDevotionals: Number(devCounts[0]?.total || 0),
-        publishedDevotionals: Number(devCounts[0]?.published || 0),
-        approvedDevotionals: Number(devCounts[0]?.approved || 0),
-        printedOrdersCount: Number(printedCounts[0]?.total || 0),
-        digitalPurchasesCount: Number(digitalCounts[0]?.total || 0),
+        readers: users.length,
+        totalReaders: users.length,
+        totalRegisteredReaders: users.length,
+        activeOnlineReaders,
+        scheduledOnlineReaders,
+        paidOnlineReaders,
+        complimentaryOnlineReaders,
+        expiringOnlineAccessSoon: 0,
+        expiredOnlineAccess,
+        revokedOnlineAccess,
+        activeMemberships: activeOnlineReaders,
+        paidMemberships: paidOnlineReaders,
+        complimentaryMemberships: complimentaryOnlineReaders,
+        expiredMemberships: expiredOnlineAccess,
+        digitalEditionsSold: digitalRows.filter((p) => String(p.status) === "succeeded").length,
+        pendingDigitalPurchases: digitalRows.filter((p) => ["pending", "verifying_transfer"].includes(String(p.status))).length,
+        digitalPurchasesCount: digitalRows.length,
+        pendingPrintedOrders: printedRows.filter((o) => String(o.fulfillment_status) === "pending").length,
+        ordersAwaitingDelivery: printedRows.filter((o) => ["processing", "dispatched"].includes(String(o.fulfillment_status))).length,
+        deliveredOrders: printedRows.filter((o) => String(o.fulfillment_status) === "delivered").length,
+        printedOrdersTotal: printedRows.length,
+        printedOrdersCount: printedRows.length,
+        printedBooksCopiesOrdered: printedRows.reduce((acc, o) => acc + Number(o.quantity || 0), 0),
+        totalDevotionals: devotionals.length,
+        publishedDevotionals: published,
+        approvedDevotionals: approvedReadings,
+        published,
+        drafts,
+        approvedReadings,
+        approvedUnpublishedReadings,
+        pendingReviewReadings,
+        needsRevisionReadings,
+        missingDevotionalDates: Math.max(0, 365 - devotionals.length),
+        completions: Number(completionCountRow[0]?.total || 0),
+        bookmarks: Number(bookmarkCountRow[0]?.total || 0),
+        subscriptionRevenueKobo: 0,
+        digitalRevenueKobo,
+        digitalAccessRevenueKobo: digitalRevenueKobo,
+        printedBookRevenueKobo,
+        totalSalesKobo: verifiedRevenueKobo,
         verifiedRevenueKobo,
+        openInquiries: inquiryRows.filter((i) => String(i.status) !== "resolved").length,
+        scheduledNotificationsCount: notifCampaigns.filter((c) => String(c.status) === "scheduled").length,
+        pendingNotificationCampaignsCount: notifCampaigns.filter((c) => ["queued", "enqueueing"].includes(String(c.status))).length,
+        failedNotificationCampaignsCount: 0,
+        bulkOrderInquiries: bulkRows.length,
+        openBulkOrders: bulkRows.filter((b) => !["completed", "cancelled"].includes(String(b.status))).length,
         activeAlertsCount: 0,
+      },
+      charts: {
+        salesByPeriod: { daily: [], weekly: [], monthly: [] },
+        digitalVsPrinted: {
+          digitalKobo: digitalRevenueKobo,
+          printedKobo: printedBookRevenueKobo,
+          digitalCount: digitalRows.filter((p) => String(p.status) === "succeeded").length,
+          printedCount: printedRows.filter((o) => String(o.payment_status) === "paid").length,
+        },
+        registrationsByMonth: [],
+        ordersByFulfillmentStatus: [],
+      },
+      users,
+      devotionals,
+      themes,
+      plans: planRows,
+      payments: paymentRows,
+      digitalPurchases: digitalRows,
+      onlineAccessRecords: digitalRows,
+      printedOrders: printedRows,
+      bulkOrders: bulkRows,
+      inquiries: inquiryRows,
+      operationalAlerts: [],
+      pushStatusSummary: {
+        configured: ctx.config.webPush.configured,
+        activePushDevicesCount: Number(pushDevicesRow[0]?.total || 0),
+        recentEvents: recentNotifEvents,
+        campaigns: notifCampaigns,
       },
       emailStatusSummary: {
         configured: ctx.config.email.configured,
         provider: ctx.config.email.provider,
         domainVerified: ctx.config.email.domainVerified,
+        configuration: {
+          configured: ctx.config.email.configured,
+          provider: ctx.config.email.provider,
+          fromAddress: ctx.config.email.from,
+          replyToAddress: ctx.config.email.replyTo,
+          senderDomain: ctx.config.email.from.includes("@") ? ctx.config.email.from.split("@")[1] : "",
+          domainVerified: ctx.config.email.domainVerified,
+        },
         quota,
-        queue: queueCounts[0] || { queued: 0, sent: 0, failed: 0 },
+        queue: { queued: Number(qc.queued || 0), sent: Number(qc.sent || 0), failed: Number(qc.failed || 0) },
+        counts: {
+          pending: Number(qc.pending || 0),
+          retrying: Number(qc.retrying || 0),
+          sent: Number(qc.sent || 0),
+          failed: Number(qc.failed || 0),
+          bounced: Number(qc.bounced || 0),
+          suppressed: Number(qc.suppressed || 0),
+          suppressedReaders: 0,
+          pausedCampaigns: 0,
+        },
       },
-      operationalAlerts: [],
-      recentAudit,
+      engagement: [],
+      audit,
+      recentAudit: recentAuditRows,
     };
   });
 
@@ -259,23 +497,76 @@ export function registerAdminRoutes(router: EdgeRouter, sql: SqlClient) {
   // --- Email Management ---
   router.get("/api/v1/admin/email/overview", async (ctx) => {
     requireAdminPermission(ctx, "notifications.read");
-    const [quota, queue, campaigns] = await Promise.all([
+    const [quota, queueRows, eventRows, campaigns, countRows] = await Promise.all([
       getEmailQuotaSnapshot(sql, ctx.config),
       sql`SELECT * FROM public.email_queue ORDER BY id DESC LIMIT 50`,
+      sql`SELECT * FROM public.email_events ORDER BY id DESC LIMIT 50`,
       sql`SELECT * FROM public.email_campaigns ORDER BY id DESC LIMIT 30`,
+      sql`
+        SELECT
+          COUNT(*) FILTER (WHERE status = 'pending')::int AS pending,
+          COUNT(*) FILTER (WHERE status = 'retrying')::int AS retrying,
+          COUNT(*) FILTER (WHERE status = 'sent')::int AS sent,
+          COUNT(*) FILTER (WHERE status = 'failed')::int AS failed,
+          COUNT(*) FILTER (WHERE status = 'bounced')::int AS bounced,
+          COUNT(*) FILTER (WHERE status = 'suppressed')::int AS suppressed
+        FROM public.email_queue
+      `,
     ]);
+    const c = countRows[0] || { pending: 0, retrying: 0, sent: 0, failed: 0, bounced: 0, suppressed: 0 };
+    const recentQueue = queueRows.map((q) => ({
+      id: Number(q.id),
+      userId: q.user_id ? Number(q.user_id) : null,
+      recipientEmail: String(q.recipient_email || ""),
+      recipientName: String(q.recipient_name || ""),
+      templateId: String(q.template_id || ""),
+      category: (q.category === "optional" ? "optional" : "transactional") as "transactional" | "optional",
+      subject: String(q.subject || ""),
+      status: String(q.status || "pending"),
+      attempts: Number(q.attempts || 0),
+      maxAttempts: Number(q.max_attempts || 3),
+      provider: String(q.provider || ""),
+      lastError: q.last_error ? String(q.last_error) : null,
+      nextAttemptAt: String(q.next_attempt_at || ""),
+      sentAt: q.sent_at ? String(q.sent_at) : null,
+      createdAt: String(q.created_at || ""),
+    }));
+    const recentEvents = eventRows.map((ev) => ({
+      id: Number(ev.id),
+      recipientEmail: String(ev.recipient_email || ""),
+      templateId: String(ev.template_id || ""),
+      eventType: String(ev.event_type || ""),
+      provider: String(ev.provider || ""),
+      detail: ev.detail ? String(ev.detail) : null,
+      createdAt: String(ev.created_at || ""),
+    }));
     return {
       configuration: {
         configured: ctx.config.email.configured,
         provider: ctx.config.email.provider,
         from: ctx.config.email.from,
+        fromAddress: ctx.config.email.from,
         fromName: ctx.config.email.fromName,
         replyTo: ctx.config.email.replyTo,
+        replyToAddress: ctx.config.email.replyTo,
+        senderDomain: ctx.config.email.from.includes("@") ? ctx.config.email.from.split("@")[1] : "",
         domainVerified: ctx.config.email.domainVerified,
+      },
+      counts: {
+        pending: Number(c.pending || 0),
+        retrying: Number(c.retrying || 0),
+        sent: Number(c.sent || 0),
+        failed: Number(c.failed || 0),
+        bounced: Number(c.bounced || 0),
+        suppressed: Number(c.suppressed || 0),
+        suppressedReaders: 0,
+        pausedCampaigns: campaigns.filter((cm) => String(cm.status) === "paused_quota").length,
       },
       quota,
       templates: EMAIL_TEMPLATE_CATALOG,
-      queue,
+      recentQueue,
+      recentEvents,
+      queue: queueRows,
       campaigns,
     };
   });
