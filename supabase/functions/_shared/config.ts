@@ -51,7 +51,8 @@ export type EdgeEnvConfig = {
 };
 
 function env(key: string): string {
-  return (globalThis.Deno?.env.get(key) || "").trim();
+  const deno = (globalThis as { Deno?: { env: { get(k: string): string | undefined } } }).Deno;
+  return (deno?.env.get(key) || "").trim();
 }
 
 function parseOriginList(raw: string, fallback: string): string[] {

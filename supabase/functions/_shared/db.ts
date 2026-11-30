@@ -11,7 +11,8 @@ let cachedSql: SqlClient | null = null;
  */
 export function getSql(): SqlClient {
   if (cachedSql) return cachedSql;
-  const dbUrl = (globalThis.Deno?.env.get("SUPABASE_DB_URL") || "").trim();
+  const deno = (globalThis as { Deno?: { env: { get(k: string): string | undefined } } }).Deno;
+  const dbUrl = (deno?.env.get("SUPABASE_DB_URL") || "").trim();
   if (!dbUrl) {
     throw new Error("SUPABASE_DB_URL is not configured in the Edge Function runtime.");
   }
