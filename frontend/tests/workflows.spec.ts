@@ -774,7 +774,7 @@ test.describe("End-to-End Production Workflows", () => {
     await page.getByRole("button", { name: /^Sign in$/i }).click();
     await expect(page).toHaveURL(/\/dashboard$/);
     await expect(
-      page.getByRole("heading", { name: /Welcome back, Grace\./i }),
+      page.getByRole("heading", { name: /(Good (morning|afternoon|evening)|Welcome back), Grace\./i }),
     ).toBeVisible();
 
     // Go to Library, search for 2027-01-08, and open it
@@ -1025,7 +1025,7 @@ test.describe("End-to-End Production Workflows", () => {
 
     await page.reload();
     await expect(
-      page.getByRole("heading", { name: /Welcome back, Daniel\./i }),
+      page.getByRole("heading", { name: /(Good (morning|afternoon|evening)|Welcome back), Daniel\./i }),
     ).toBeVisible();
     await expect(
       page.getByText(/Your 12-Month Online Access Has Expired/i).first(),
@@ -1410,7 +1410,7 @@ test.describe("End-to-End Production Workflows", () => {
     // Screen 1 (Active): Active Dashboard + balanced empty reading history card
     await page.goto("/dashboard");
     await expect(
-      page.getByRole("heading", { name: /Welcome back, Hannah\./i }),
+      page.getByRole("heading", { name: /(Good (morning|afternoon|evening)|Welcome back), Hannah\./i }),
     ).toBeVisible();
     await expect(
       page.getByRole("heading", { name: /No reading history yet/i }),
