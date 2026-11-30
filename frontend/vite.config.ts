@@ -1,7 +1,34 @@
+import fs from "node:fs";
+import path from "node:path";
 import { defineConfig, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 import { fileURLToPath } from "node:url";
+
+const DEFAULT_SITE_ORIGIN = "https://balanced-life-reader.pages.dev";
+
+function siteOriginMetaPlugin(): Plugin {
+  const siteOrigin = (process.env.VITE_SITE_ORIGIN || DEFAULT_SITE_ORIGIN).replace(/\/+$/, "");
+  let outDir = "dist";
+  return {
+    name: "site-origin-meta",
+    configResolved(cfg) {
+      outDir = path.resolve(cfg.root, cfg.build.outDir);
+    },
+    transformIndexHtml(html) {
+      return html.replaceAll(DEFAULT_SITE_ORIGIN, siteOrigin);
+    },
+    closeBundle() {
+      for (const rel of ["robots.txt", "sitemap.xml"]) {
+        const target = path.join(outDir, rel);
+        if (fs.existsSync(target)) {
+          const content = fs.readFileSync(target, "utf8");
+          fs.writeFileSync(target, content.replaceAll(DEFAULT_SITE_ORIGIN, siteOrigin), "utf8");
+        }
+      }
+    },
+  };
+}
 
 function blockSensitiveFsPlugin(): Plugin {
   const blockedPatterns = [
@@ -37,7 +64,7 @@ function blockSensitiveFsPlugin(): Plugin {
 }
 
 export default defineConfig({
-  plugins: [blockSensitiveFsPlugin(), react(), tailwindcss()],
+  plugins: [blockSensitiveFsPlugin(), siteOriginMetaPlugin(), react(), tailwindcss()],
   build: {
     rollupOptions: {
       output: {

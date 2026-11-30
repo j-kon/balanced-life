@@ -59,5 +59,8 @@
 /unsubscribe
   X-Robots-Tag: noindex, nofollow
 
+/checkout*
+  X-Robots-Tag: noindex, nofollow
+
 /order-printed*
   X-Robots-Tag: noindex, nofollow

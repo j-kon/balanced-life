@@ -1,5 +1,6 @@
 import { useEffect } from "react";
 import { useLocation } from "react-router-dom";
+import { useApp } from "../context/AppContext";
 import {
   AUTHOR_NAME,
   PUBLISHER_NAME,
@@ -73,7 +74,7 @@ const PUBLIC_SEO_ROUTES: Record<string, RouteSeoMeta> = {
   "/digital-edition": {
     title: `2027 Digital Edition Online Access · ${SITE_NAME}`,
     description:
-      "Unlock all 365 daily devotionals, private 5-step accountability journaling, bookmarks, and offline reading on any device.",
+      "Unlock all 365 daily devotionals, private 5-step accountability journaling, and bookmarks on any device with home-screen installation and offline app-shell fallback.",
     indexable: true,
     ogType: "book",
   },
@@ -87,7 +88,7 @@ const PUBLIC_SEO_ROUTES: Record<string, RouteSeoMeta> = {
   "/install": {
     title: `Install the Balanced Life App (Android & iPhone) · ${SITE_NAME}`,
     description:
-      "Add The Balanced Life Devotional Progressive Web App to your Android or iPhone home screen for instant offline daily reading.",
+      "Add The Balanced Life Devotional Progressive Web App to your Android or iPhone home screen for fast app-like access, push reminders, and offline fallback support.",
     indexable: true,
     ogType: "website",
   },
@@ -169,6 +170,7 @@ function upsertJsonLd(id: string, payload: Record<string, unknown> | null) {
 
 export function SeoHead() {
   const { pathname } = useLocation();
+  const { config } = useApp();
 
   useEffect(() => {
     const cleanPath = pathname === "/" ? "/" : pathname.replace(/\/+$/, "");
@@ -266,6 +268,29 @@ export function SeoHead() {
 
     // Structured data (JSON-LD) only on public indexable routes
     if (meta.indexable) {
+      const onlineCheckoutActive = Boolean(
+        config.payments.configured || config.settings.bankTransferEnabled,
+      );
+      const digitalAvail =
+        config.settings.digitalEditionAvailability === "unavailable"
+          ? "https://schema.org/OutOfStock"
+          : !onlineCheckoutActive
+            ? "https://schema.org/PreOrder"
+            : "https://schema.org/InStock";
+      const printedAvail =
+        config.settings.hardcoverAvailability === "out_of_stock" ||
+        config.settings.printedBookStockCount === 0
+          ? "https://schema.org/OutOfStock"
+          : config.settings.hardcoverAvailability === "preorder" || !onlineCheckoutActive
+            ? "https://schema.org/PreOrder"
+            : "https://schema.org/InStock";
+      const digitalPriceNgn = String(
+        Math.round((config.settings.digitalEditionPriceKobo || 350000) / 100),
+      );
+      const printedPriceNgn = String(
+        Math.round((config.settings.hardcoverPriceKobo || 500000) / 100),
+      );
+
       upsertJsonLd("org-website", {
         "@context": "https://schema.org",
         "@graph": [
@@ -310,17 +335,17 @@ export function SeoHead() {
               {
                 "@type": "Offer",
                 name: "2027 Online Reading Access (12 Months)",
-                price: "3500",
+                price: digitalPriceNgn,
                 priceCurrency: "NGN",
-                availability: "https://schema.org/InStock",
+                availability: digitalAvail,
                 url: `${SITE_ORIGIN}/digital-edition`,
               },
               {
                 "@type": "Offer",
                 name: "2027 Printed Book Edition",
-                price: "5000",
+                price: printedPriceNgn,
                 priceCurrency: "NGN",
-                availability: "https://schema.org/InStock",
+                availability: printedAvail,
                 url: `${SITE_ORIGIN}/bookstore`,
               },
             ],
@@ -353,7 +378,16 @@ export function SeoHead() {
       upsertJsonLd("org-website", null);
       upsertJsonLd("page-specific", null);
     }
-  }, [pathname]);
+  }, [
+    pathname,
+    config.payments.configured,
+    config.settings.bankTransferEnabled,
+    config.settings.digitalEditionAvailability,
+    config.settings.digitalEditionPriceKobo,
+    config.settings.hardcoverAvailability,
+    config.settings.hardcoverPriceKobo,
+    config.settings.printedBookStockCount,
+  ]);
 
   return null;
 }
