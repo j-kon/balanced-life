@@ -33,7 +33,8 @@ function formatPrintedOrder(row: Record<string, unknown>) {
     fullName: String(row.full_name || ""),
     email: String(row.email || ""),
     phone: String(row.phone || ""),
-    deliveryAddress: String(row.delivery_address || ""),
+    streetAddress: String(row.street_address || row.delivery_address || ""),
+    deliveryAddress: String(row.street_address || row.delivery_address || ""),
     city: String(row.city || ""),
     state: String(row.state || ""),
     country: String(row.country || "Nigeria"),
@@ -53,6 +54,32 @@ function formatPrintedOrder(row: Record<string, unknown>) {
     createdAt: String(row.created_at || ""),
     updatedAt: String(row.updated_at || ""),
   };
+}
+
+async function requireAuthorizedPublishedDevotional(
+  sql: SqlClient,
+  devotionalId: number,
+  userId: number,
+) {
+  const [entry] = await sql`
+    SELECT id, date, title, theme, sample, published
+    FROM public.devotionals
+    WHERE id = ${devotionalId} AND published = true
+    LIMIT 1
+  `;
+  if (!entry) {
+    throw new HttpError(404, "Devotional entry not found.");
+  }
+  if (!Boolean(entry.sample)) {
+    const access = await getReaderAccessSummary(sql, userId);
+    if (!access.hasAccess) {
+      throw new HttpError(
+        403,
+        "Active 2027 online reading access is required for this devotional.",
+      );
+    }
+  }
+  return entry;
 }
 
 export function registerReaderRoutes(router: EdgeRouter, sql: SqlClient) {
@@ -230,74 +257,90 @@ export function registerReaderRoutes(router: EdgeRouter, sql: SqlClient) {
   router.post("/api/v1/me/progress/:id", async (ctx) => {
     const user = requireUser(ctx);
     const devotionalId = z.coerce.number().int().positive().parse(ctx.params.id);
+    await requireAuthorizedPublishedDevotional(sql, devotionalId, user.id);
+    const { completed } = z.object({ completed: z.boolean() }).parse(ctx.body);
     const nowIso = new Date().toISOString();
-    const existing = await sql`
-      SELECT 1 FROM public.reading_progress
-      WHERE user_id = ${user.id} AND devotional_id = ${devotionalId}
-      LIMIT 1
-    `;
-    if (existing.length > 0) {
+    if (completed) {
+      await sql`
+        INSERT INTO public.reading_progress (user_id, devotional_id, completed_at)
+        VALUES (${user.id}, ${devotionalId}, ${nowIso})
+        ON CONFLICT (user_id, devotional_id) DO NOTHING
+      `;
+    } else {
       await sql`
         DELETE FROM public.reading_progress
         WHERE user_id = ${user.id} AND devotional_id = ${devotionalId}
       `;
-      return { completed: false };
     }
-    await sql`
-      INSERT INTO public.reading_progress (user_id, devotional_id, completed_at)
-      VALUES (${user.id}, ${devotionalId}, ${nowIso})
-      ON CONFLICT (user_id, devotional_id) DO NOTHING
-    `;
-    return { completed: true };
+    return { ok: true, completed };
   });
 
   router.get("/api/v1/me/bookmarks", async (ctx) => {
     const user = requireUser(ctx);
-    const rows = await sql`
-      SELECT b.devotional_id AS "devotionalId", b.created_at AS "createdAt",
-             d.id, d.date, d.title, d.theme, d.sample
-      FROM public.bookmarks b
-      INNER JOIN public.devotionals d ON d.id = b.devotional_id
-      WHERE b.user_id = ${user.id} AND d.published = true
-      ORDER BY b.created_at DESC
-    `;
-    return { items: rows };
+    const [access, rows, completedRows] = await Promise.all([
+      getReaderAccessSummary(sql, user.id),
+      sql`
+        SELECT b.created_at AS bookmarked_at,
+               d.id, d.date, d.title, d.theme, d.sample, d.published
+        FROM public.bookmarks b
+        INNER JOIN public.devotionals d ON d.id = b.devotional_id
+        WHERE b.user_id = ${user.id} AND d.published = true
+        ORDER BY b.created_at DESC
+      `,
+      sql`SELECT devotional_id FROM public.reading_progress WHERE user_id = ${user.id}`,
+    ]);
+    const completedSet = new Set(completedRows.map((r) => Number(r.devotional_id)));
+    return rows.map((r) => {
+      const id = Number(r.id);
+      const isSample = Boolean(r.sample);
+      return {
+        id,
+        date: String(r.date),
+        title: String(r.title || ""),
+        theme: String(r.theme || ""),
+        sample: isSample,
+        published: Boolean(r.published),
+        completed: completedSet.has(id),
+        saved: true,
+        locked: !isSample && !access.hasAccess,
+        bookmarkedAt: String(r.bookmarked_at || ""),
+      };
+    });
   });
 
   router.post("/api/v1/me/bookmarks/:id", async (ctx) => {
     const user = requireUser(ctx);
     const devotionalId = z.coerce.number().int().positive().parse(ctx.params.id);
-    const existing = await sql`
-      SELECT 1 FROM public.bookmarks
-      WHERE user_id = ${user.id} AND devotional_id = ${devotionalId}
-      LIMIT 1
-    `;
-    if (existing.length > 0) {
+    await requireAuthorizedPublishedDevotional(sql, devotionalId, user.id);
+    const { saved } = z.object({ saved: z.boolean() }).parse(ctx.body);
+    if (saved) {
+      await sql`
+        INSERT INTO public.bookmarks (user_id, devotional_id, created_at)
+        VALUES (${user.id}, ${devotionalId}, ${new Date().toISOString()})
+        ON CONFLICT (user_id, devotional_id) DO NOTHING
+      `;
+    } else {
       await sql`
         DELETE FROM public.bookmarks
         WHERE user_id = ${user.id} AND devotional_id = ${devotionalId}
       `;
-      return { saved: false };
     }
-    await sql`
-      INSERT INTO public.bookmarks (user_id, devotional_id, created_at)
-      VALUES (${user.id}, ${devotionalId}, ${new Date().toISOString()})
-      ON CONFLICT (user_id, devotional_id) DO NOTHING
-    `;
-    return { saved: true };
+    return { ok: true, saved };
   });
 
   // Private journals — strictly owner-scoped by user.id
   router.get("/api/v1/me/journal", async (ctx) => {
     const user = requireUser(ctx);
     const rows = await sql`
-      SELECT id, user_id AS "userId", devotional_id AS "devotionalId",
-             title, lesson_learned AS "lessonLearned", body,
-             action_step AS "actionStep", prayer_focus AS "prayerFocus",
-             created_at AS "createdAt", updated_at AS "updatedAt"
-      FROM public.journal_entries
-      WHERE user_id = ${user.id}
-      ORDER BY updated_at DESC, id DESC
+      SELECT j.id, j.user_id AS "userId", j.devotional_id AS "devotionalId",
+             j.title, j.lesson_learned AS "lessonLearned", j.body,
+             j.action_step AS "actionStep", j.prayer_focus AS "prayerFocus",
+             j.created_at AS "createdAt", j.updated_at AS "updatedAt",
+             d.title AS "devotionalTitle", d.date AS "devotionalDate"
+      FROM public.journal_entries j
+      LEFT JOIN public.devotionals d ON d.id = j.devotional_id
+      WHERE j.user_id = ${user.id}
+      ORDER BY j.updated_at DESC, j.id DESC
     `;
     return rows;
   });
@@ -306,28 +349,51 @@ export function registerReaderRoutes(router: EdgeRouter, sql: SqlClient) {
     const user = requireUser(ctx);
     const data = z
       .object({
-        devotionalId: z.number().int().positive().optional(),
+        devotionalId: z.number().int().positive().nullable().optional(),
         title: z.string().trim().max(200).default(""),
         lessonLearned: z.string().trim().max(2000).default(""),
         body: z.string().trim().min(1).max(10000),
         actionStep: z.string().trim().max(2000).default(""),
         prayerFocus: z.string().trim().max(2000).default(""),
+        completed: z.boolean().optional(),
       })
       .parse(ctx.body);
+
+    if (data.devotionalId) {
+      await requireAuthorizedPublishedDevotional(sql, data.devotionalId, user.id);
+    }
+
     const nowIso = new Date().toISOString();
-    const [row] = await sql`
-      INSERT INTO public.journal_entries (
-        user_id, devotional_id, title, lesson_learned, body,
-        action_step, prayer_focus, created_at, updated_at
-      ) VALUES (
-        ${user.id}, ${data.devotionalId ?? null}, ${data.title}, ${data.lessonLearned},
-        ${data.body}, ${data.actionStep}, ${data.prayerFocus}, ${nowIso}, ${nowIso}
-      )
-      RETURNING id, user_id AS "userId", devotional_id AS "devotionalId",
-                title, lesson_learned AS "lessonLearned", body,
-                action_step AS "actionStep", prayer_focus AS "prayerFocus",
-                created_at AS "createdAt", updated_at AS "updatedAt"
-    `;
+    const row = await sql.begin(async (tx) => {
+      const [created] = await tx`
+        INSERT INTO public.journal_entries (
+          user_id, devotional_id, title, lesson_learned, body,
+          action_step, prayer_focus, created_at, updated_at
+        ) VALUES (
+          ${user.id}, ${data.devotionalId ?? null}, ${data.title}, ${data.lessonLearned},
+          ${data.body}, ${data.actionStep}, ${data.prayerFocus}, ${nowIso}, ${nowIso}
+        )
+        RETURNING id, user_id AS "userId", devotional_id AS "devotionalId",
+                  title, lesson_learned AS "lessonLearned", body,
+                  action_step AS "actionStep", prayer_focus AS "prayerFocus",
+                  created_at AS "createdAt", updated_at AS "updatedAt"
+      `;
+      if (data.devotionalId && typeof data.completed === "boolean") {
+        if (data.completed) {
+          await tx`
+            INSERT INTO public.reading_progress (user_id, devotional_id, completed_at)
+            VALUES (${user.id}, ${data.devotionalId}, ${nowIso})
+            ON CONFLICT (user_id, devotional_id) DO NOTHING
+          `;
+        } else {
+          await tx`
+            DELETE FROM public.reading_progress
+            WHERE user_id = ${user.id} AND devotional_id = ${data.devotionalId}
+          `;
+        }
+      }
+      return created;
+    });
     return row;
   });
 
@@ -341,24 +407,45 @@ export function registerReaderRoutes(router: EdgeRouter, sql: SqlClient) {
         body: z.string().trim().min(1).max(10000),
         actionStep: z.string().trim().max(2000).optional(),
         prayerFocus: z.string().trim().max(2000).optional(),
+        completed: z.boolean().optional(),
       })
       .parse(ctx.body);
+
     const nowIso = new Date().toISOString();
-    const [row] = await sql`
-      UPDATE public.journal_entries
-      SET title = COALESCE(${data.title ?? null}, title),
-          lesson_learned = COALESCE(${data.lessonLearned ?? null}, lesson_learned),
-          body = ${data.body},
-          action_step = COALESCE(${data.actionStep ?? null}, action_step),
-          prayer_focus = COALESCE(${data.prayerFocus ?? null}, prayer_focus),
-          updated_at = ${nowIso}
-      WHERE id = ${id} AND user_id = ${user.id}
-      RETURNING id, user_id AS "userId", devotional_id AS "devotionalId",
-                title, lesson_learned AS "lessonLearned", body,
-                action_step AS "actionStep", prayer_focus AS "prayerFocus",
-                created_at AS "createdAt", updated_at AS "updatedAt"
-    `;
-    if (!row) throw new HttpError(404, "Journal entry not found.");
+    const row = await sql.begin(async (tx) => {
+      const [updated] = await tx`
+        UPDATE public.journal_entries
+        SET title = COALESCE(${data.title ?? null}, title),
+            lesson_learned = COALESCE(${data.lessonLearned ?? null}, lesson_learned),
+            body = ${data.body},
+            action_step = COALESCE(${data.actionStep ?? null}, action_step),
+            prayer_focus = COALESCE(${data.prayerFocus ?? null}, prayer_focus),
+            updated_at = ${nowIso}
+        WHERE id = ${id} AND user_id = ${user.id}
+        RETURNING id, user_id AS "userId", devotional_id AS "devotionalId",
+                  title, lesson_learned AS "lessonLearned", body,
+                  action_step AS "actionStep", prayer_focus AS "prayerFocus",
+                  created_at AS "createdAt", updated_at AS "updatedAt"
+      `;
+      if (!updated) throw new HttpError(404, "Journal entry not found.");
+
+      const linkedDevotionalId = updated.devotionalId ? Number(updated.devotionalId) : null;
+      if (linkedDevotionalId && typeof data.completed === "boolean") {
+        if (data.completed) {
+          await tx`
+            INSERT INTO public.reading_progress (user_id, devotional_id, completed_at)
+            VALUES (${user.id}, ${linkedDevotionalId}, ${nowIso})
+            ON CONFLICT (user_id, devotional_id) DO NOTHING
+          `;
+        } else {
+          await tx`
+            DELETE FROM public.reading_progress
+            WHERE user_id = ${user.id} AND devotional_id = ${linkedDevotionalId}
+          `;
+        }
+      }
+      return updated;
+    });
     return row;
   });
 

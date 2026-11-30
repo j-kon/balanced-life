@@ -27,6 +27,13 @@ import {
   validateAdminNotificationPayload,
   type ReaderAudienceSegment,
 } from "../notifications.ts";
+import {
+  formatAdminBulkOrder,
+  formatAdminDigitalPurchase,
+  formatAdminInquiry,
+  formatAdminPayment,
+  formatAdminPrintedOrder,
+} from "../formatters.ts";
 
 const entrySchema = z
   .object({
@@ -309,11 +316,17 @@ export function registerAdminExtendedRoutes(router: EdgeRouter, sql: SqlClient) 
   router.get("/api/v1/admin/payments", async (ctx) => {
     requireAdminPermission(ctx, "payments.read");
     const [digital, printed, legacy] = await Promise.all([
-      sql`SELECT dp.*, u.name AS "userName", u.email AS "userEmail" FROM public.digital_purchases dp INNER JOIN public.users u ON u.id = dp.user_id ORDER BY dp.id DESC LIMIT 200`,
+      sql`SELECT dp.*, u.name AS user_name, u.email AS user_email FROM public.digital_purchases dp INNER JOIN public.users u ON u.id = dp.user_id ORDER BY dp.id DESC LIMIT 200`,
       sql`SELECT * FROM public.printed_orders WHERE payment_status <> 'pending' ORDER BY id DESC LIMIT 200`,
-      sql`SELECT * FROM public.payments ORDER BY id DESC LIMIT 100`,
+      sql`SELECT p.*, u.name AS user_name, u.email AS user_email, sp.name AS plan_name FROM public.payments p LEFT JOIN public.users u ON u.id = p.user_id LEFT JOIN public.subscription_plans sp ON sp.id = p.plan_id ORDER BY p.id DESC LIMIT 100`,
     ]);
-    return { digitalPurchases: digital, printedOrders: printed, legacyPayments: legacy, items: digital };
+    const formattedDigital = digital.map(formatAdminDigitalPurchase);
+    return {
+      digitalPurchases: formattedDigital,
+      printedOrders: printed.map(formatAdminPrintedOrder),
+      legacyPayments: legacy.map(formatAdminPayment),
+      items: formattedDigital,
+    };
   });
 
   router.get("/api/v1/admin/printed-orders/:id", async (ctx) => {
@@ -322,7 +335,7 @@ export function registerAdminExtendedRoutes(router: EdgeRouter, sql: SqlClient) 
     const [order] = await sql`SELECT * FROM public.printed_orders WHERE id = ${id} LIMIT 1`;
     if (!order) throw new HttpError(404, "Printed order not found.");
     const items = await sql`SELECT * FROM public.printed_order_items WHERE order_id = ${id} ORDER BY id ASC`;
-    return { order, items };
+    return { order: formatAdminPrintedOrder(order), items };
   });
 
   router.patch("/api/v1/admin/printed-orders/:id", async (ctx) => {
@@ -390,7 +403,7 @@ export function registerAdminExtendedRoutes(router: EdgeRouter, sql: SqlClient) 
     });
 
     await logAdminAudit(sql, admin, `Updated printed order #${id}`, "printed_order", id);
-    return { order: updated };
+    return { order: formatAdminPrintedOrder(updated) };
   });
 
   router.patch("/api/v1/admin/bulk-orders/:id", async (ctx) => {
@@ -407,33 +420,142 @@ export function registerAdminExtendedRoutes(router: EdgeRouter, sql: SqlClient) 
       trackingNote: z.string().trim().max(1000).optional(),
       contactHistory: z.string().trim().max(4000).optional(),
       adminNotes: z.string().trim().max(3000).optional(),
+      convertToPrintedOrder: z.boolean().optional(),
     }).parse(ctx.body || {});
     const nowIso = new Date().toISOString();
-    const [updated] = await sql`
-      UPDATE public.bulk_orders
-      SET status = COALESCE(${data.status ?? null}, status),
-          unit_price_kobo = COALESCE(${data.unitPriceKobo ?? null}, unit_price_kobo),
-          discount_percent = CASE WHEN ${data.discountPercent !== undefined} THEN ${data.discountPercent ?? null} ELSE discount_percent END,
-          quoted_total_kobo = CASE WHEN ${data.quotedTotalKobo !== undefined} THEN ${data.quotedTotalKobo ?? null} ELSE quoted_total_kobo END,
-          agreed_total_kobo = CASE WHEN ${data.agreedTotalKobo !== undefined} THEN ${data.agreedTotalKobo ?? null} ELSE agreed_total_kobo END,
-          quotation_summary = COALESCE(${data.quotationSummary ?? null}, quotation_summary),
-          fulfillment_status = COALESCE(${data.fulfillmentStatus ?? null}, fulfillment_status),
-          tracking_note = COALESCE(${data.trackingNote ?? null}, tracking_note),
-          contact_history = COALESCE(${data.contactHistory ?? null}, contact_history),
-          admin_notes = COALESCE(${data.adminNotes ?? null}, admin_notes),
-          updated_at = ${nowIso}
-      WHERE id = ${id}
-      RETURNING *
-    `;
-    if (!updated) throw new HttpError(404, "Bulk order not found.");
-    await logAdminAudit(sql, admin, `Updated bulk order #${id}`, "bulk_order", id);
-    return updated;
+
+    const result = await sql.begin(async (tx) => {
+      const [existing] = await tx`
+        SELECT * FROM public.bulk_orders WHERE id = ${id} FOR UPDATE
+      `;
+      if (!existing) throw new HttpError(404, "Bulk order not found.");
+
+      const nextStatus = data.status ?? String(existing.status);
+      let linkedPrintedOrderId: number | null = existing.linked_printed_order_id
+        ? Number(existing.linked_printed_order_id)
+        : null;
+      let createdPrintedOrder: Record<string, unknown> | null = null;
+
+      if (data.convertToPrintedOrder && linkedPrintedOrderId) {
+        throw new HttpError(
+          409,
+          `Bulk order #${id} has already been converted into linked printed order #${linkedPrintedOrderId}.`,
+        );
+      }
+
+      if ((data.convertToPrintedOrder || nextStatus === "converted") && !linkedPrintedOrderId) {
+        const quantity = Math.max(1, Number(existing.quantity || 1));
+        const unitPriceKobo = Number(data.unitPriceKobo ?? existing.unit_price_kobo ?? 500000);
+        const agreedTotal =
+          data.agreedTotalKobo !== undefined
+            ? data.agreedTotalKobo
+            : existing.agreed_total_kobo !== null
+              ? Number(existing.agreed_total_kobo)
+              : null;
+        const quotedTotal =
+          data.quotedTotalKobo !== undefined
+            ? data.quotedTotalKobo
+            : existing.quoted_total_kobo !== null
+              ? Number(existing.quoted_total_kobo)
+              : null;
+        const subtotalKobo = Math.max(0, agreedTotal ?? quotedTotal ?? quantity * unitPriceKobo);
+        const orderNumber = `BLP-BULK-${id}-${Date.now().toString(36).toUpperCase()}`;
+
+        const [printedOrder] = await tx`
+          INSERT INTO public.printed_orders (
+            order_number, user_id, bulk_order_id, full_name, email, phone,
+            street_address, city, state, country, quantity,
+            unit_price_kobo, subtotal_kobo, delivery_fee_kobo, delivery_quote_status,
+            final_total_kobo, payment_method, payment_status, payment_reference,
+            fulfillment_status, dispatch_exception_note, courier_name, tracking_reference,
+            customer_delivery_notes, admin_notes, created_at, updated_at
+          ) VALUES (
+            ${orderNumber},
+            ${existing.user_id ? Number(existing.user_id) : null},
+            ${id},
+            ${String(existing.contact_name || existing.organization_name || "Bulk Customer")},
+            ${String(existing.email || "")},
+            ${String(existing.phone || "")},
+            ${String(existing.delivery_location || "Bulk delivery location")},
+            ${""}, ${""}, ${"Nigeria"},
+            ${quantity},
+            ${unitPriceKobo},
+            ${subtotalKobo},
+            ${null},
+            'pending_quote',
+            ${null},
+            'bank_transfer',
+            'pending',
+            ${null},
+            'awaiting_delivery_quotation',
+            ${""}, ${""}, ${""},
+            ${`Converted from Bulk Order #${id} (${String(existing.organization_name || "")})`},
+            ${String(data.adminNotes ?? existing.admin_notes ?? "")},
+            ${nowIso},
+            ${nowIso}
+          )
+          RETURNING *
+        `;
+        createdPrintedOrder = printedOrder;
+        linkedPrintedOrderId = Number(printedOrder.id);
+
+        await tx`
+          INSERT INTO public.printed_order_items (
+            order_id, product_code, product_title, quantity, unit_price_kobo, line_total_kobo, created_at
+          ) VALUES (
+            ${linkedPrintedOrderId},
+            'printed_2027_bulk',
+            'The Balanced Life Devotional — 2027 Hardcover (Bulk Order)',
+            ${quantity},
+            ${unitPriceKobo},
+            ${subtotalKobo},
+            ${nowIso}
+          )
+        `;
+      }
+
+      const finalStatus = createdPrintedOrder ? "converted" : nextStatus;
+      const [updated] = await tx`
+        UPDATE public.bulk_orders
+        SET status = ${finalStatus},
+            unit_price_kobo = COALESCE(${data.unitPriceKobo ?? null}, unit_price_kobo),
+            discount_percent = CASE WHEN ${data.discountPercent !== undefined} THEN ${data.discountPercent ?? null} ELSE discount_percent END,
+            quoted_total_kobo = CASE WHEN ${data.quotedTotalKobo !== undefined} THEN ${data.quotedTotalKobo ?? null} ELSE quoted_total_kobo END,
+            agreed_total_kobo = CASE WHEN ${data.agreedTotalKobo !== undefined} THEN ${data.agreedTotalKobo ?? null} ELSE agreed_total_kobo END,
+            quotation_summary = COALESCE(${data.quotationSummary ?? null}, quotation_summary),
+            fulfillment_status = COALESCE(${data.fulfillmentStatus ?? null}, fulfillment_status),
+            tracking_note = COALESCE(${data.trackingNote ?? null}, tracking_note),
+            contact_history = COALESCE(${data.contactHistory ?? null}, contact_history),
+            linked_printed_order_id = ${linkedPrintedOrderId},
+            admin_notes = COALESCE(${data.adminNotes ?? null}, admin_notes),
+            updated_at = ${nowIso}
+        WHERE id = ${id}
+        RETURNING *
+      `;
+      return { updated, createdPrintedOrder };
+    });
+
+    await logAdminAudit(
+      sql,
+      admin,
+      `Updated bulk order #${id}${result.createdPrintedOrder ? ` and converted to linked printed order #${Number(result.createdPrintedOrder.id)}` : ""}`,
+      "bulk_order",
+      id,
+    );
+    const formattedBulk = formatAdminBulkOrder(result.updated);
+    return {
+      ...formattedBulk,
+      bulkOrder: formattedBulk,
+      linkedPrintedOrder: result.createdPrintedOrder
+        ? formatAdminPrintedOrder(result.createdPrintedOrder)
+        : null,
+    };
   });
 
   router.get("/api/v1/admin/inquiries", async (ctx) => {
     requireAdminPermission(ctx, "printed_orders.read");
     const items = await sql`SELECT * FROM public.hardcover_inquiries ORDER BY id DESC LIMIT 200`;
-    return { items, total: items.length };
+    return { items: items.map(formatAdminInquiry), total: items.length };
   });
 
   router.patch("/api/v1/admin/inquiries/:id", async (ctx) => {
@@ -453,7 +575,7 @@ export function registerAdminExtendedRoutes(router: EdgeRouter, sql: SqlClient) 
     `;
     if (!updated) throw new HttpError(404, "Inquiry not found.");
     await logAdminAudit(sql, admin, `Updated inquiry #${id} (${data.status})`, "inquiry", id);
-    return updated;
+    return formatAdminInquiry(updated);
   });
 
   // --- 4. Admin Notification Campaigns & Worker ---
