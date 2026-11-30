@@ -156,9 +156,10 @@ jobs:
               IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role') THEN CREATE ROLE service_role NOLOGIN; END IF;
             END \$\$;
           "
-          bash scripts/ops/pg-backup.sh
+          RECORD_BACKUP_TIMESTAMP=true bash scripts/ops/pg-backup.sh
           LATEST_ENC="$(ls -1t "${BACKUP_DIR}"/balanced-life-pg-*.dump.enc | head -n 1)"
           bash scripts/ops/pg-restore-verify.sh "$LATEST_ENC" --allow-restore-target
+          TARGET_DATABASE_URL="$DATABASE_URL" bash scripts/ops/pg-verify-ops-queries.sh
 
   release-gate:
     name: Production Release Gate

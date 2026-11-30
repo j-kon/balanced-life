@@ -98,6 +98,9 @@ chmod 600 "$SHA_PATH"
 UPLOAD_STATUS="skipped_local_only"
 REMOTE_VERIFIED="false"
 REMOTE_PRUNED_COUNT=0
+BACKUP_TIMESTAMP_RECORDED="false"
+VERIFIED_AT_ISO="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+RECORD_BACKUP_TIMESTAMP="${RECORD_BACKUP_TIMESTAMP:-false}"
 
 if [[ "$BACKUP_UPLOAD_ENABLED" == "true" ]]; then
   if [[ -z "${R2_BUCKET:-}" || -z "${R2_ENDPOINT:-}" ]]; then
@@ -132,6 +135,7 @@ if [[ "$BACKUP_UPLOAD_ENABLED" == "true" ]]; then
   fi
   REMOTE_VERIFIED="true"
   UPLOAD_STATUS="uploaded_and_verified_r2"
+  RECORD_BACKUP_TIMESTAMP="true"
 
   # Enforce remote retention policy (prune encrypted artifacts older than RETENTION_DAYS).
   if [[ "$RETENTION_DAYS" =~ ^[0-9]+$ ]] && [[ "$RETENTION_DAYS" -gt 0 ]]; then
@@ -148,6 +152,18 @@ if [[ "$BACKUP_UPLOAD_ENABLED" == "true" ]]; then
       REMOTE_PRUNED_COUNT=$((REMOTE_PRUNED_COUNT + 1))
     done
   fi
+fi
+
+# Record verified backup timestamp in public.settings ONLY after persistent off-site
+# verification succeeds (or when explicitly requested in an isolated CI/test run).
+if [[ "$RECORD_BACKUP_TIMESTAMP" == "true" ]]; then
+  psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -q \
+    -v verified_at="$VERIFIED_AT_ISO" <<'SQL'
+INSERT INTO public.settings (key, value)
+VALUES ('last_verified_backup_at', :'verified_at')
+ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;
+SQL
+  BACKUP_TIMESTAMP_RECORDED="true"
 fi
 
 # Enforce local retention policy.
@@ -185,6 +201,7 @@ cat > "$REPORT_PATH" <<EOF
   "prunedRemoteExpiredFiles": ${REMOTE_PRUNED_COUNT},
   "persistentStorageRequired": ${REQUIRE_PERSISTENT_STORAGE},
   "remoteVerified": ${REMOTE_VERIFIED},
+  "backupTimestampRecorded": ${BACKUP_TIMESTAMP_RECORDED},
   "offsiteUploadStatus": "${UPLOAD_STATUS}"
 }
 EOF

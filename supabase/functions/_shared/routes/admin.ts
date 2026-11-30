@@ -726,7 +726,7 @@ export function registerAdminRoutes(router: EdgeRouter, sql: SqlClient) {
       WHERE status = 'active'
     `;
     const [backupSetting] = await sql`
-      SELECT value FROM public.app_settings WHERE key = 'last_verified_backup_at' LIMIT 1
+      SELECT value FROM public.settings WHERE key = 'last_verified_backup_at' LIMIT 1
     `;
 
     let cronLastRun: { status: string; endTime: string | null } | null = null;

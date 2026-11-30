@@ -9,6 +9,7 @@ import {
   redactSensitiveText,
   sanitizeRequestId,
 } from "../supabase/functions/_shared/telemetry.ts";
+import { evaluateOpsPayload } from "../scripts/ops/monitor-health.mjs";
 
 const ROOT = resolve(import.meta.dirname, "..");
 
@@ -60,10 +61,65 @@ test("Edge Function contracts separate liveness (/health) from DB readiness (/re
   assert.match(adminRoutes, /router\.get\("\/api\/v1\/admin\/ops\/health"/);
   assert.match(adminRoutes, /requireAdminPermission\(ctx,\s*"audit\.read"\)/);
   assert.match(adminRoutes, /router\.get\("\/api\/v1\/ops\/health"/);
+  // Must query actual public.settings table, never nonexistent public.app_settings
+  assert.match(adminRoutes, /FROM public\.settings WHERE key = 'last_verified_backup_at'/);
+  assert.equal(adminRoutes.includes("public.app_settings"), false);
 
   // Worker must propagate X-Request-Id and structured error logging
   assert.match(workerIndex, /X-Request-Id/);
   assert.match(workerIndex, /logStructuredError/);
+});
+
+test("Monitor ops evaluator treats missing backup records as unhealthy once automated backups are enabled and detects scheduler/push/DB failures", () => {
+  const nowIso = new Date().toISOString();
+  const staleSchedIso = new Date(Date.now() - 45 * 60_000).toISOString();
+
+  // Missing backup record is unhealthy when automated backups are enabled
+  const missingWhenEnabled = evaluateOpsPayload(
+    {
+      database: { usagePercent: 12 },
+      notifications: {
+        failedDeliveries24h: 0,
+        schedulerLastRun: { status: "succeeded", endTime: nowIso },
+      },
+      backups: { status: "not_recorded", ageHours: null },
+    },
+    { automatedBackupsEnabled: true },
+  );
+  const backupCheckEnabled = missingWhenEnabled.find((c) => c.name === "backup_freshness");
+  assert.equal(backupCheckEnabled?.ok, false);
+  assert.equal(backupCheckEnabled?.detail, "missing_required_backup_record");
+
+  // Fresh backup + healthy scheduler passes when automated backups are enabled
+  const healthy = evaluateOpsPayload(
+    {
+      database: { usagePercent: 25 },
+      notifications: {
+        failedDeliveries24h: 2,
+        schedulerLastRun: { status: "succeeded", endTime: nowIso },
+      },
+      backups: { status: "fresh", ageHours: 3.2 },
+    },
+    { automatedBackupsEnabled: true },
+  );
+  assert.equal(healthy.every((c) => c.ok), true);
+
+  // Stalled scheduler, push failure spike, stale backup, and critical DB usage all fail
+  const degraded = evaluateOpsPayload(
+    {
+      database: { usagePercent: 88 },
+      notifications: {
+        failedDeliveries24h: 30,
+        schedulerLastRun: { status: "succeeded", endTime: staleSchedIso },
+      },
+      backups: { status: "stale", ageHours: 29.5 },
+    },
+    { automatedBackupsEnabled: true },
+  );
+  assert.equal(degraded.find((c) => c.name === "supabase_db_capacity")?.ok, false);
+  assert.equal(degraded.find((c) => c.name === "notification_scheduler")?.ok, false);
+  assert.equal(degraded.find((c) => c.name === "push_delivery_health")?.ok, false);
+  assert.equal(degraded.find((c) => c.name === "backup_freshness")?.ok, false);
 });
 
 test("AES-256-GCM backup crypto round-trips cleanly and rejects tampered ciphertext or wrong passphrase", () => {

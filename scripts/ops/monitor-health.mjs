@@ -15,6 +15,8 @@
  *     * Supabase DB free-tier critical threshold (>= 85% of 500 MB)
  */
 
+import { fileURLToPath } from "node:url";
+
 const READER_URL =
   process.env.MONITOR_READER_URL || "https://balanced-life-reader.pages.dev";
 const ADMIN_URL =
@@ -24,6 +26,8 @@ const API_BASE =
   "https://aoymshvnjqdpdyyisqxy.supabase.co/functions/v1/balanced-life-api/api/v1";
 const ALERT_WEBHOOK_URL = (process.env.ALERT_WEBHOOK_URL || "").trim();
 const MONITOR_WORKER_SECRET = (process.env.MONITOR_WORKER_SECRET || "").trim();
+const AUTOMATED_BACKUPS_ENABLED =
+  process.env.ENABLE_AUTOMATED_PG_BACKUPS === "true";
 const SIMULATE_FAILURE = process.argv.includes("--simulate-failure");
 
 async function checkEndpoint(name, url, validator, extraHeaders = {}) {
@@ -65,8 +69,12 @@ async function checkEndpoint(name, url, validator, extraHeaders = {}) {
   }
 }
 
-function evaluateOpsPayload(ops) {
+export function evaluateOpsPayload(
+  ops,
+  options = { automatedBackupsEnabled: AUTOMATED_BACKUPS_ENABLED },
+) {
   const results = [];
+  const backupsRequired = Boolean(options?.automatedBackupsEnabled);
 
   // 1. Database free-tier threshold
   const dbPct = Number(ops?.database?.usagePercent ?? 0);
@@ -99,17 +107,21 @@ function evaluateOpsPayload(ops) {
     detail: `failed_24h_${failed24h}`,
   });
 
-  // 4. Backup freshness (alert if recorded backup is stale > 26h)
+  // 4. Backup freshness: treat missing ('not_recorded') as UNHEALTHY once automated backups are enabled
   const backupStatus = ops?.backups?.status || "not_recorded";
   const backupAge = ops?.backups?.ageHours;
-  const backupOk = backupStatus === "fresh" || backupStatus === "not_recorded";
+  const backupOk = backupsRequired
+    ? backupStatus === "fresh"
+    : backupStatus === "fresh" || backupStatus === "not_recorded";
   results.push({
     name: "backup_freshness",
     ok: backupOk,
     detail:
       backupAge !== null && backupAge !== undefined
         ? `${backupStatus}_${backupAge}h`
-        : backupStatus,
+        : backupsRequired
+          ? "missing_required_backup_record"
+          : "not_recorded_backups_disabled",
   });
 
   return results;
@@ -275,7 +287,11 @@ async function main() {
   }
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+const isMain =
+  process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1];
+if (isMain) {
+  main().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+}
