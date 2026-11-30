@@ -1,5 +1,6 @@
 import { ZodError } from "zod";
 import type { EdgeEnvConfig } from "./config.ts";
+import { logStructuredError } from "./telemetry.ts";
 
 export class HttpError extends Error {
   constructor(
@@ -34,6 +35,7 @@ export type RouteContext = {
   user: PublicUser | null;
   admin: PublicAdmin | null;
   adminSessionTokenHash: string | null;
+  requestId: string;
 };
 
 export type PublicUser = {
@@ -224,16 +226,29 @@ export class EdgeRouter {
   }
 }
 
-export function errorToResponse(error: unknown, setCookies: string[] = []): Response {
+export function errorToResponse(
+  error: unknown,
+  setCookies: string[] = [],
+  requestId?: string,
+  route?: string,
+  method?: string,
+): Response {
+  const extraHeaders = requestId ? { "X-Request-Id": requestId } : undefined;
   if (error instanceof ZodError) {
     return jsonResponse(
       { message: error.issues.map((i) => i.message).join(" ") },
       400,
       setCookies,
+      extraHeaders,
     );
   }
   if (error instanceof HttpError) {
-    return jsonResponse({ message: error.message }, error.statusCode, setCookies);
+    return jsonResponse(
+      { message: error.message, ...(error.statusCode >= 500 && requestId ? { requestId } : {}) },
+      error.statusCode,
+      setCookies,
+      extraHeaders,
+    );
   }
   const err = error as Error & { code?: string; statusCode?: number };
   if (err?.code === "23505") {
@@ -241,16 +256,33 @@ export function errorToResponse(error: unknown, setCookies: string[] = []): Resp
       { message: "This email address, date, or reference already exists." },
       409,
       setCookies,
+      extraHeaders,
     );
   }
   if (err?.statusCode && err.statusCode < 500) {
-    return jsonResponse({ message: err.message }, err.statusCode, setCookies);
+    return jsonResponse(
+      { message: err.message },
+      err.statusCode,
+      setCookies,
+      extraHeaders,
+    );
   }
-  console.error("[balanced-life-api] unhandled error:", error);
+  logStructuredError({
+    service: "balanced-life-api",
+    requestId: requestId || "unknown",
+    route,
+    method,
+    statusCode: 500,
+    error,
+  });
   return jsonResponse(
-    { message: "The request could not be completed. Please try again." },
+    {
+      message: "The request could not be completed. Please try again.",
+      ...(requestId ? { requestId } : {}),
+    },
     500,
     setCookies,
+    extraHeaders,
   );
 }
 

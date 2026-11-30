@@ -1,3 +1,5 @@
+import { reportAdminError } from "./lib/telemetry";
+
 export const money = (kobo: number) =>
   new Intl.NumberFormat("en-NG", {
     style: "currency",
@@ -105,11 +107,22 @@ async function executeAdminRequest<T>(
     }
   }
   if (!res.ok) {
+    const requestId =
+      res.headers.get("x-request-id") || data?.requestId || undefined;
     const errorMsg =
       data?.message ||
       data?.error ||
       (rawText && rawText.length < 200 ? rawText : "") ||
       `Server returned HTTP ${res.status} ${res.statusText || ""}`.trim();
+    if (res.status >= 500) {
+      reportAdminError({
+        source: "api_error",
+        route: path.split("?")[0],
+        statusCode: res.status,
+        requestId,
+        message: errorMsg,
+      });
+    }
     throw new Error(errorMsg);
   }
   return data as T;

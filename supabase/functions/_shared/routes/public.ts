@@ -55,9 +55,27 @@ const printedOrderCreateSchema = z.object({
 });
 
 export function registerPublicRoutes(router: EdgeRouter, sql: SqlClient) {
+  // Basic liveness probe — no database query, zero sensitive infrastructure details.
   router.get("/health", async () => {
-    await sql`SELECT 1`;
-    return { status: "ok" };
+    return {
+      status: "ok",
+      service: "balanced-life-api",
+      timestamp: new Date().toISOString(),
+    };
+  });
+
+  // Readiness probe — verifies database connectivity without exposing host/schema/error details.
+  router.get("/ready", async () => {
+    try {
+      await sql`SELECT 1`;
+      return {
+        status: "ready",
+        database: "ok",
+        timestamp: new Date().toISOString(),
+      };
+    } catch {
+      throw new HttpError(503, "Service temporarily unavailable.");
+    }
   });
 
   router.get("/api/v1/health", async () => {

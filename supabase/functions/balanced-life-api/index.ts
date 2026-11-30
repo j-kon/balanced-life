@@ -22,6 +22,7 @@ import { registerAuthRoutes } from "../_shared/routes/auth.ts";
 import { registerReaderRoutes } from "../_shared/routes/reader.ts";
 import { registerAdminAuthRoutes } from "../_shared/routes/adminAuth.ts";
 import { registerAdminRoutes } from "../_shared/routes/admin.ts";
+import { sanitizeRequestId } from "../_shared/telemetry.ts";
 
 let initializedRouter: EdgeRouter | null = null;
 
@@ -88,20 +89,25 @@ function getRouter(): EdgeRouter {
 
 Deno.serve(async (req: Request): Promise<Response> => {
   const setCookies: string[] = [];
+  const requestId = sanitizeRequestId(req.headers.get("x-request-id"));
+  let pathnameForLog = "";
+  let methodForLog = req.method.toUpperCase();
   try {
     const config = getEdgeConfig();
     const url = new URL(req.url);
     const pathname = normalizeApiPathname(url.pathname);
-    const method = req.method.toUpperCase();
+    pathnameForLog = pathname;
+    const method = methodForLog;
 
     if (method === "OPTIONS") {
-      return new Response(null, { status: 204 });
+      return new Response(null, { status: 204, headers: { "X-Request-Id": requestId } });
     }
 
     const isExternalWebhook =
       pathname.startsWith("/api/v1/webhooks/paystack") ||
       pathname.startsWith("/api/v1/webhooks/email");
-    const isHealthCheck = pathname === "/api/v1/health";
+    const isHealthCheck =
+      pathname === "/api/v1/health" || pathname === "/api/v1/ready";
     const isAdminRoute =
       pathname === "/api/v1/admin" || pathname.startsWith("/api/v1/admin/");
 
@@ -151,7 +157,12 @@ Deno.serve(async (req: Request): Promise<Response> => {
     const router = getRouter();
     const matched = router.match(method, pathname);
     if (!matched) {
-      return jsonResponse({ message: "Route not found." }, 404, setCookies);
+      return jsonResponse(
+        { message: "Route not found." },
+        404,
+        setCookies,
+        { "X-Request-Id": requestId },
+      );
     }
 
     let rawBody = "";
@@ -225,12 +236,13 @@ Deno.serve(async (req: Request): Promise<Response> => {
       user,
       admin,
       adminSessionTokenHash,
+      requestId,
     };
 
     const result = await matched.handler(ctx);
-    return jsonResponse(result, 200, setCookies);
+    return jsonResponse(result, 200, setCookies, { "X-Request-Id": requestId });
   } catch (err) {
-    return errorToResponse(err, setCookies);
+    return errorToResponse(err, setCookies, requestId, pathnameForLog, methodForLog);
   }
 });
 

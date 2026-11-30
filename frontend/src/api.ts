@@ -1,4 +1,5 @@
 export type { Entry, Plan, User } from "./types";
+import { reportClientError } from "./lib/telemetry";
 
 export const money = (kobo: number) =>
   new Intl.NumberFormat("en-NG", {
@@ -118,11 +119,22 @@ async function executeRequest<T>(
     }
   }
   if (!res.ok) {
+    const requestId =
+      res.headers.get("x-request-id") || data?.requestId || undefined;
     const errorMsg =
       data?.message ||
       data?.error ||
       (rawText && rawText.length < 200 ? rawText : "") ||
       `Server returned HTTP ${res.status} ${res.statusText || ""}`.trim();
+    if (res.status >= 500) {
+      reportClientError({
+        source: "api_error",
+        route: path.split("?")[0],
+        statusCode: res.status,
+        requestId,
+        message: errorMsg,
+      });
+    }
     throw new Error(errorMsg);
   }
   return data as T;

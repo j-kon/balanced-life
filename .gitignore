@@ -15,3 +15,10 @@ playwright-report/
 supabase/.temp/
 .vercel
 .env*
+*.dump
+*.dump.enc
+*.sql.gz
+*.sql.gz.enc
+*.sha256
+*.key
+private/backups/**

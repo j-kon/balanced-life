@@ -692,5 +692,115 @@ export function registerAdminRoutes(router: EdgeRouter, sql: SqlClient) {
     await logAdminAudit(sql, owner, `Revoked all sessions for staff #${staffId}`, "admin_user", staffId);
     return { ok: true, id: newToken(4) };
   });
+
+  // Authenticated operational health & free-tier resource usage endpoint (never public).
+  router.get("/api/v1/admin/ops/health", async (ctx) => {
+    requireAdminPermission(ctx, "audit.read");
+    const since24h = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+
+    const [sizeRow] = await sql`
+      SELECT pg_database_size(current_database())::bigint AS bytes
+    `;
+    const dbBytes = Number(sizeRow?.bytes || 0);
+    const dbMb = Math.round((dbBytes / (1024 * 1024)) * 100) / 100;
+    const freeLimitMb = 500;
+    const dbUsagePct = Math.round((dbMb / freeLimitMb) * 1000) / 10;
+    const dbTierStatus =
+      dbUsagePct >= 85 ? "critical" : dbUsagePct >= 70 ? "warning" : "ok";
+
+    const [deliveryStats] = await sql`
+      SELECT
+        count(*) FILTER (WHERE status = 'failed' AND delivered_at >= ${since24h})::int AS failed_24h,
+        count(*) FILTER (WHERE status = 'sent' AND delivered_at >= ${since24h})::int AS sent_24h,
+        count(*) FILTER (WHERE status = 'expired' AND delivered_at >= ${since24h})::int AS expired_24h,
+        max(delivered_at) AS last_delivery_at
+      FROM public.notification_deliveries
+    `;
+    const [campaignStats] = await sql`
+      SELECT
+        count(*) FILTER (WHERE status = 'scheduled')::int AS scheduled_campaigns,
+        count(*) FILTER (WHERE status IN ('enqueueing', 'sending'))::int AS active_campaigns
+      FROM public.admin_notification_campaigns
+    `;
+    const [subStats] = await sql`
+      SELECT count(*)::int AS active_subscriptions
+      FROM public.push_subscriptions
+      WHERE status = 'active'
+    `;
+    const [backupSetting] = await sql`
+      SELECT value FROM public.app_settings WHERE key = 'last_verified_backup_at' LIMIT 1
+    `;
+
+    let cronLastRun: { status: string; endTime: string | null } | null = null;
+    try {
+      const [cronRow] = await sql`
+        SELECT status, end_time
+        FROM cron.job_run_details
+        ORDER BY start_time DESC
+        LIMIT 1
+      `;
+      if (cronRow) {
+        cronLastRun = {
+          status: String(cronRow.status || "unknown"),
+          endTime: cronRow.end_time ? new Date(cronRow.end_time).toISOString() : null,
+        };
+      }
+    } catch {
+      // cron schema may not be readable in all environments
+    }
+
+    const lastBackupAt = backupSetting?.value ? String(backupSetting.value) : null;
+    const backupAgeHours = lastBackupAt
+      ? Math.round(((Date.now() - Date.parse(lastBackupAt)) / 3600000) * 10) / 10
+      : null;
+    const backupStatus =
+      backupAgeHours === null
+        ? "not_recorded"
+        : backupAgeHours > 26
+          ? "stale"
+          : "fresh";
+
+    return {
+      ok: true,
+      requestId: ctx.requestId,
+      timestamp: new Date().toISOString(),
+      database: {
+        status: "ok",
+        sizeBytes: dbBytes,
+        sizeMb: dbMb,
+        freeTierLimitMb: freeLimitMb,
+        usagePercent: dbUsagePct,
+        thresholdStatus: dbTierStatus,
+      },
+      notifications: {
+        scheduledCampaigns: Number(campaignStats?.scheduled_campaigns || 0),
+        activeCampaigns: Number(campaignStats?.active_campaigns || 0),
+        failedDeliveries24h: Number(deliveryStats?.failed_24h || 0),
+        sentDeliveries24h: Number(deliveryStats?.sent_24h || 0),
+        expiredDeliveries24h: Number(deliveryStats?.expired_24h || 0),
+        activePushSubscriptions: Number(subStats?.active_subscriptions || 0),
+        lastDeliveryAt: deliveryStats?.last_delivery_at || null,
+        schedulerLastRun: cronLastRun,
+      },
+      backups: {
+        lastVerifiedBackupAt: lastBackupAt,
+        ageHours: backupAgeHours,
+        status: backupStatus,
+        targetRpoHours: 24,
+        targetRtoHours: 4,
+      },
+      freeTierPolicy: {
+        autoUpgradeDisabled: true,
+        paystackEnabled: ctx.config.paystack.enabled,
+        emailDeliveryEnabled: ctx.config.email.configured,
+        thresholds: {
+          supabaseDbWarningPercent: 70,
+          supabaseDbCriticalPercent: 85,
+          supabaseEdgeInvocationsMonthlyLimit: 500000,
+          cloudflareFunctionsDailyLimit: 100000,
+        },
+      },
+    };
+  });
 }
 
