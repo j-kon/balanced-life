@@ -132,6 +132,18 @@ jobs:
           TARGET_DATABASE_URL: postgresql://postgres:ci_ephemeral_pg_password@127.0.0.1:5432/balanced_source
         run: bash scripts/ops/pg-apply-migrations-local.sh
 
+      - name: Install dependencies for PostgreSQL Edge integration tests
+        run: npm ci
+
+      - name: Run isolated PostgreSQL Edge Function email, webhook & password-recovery integration tests
+        env:
+          TEST_POSTGRES_URL: postgresql://postgres:ci_ephemeral_pg_password@127.0.0.1:5432/balanced_email_test
+        run: |
+          set -euo pipefail
+          psql "postgresql://postgres:ci_ephemeral_pg_password@127.0.0.1:5432/postgres" -v ON_ERROR_STOP=1 \
+            -c "CREATE DATABASE balanced_email_test TEMPLATE balanced_source;"
+          ./node_modules/.bin/tsx --test tests/email-postgres-integration.test.ts
+
       - name: Seed synthetic data and verify authenticated AES-256-GCM backup + isolated DR restore
         env:
           DATABASE_URL: postgresql://postgres:ci_ephemeral_pg_password@127.0.0.1:5432/balanced_source

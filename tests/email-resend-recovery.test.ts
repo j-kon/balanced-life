@@ -217,7 +217,7 @@ test("Password reset prevents account enumeration when email is disabled or quot
     if (q.includes("FROM public.users WHERE email =")) {
       return Promise.resolve([{ id: 7, name: "Ada", email: "ada@example.com", status: "active" }]);
     }
-    if (q.includes("FROM public.password_reset_codes")) {
+    if (q.includes("FROM public.password_reset_codes") || q.includes("FROM public.password_reset_rate_events")) {
       return Promise.resolve([]);
     }
     if (q.includes("reserve_email_quota_slot")) {
@@ -225,6 +225,8 @@ test("Password reset prevents account enumeration when email is disabled or quot
     }
     return Promise.resolve([]);
   };
+  (fakeSql as unknown as { begin: (fn: (tx: unknown) => Promise<unknown>) => Promise<unknown> }).begin = (fn) =>
+    fn(fakeSql);
 
   // Case 1: Email disabled -> still returns neutral 200 response, never 503 or code
   const disabledCfg = makeConfig({ enabled: false, configured: false }, true);

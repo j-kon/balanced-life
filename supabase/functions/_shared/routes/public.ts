@@ -819,119 +819,158 @@ export function registerPublicRoutes(router: EdgeRouter, sql: SqlClient) {
 
     const nowIso = new Date().toISOString();
 
-    // Locate matching email_queue record by provider_message_id (preferred) or most recent email.
-    let queueRow: Record<string, unknown> | undefined;
-    if (normalized.providerMessageId) {
-      const rows = await sql`
-        SELECT id, status FROM public.email_queue
-        WHERE provider_message_id = ${normalized.providerMessageId}
-        ORDER BY id DESC
-        LIMIT 1
-      `;
-      queueRow = rows[0];
-    }
-    if (!queueRow && normalized.email) {
-      const rows = await sql`
-        SELECT id, status FROM public.email_queue
-        WHERE lower(recipient_email) = ${normalized.email}
-          AND status IN ('sent', 'delivered', 'processing')
-        ORDER BY id DESC
-        LIMIT 1
-      `;
-      queueRow = rows[0];
-    }
+    const STATUS_RANK: Record<string, number> = {
+      pending: 0,
+      processing: 0,
+      retrying: 0,
+      delivery_delayed: 5,
+      sent: 10,
+      failed: 20,
+      delivered: 30,
+      bounced: 40,
+      complained: 50,
+    };
 
-    let updatedQueueId: number | null = null;
-    if (queueRow) {
-      updatedQueueId = Number(queueRow.id);
-      if (normalized.eventType === "delivered") {
-        await sql`
-          UPDATE public.email_queue
-          SET status = CASE WHEN status IN ('bounced', 'complained') THEN status ELSE 'delivered' END,
-              delivered_at = COALESCE(delivered_at, ${nowIso}),
-              updated_at = ${nowIso}
-          WHERE id = ${updatedQueueId}
+    const result = await sql.begin(async (tx: SqlClient) => {
+      // Strictly match by provider_message_id ONLY — never fall back to recipient_email,
+      // which could corrupt an unrelated email record.
+      let queueRow: Record<string, unknown> | undefined;
+      if (normalized.providerMessageId) {
+        const rows = await tx`
+          SELECT id, status, recipient_email
+          FROM public.email_queue
+          WHERE provider_message_id = ${normalized.providerMessageId}
+          ORDER BY id DESC
+          LIMIT 1
+          FOR UPDATE
         `;
-      } else if (normalized.eventType === "bounced") {
-        await sql`
-          UPDATE public.email_queue
-          SET status = 'bounced',
-              bounced_at = COALESCE(bounced_at, ${nowIso}),
-              last_error = ${normalized.detail},
-              updated_at = ${nowIso}
-          WHERE id = ${updatedQueueId}
-        `;
-      } else if (normalized.eventType === "complained") {
-        await sql`
-          UPDATE public.email_queue
-          SET status = 'complained',
-              complained_at = COALESCE(complained_at, ${nowIso}),
-              last_error = ${normalized.detail},
-              updated_at = ${nowIso}
-          WHERE id = ${updatedQueueId}
-        `;
-      } else if (normalized.eventType === "failed") {
-        await sql`
-          UPDATE public.email_queue
-          SET status = CASE WHEN status IN ('delivered', 'bounced', 'complained') THEN status ELSE 'failed' END,
-              last_error = ${normalized.detail},
-              updated_at = ${nowIso}
-          WHERE id = ${updatedQueueId}
-        `;
+        queueRow = rows[0];
       }
 
-      if (normalized.providerEventId) {
-        await sql`
-          INSERT INTO public.email_delivery_events (
-            email_queue_id, event_type, provider_name, provider_event_id, detail, created_at
-          ) VALUES (
-            ${updatedQueueId}, ${normalized.eventType}, ${normalized.providerName},
-            ${normalized.providerEventId}, ${normalized.detail}, ${nowIso}
-          )
-          ON CONFLICT DO NOTHING
-        `;
-      } else {
-        await sql`
-          INSERT INTO public.email_delivery_events (
-            email_queue_id, event_type, provider_name, provider_event_id, detail, created_at
-          ) VALUES (
-            ${updatedQueueId}, ${normalized.eventType}, ${normalized.providerName},
-            '', ${normalized.detail}, ${nowIso}
-          )
-        `;
-      }
-    }
+      let updatedQueueId: number | null = null;
+      let duplicate = false;
+      const matched = Boolean(queueRow);
 
-    let suppressedUserId: number | null = null;
-    if (normalized.suppress && normalized.email) {
-      const users = await sql`SELECT id FROM public.users WHERE lower(email) = ${normalized.email} LIMIT 1`;
-      if (users[0]) {
-        suppressedUserId = Number(users[0].id);
-        await sql`
-          INSERT INTO public.notification_preferences (
-            user_id, email_suppressed_reason, email_suppressed_at,
-            email_daily_reminder_enabled, email_announcements_enabled, email_community_updates_enabled,
-            updated_at
-          ) VALUES (
-            ${suppressedUserId}, ${normalized.eventType}, ${nowIso},
-            false, false, false, ${nowIso}
-          )
-          ON CONFLICT (user_id) DO UPDATE SET
-            email_suppressed_reason = ${normalized.eventType},
-            email_suppressed_at = ${nowIso},
-            email_daily_reminder_enabled = false,
-            email_announcements_enabled = false,
-            email_community_updates_enabled = false,
-            updated_at = ${nowIso}
-        `;
+      if (queueRow) {
+        const queueId = Number(queueRow.id);
+        if (normalized.providerEventId) {
+          const inserted = await tx`
+            INSERT INTO public.email_delivery_events (
+              email_queue_id, event_type, provider_name, provider_event_id, detail, created_at
+            ) VALUES (
+              ${queueId}, ${normalized.eventType}, ${normalized.providerName},
+              ${normalized.providerEventId}, ${normalized.detail}, ${nowIso}
+            )
+            ON CONFLICT (provider_name, provider_event_id) WHERE provider_event_id <> '' DO NOTHING
+            RETURNING id
+          `;
+          if (inserted.length === 0) {
+            duplicate = true;
+            return { matched: true, duplicate: true, updatedQueueId: null, suppressedUserId: null };
+          }
+        } else {
+          await tx`
+            INSERT INTO public.email_delivery_events (
+              email_queue_id, event_type, provider_name, provider_event_id, detail, created_at
+            ) VALUES (
+              ${queueId}, ${normalized.eventType}, ${normalized.providerName},
+              '', ${normalized.detail}, ${nowIso}
+            )
+          `;
+        }
+
+        const currentStatus = String(queueRow.status || "pending");
+        const currentRank = STATUS_RANK[currentStatus] ?? 0;
+        const incomingRank = STATUS_RANK[normalized.eventType] ?? 0;
+
+        // Monotonic state progression: out-of-order events (e.g. 'sent' or 'delivery_delayed'
+        // arriving after 'delivered'/'bounced'/'complained') never downgrade the email state.
+        if (normalized.eventType !== "delivery_delayed" && incomingRank > currentRank) {
+          updatedQueueId = queueId;
+          if (normalized.eventType === "delivered") {
+            await tx`
+              UPDATE public.email_queue
+              SET status = 'delivered',
+                  delivered_at = COALESCE(delivered_at, ${nowIso}),
+                  updated_at = ${nowIso}
+              WHERE id = ${queueId}
+            `;
+          } else if (normalized.eventType === "bounced") {
+            await tx`
+              UPDATE public.email_queue
+              SET status = 'bounced',
+                  bounced_at = COALESCE(bounced_at, ${nowIso}),
+                  last_error = ${normalized.detail},
+                  updated_at = ${nowIso}
+              WHERE id = ${queueId}
+            `;
+          } else if (normalized.eventType === "complained") {
+            await tx`
+              UPDATE public.email_queue
+              SET status = 'complained',
+                  complained_at = COALESCE(complained_at, ${nowIso}),
+                  last_error = ${normalized.detail},
+                  updated_at = ${nowIso}
+              WHERE id = ${queueId}
+            `;
+          } else if (normalized.eventType === "failed") {
+            await tx`
+              UPDATE public.email_queue
+              SET status = 'failed',
+                  last_error = ${normalized.detail},
+                  updated_at = ${nowIso}
+              WHERE id = ${queueId}
+            `;
+          } else if (normalized.eventType === "sent") {
+            await tx`
+              UPDATE public.email_queue
+              SET status = 'sent',
+                  sent_at = COALESCE(sent_at, ${nowIso}),
+                  updated_at = ${nowIso}
+              WHERE id = ${queueId}
+            `;
+          }
+        }
       }
-    }
+
+      // Safely reconcile bounce/complaint suppression even if provider_message_id was unmatched,
+      // without touching any unrelated email_queue rows.
+      const suppressionEmail = normalized.email || String(queueRow?.recipient_email || "").trim().toLowerCase();
+      let suppressedUserId: number | null = null;
+      if (normalized.suppress && suppressionEmail) {
+        const users = await tx`SELECT id FROM public.users WHERE lower(email) = ${suppressionEmail} LIMIT 1`;
+        if (users[0]) {
+          suppressedUserId = Number(users[0].id);
+          await tx`
+            INSERT INTO public.notification_preferences (
+              user_id, email_suppressed_reason, email_suppressed_at,
+              email_daily_reminder_enabled, email_announcements_enabled, email_community_updates_enabled,
+              updated_at
+            ) VALUES (
+              ${suppressedUserId}, ${normalized.eventType}, ${nowIso},
+              false, false, false, ${nowIso}
+            )
+            ON CONFLICT (user_id) DO UPDATE SET
+              email_suppressed_reason = ${normalized.eventType},
+              email_suppressed_at = ${nowIso},
+              email_daily_reminder_enabled = false,
+              email_announcements_enabled = false,
+              email_community_updates_enabled = false,
+              updated_at = ${nowIso}
+          `;
+        }
+      }
+
+      return { matched, duplicate, updatedQueueId, suppressedUserId };
+    });
 
     return {
       ok: true,
       eventType: normalized.eventType,
-      updatedQueueId,
-      suppressedUserId,
+      matched: result.matched,
+      duplicate: result.duplicate,
+      updatedQueueId: result.updatedQueueId,
+      suppressedUserId: result.suppressedUserId,
     };
   });
 }

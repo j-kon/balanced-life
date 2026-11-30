@@ -66,6 +66,8 @@ npx supabase secrets set \
   EMAIL_FROM_NAME="The Balanced Life" \
   EMAIL_REPLY_TO="support@yourdomain.com" \
   EMAIL_WEBHOOK_SECRET="whsec_xxxxxxxxxxxxxxxxx" \
+  PASSWORD_RESET_HMAC_KEY="$(openssl rand -hex 32)" \
+  UNSUBSCRIBE_HMAC_KEY="$(openssl rand -hex 32)" \
   EMAIL_DAILY_LIMIT=100 \
   EMAIL_MONTHLY_LIMIT=3000 \
   EMAIL_TRANSACTIONAL_RESERVE=20 \

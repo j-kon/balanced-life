@@ -380,6 +380,7 @@ export function renderEmailTemplate(
       details: [
         ["Today's Theme", vars.theme || ""],
         ["Scripture", vars.bibleText || ""],
+        ["Memory Verse", vars.memoryVerse || ""],
       ],
       ctaLabel: "Read Today's Entry",
       ctaUrl: vars.actionUrl || `${appUrl}/dashboard`,
@@ -437,12 +438,12 @@ export function renderEmailTemplate(
 
 export async function getEmailQuotaSnapshot(sql: SqlClient, config: EdgeEnvConfig) {
   const now = new Date();
-  const dayKey = now.toISOString().slice(0, 10);
-  const monthKey = now.toISOString().slice(0, 7);
+  const dayKey = `day:${now.toISOString().slice(0, 10)}`;
+  const monthKey = `month:${now.toISOString().slice(0, 7)}`;
   const [counterRow] = await sql`
     SELECT
-      COALESCE((SELECT sent_count FROM public.email_quota_counters WHERE period_type = 'day' AND period_key = ${dayKey}), 0)::int AS day_count,
-      COALESCE((SELECT sent_count FROM public.email_quota_counters WHERE period_type = 'month' AND period_key = ${monthKey}), 0)::int AS month_count
+      COALESCE((SELECT sent_count FROM public.email_quota_counters WHERE period_key = ${dayKey}), 0)::int AS day_count,
+      COALESCE((SELECT sent_count FROM public.email_quota_counters WHERE period_key = ${monthKey}), 0)::int AS month_count
   `;
   const sentToday = Number(counterRow?.day_count || 0);
   const sentThisMonth = Number(counterRow?.month_count || 0);
@@ -610,12 +611,49 @@ export function verifyResendWebhookRequest(params: {
   return candidates.some((sig) => safeEqualStrings(sig, expectedSig));
 }
 
+const FORBIDDEN_PLACEHOLDER_SECRETS = new Set([
+  "balanced-life-reset-hmac",
+  "balanced-life-unsub-hmac",
+  "changeme",
+  "secret",
+  "default",
+]);
+
+export function requirePasswordResetHmacKey(config: EdgeEnvConfig): string {
+  const key = (config.security.passwordResetHmacKey || "").trim();
+  if (config.isProduction) {
+    if (key.length < 32 || FORBIDDEN_PLACEHOLDER_SECRETS.has(key.toLowerCase())) {
+      throw new HttpError(
+        500,
+        "Password reset security configuration is incomplete.",
+      );
+    }
+    return key;
+  }
+  return key.length >= 16 ? key : "dev-only-password-reset-hmac-key-not-for-prod";
+}
+
+function requireUnsubscribeHmacKey(config: EdgeEnvConfig): string {
+  const key = (config.security.unsubscribeHmacKey || "").trim();
+  if (config.isProduction) {
+    if (key.length >= 32 && !FORBIDDEN_PLACEHOLDER_SECRETS.has(key.toLowerCase())) {
+      return key;
+    }
+    const resetKey = (config.security.passwordResetHmacKey || "").trim();
+    if (resetKey.length >= 32 && !FORBIDDEN_PLACEHOLDER_SECRETS.has(resetKey.toLowerCase())) {
+      return resetKey;
+    }
+    throw new HttpError(500, "Email unsubscribe security configuration is incomplete.");
+  }
+  return key.length >= 16 ? key : "dev-only-unsubscribe-hmac-key-not-for-prod";
+}
+
 export function createUnsubscribeToken(
   config: EdgeEnvConfig,
   userId: number,
   scope = "all_optional",
 ): string {
-  const secret = config.security.unsubscribeHmacKey || "balanced-life-unsub-hmac";
+  const secret = requireUnsubscribeHmacKey(config);
   const payload = `${userId}:${scope}`;
   const sig = hmacHex("sha256", secret, payload).slice(0, 32);
   return `${payload}:${sig}`;
@@ -631,7 +669,7 @@ export function verifyUnsubscribeToken(
   const scope = parts[1];
   const sig = parts[2];
   if (!Number.isInteger(userId) || userId <= 0 || !scope || !sig) return null;
-  const secret = config.security.unsubscribeHmacKey || "balanced-life-unsub-hmac";
+  const secret = requireUnsubscribeHmacKey(config);
   const expected = hmacHex("sha256", secret, `${userId}:${scope}`).slice(0, 32);
   if (!safeEqualStrings(expected, sig)) return null;
   return { userId, scope };
@@ -710,7 +748,7 @@ export async function requestPasswordResetCode(
   params: { actorType: "reader" | "admin"; email: string; ip: string; requestId?: string },
 ) {
   const email = params.email.trim().toLowerCase();
-  const secret = config.security.passwordResetHmacKey || "balanced-life-reset-hmac";
+  const secret = requirePasswordResetHmacKey(config);
   const emailHmac = hmacHex("sha256", secret, `${params.actorType}:${email}`);
   const ipHash = tokenHash(params.ip || "unknown");
   const nowMs = Date.now();
@@ -718,25 +756,40 @@ export async function requestPasswordResetCode(
   const oneHourAgo = new Date(nowMs - 3600_000).toISOString();
   const cooldownAgo = new Date(nowMs - 60_000).toISOString();
 
-  const recentEmailEvents = await sql`
-    SELECT created_at FROM public.password_reset_rate_events
-    WHERE actor_type = ${params.actorType} AND email_hmac = ${emailHmac} AND created_at >= ${oneHourAgo}
-    ORDER BY created_at DESC
-  `;
-  if (recentEmailEvents.length >= 5) {
+  // Concurrency-safe cooldown & hourly rate-limit gate using transaction-scoped advisory lock
+  const gate = await sql.begin(async (tx: SqlClient) => {
+    await tx`
+      SELECT pg_advisory_xact_lock(hashtext(${`pwreset:${params.actorType}:${emailHmac}`}))
+    `;
+    const recentEmailEvents = await tx`
+      SELECT created_at FROM public.password_reset_rate_events
+      WHERE actor_type = ${params.actorType}
+        AND email_hmac = ${emailHmac}
+        AND created_at >= ${oneHourAgo}
+      ORDER BY created_at DESC
+    `;
+    if (recentEmailEvents.length >= 5) {
+      return { status: "rate_limited" as const };
+    }
+    if (
+      recentEmailEvents[0] &&
+      String(recentEmailEvents[0].created_at) >= cooldownAgo
+    ) {
+      return { status: "cooldown" as const };
+    }
+    await tx`
+      INSERT INTO public.password_reset_rate_events (actor_type, email_hmac, ip_hash, created_at)
+      VALUES (${params.actorType}, ${emailHmac}, ${ipHash}, ${nowIso})
+    `;
+    return { status: "proceed" as const };
+  });
+
+  if (gate.status === "rate_limited") {
     throw new HttpError(429, "Too many reset attempts. Please try again later.");
   }
-  if (
-    recentEmailEvents[0] &&
-    String(recentEmailEvents[0].created_at) >= cooldownAgo
-  ) {
+  if (gate.status === "cooldown") {
     return { ...NEUTRAL_RESET_RESPONSE };
   }
-
-  await sql`
-    INSERT INTO public.password_reset_rate_events (actor_type, email_hmac, ip_hash, created_at)
-    VALUES (${params.actorType}, ${emailHmac}, ${ipHash}, ${nowIso})
-  `;
 
   // Prevent account enumeration: return neutral response when email delivery is disabled
   if (!config.email.enabled || !config.email.configured) {
@@ -869,10 +922,12 @@ export async function verifyPasswordResetCode(
   params: { actorType: "reader" | "admin"; email: string; code: string },
 ) {
   const email = params.email.trim().toLowerCase();
-  const secret = config.security.passwordResetHmacKey || "balanced-life-reset-hmac";
+  const secret = requirePasswordResetHmacKey(config);
   const nowIso = new Date().toISOString();
 
-  return await sql.begin(async (tx: SqlClient) => {
+  // IMPORTANT: Never throw HttpError inside sql.begin() after mutating attempt_count/status,
+  // otherwise PostgreSQL rolls back the failed-attempt increment and lockout!
+  const outcome = await sql.begin(async (tx: SqlClient) => {
     const rows = await tx`
       SELECT * FROM public.password_reset_codes
       WHERE actor_type = ${params.actorType} AND email = ${email} AND status = 'active'
@@ -880,8 +935,16 @@ export async function verifyPasswordResetCode(
       FOR UPDATE
     `;
     const row = rows[0];
-    if (!row || String(row.expires_at) <= nowIso) {
-      throw new HttpError(400, "This verification code is invalid or has expired.");
+    if (!row) {
+      return { kind: "invalid_or_expired" as const };
+    }
+    if (String(row.expires_at) <= nowIso) {
+      await tx`
+        UPDATE public.password_reset_codes
+        SET status = 'expired', invalidated_at = ${nowIso}
+        WHERE id = ${Number(row.id)}
+      `;
+      return { kind: "invalid_or_expired" as const };
     }
     if (Number(row.attempt_count) >= Number(row.max_attempts)) {
       await tx`
@@ -889,7 +952,7 @@ export async function verifyPasswordResetCode(
         SET status = 'locked', invalidated_at = ${nowIso}
         WHERE id = ${Number(row.id)}
       `;
-      throw new HttpError(429, "Too many incorrect attempts. Request a new code.");
+      return { kind: "locked" as const };
     }
 
     const expectedHmac = hmacHex(
@@ -908,7 +971,7 @@ export async function verifyPasswordResetCode(
             invalidated_at = ${locked ? nowIso : null}
         WHERE id = ${Number(row.id)}
       `;
-      throw new HttpError(400, "Invalid verification code.");
+      return { kind: "wrong_code" as const, locked };
     }
 
     const proofToken = newToken(32);
@@ -919,6 +982,17 @@ export async function verifyPasswordResetCode(
           proof_token_hash = ${tokenHash(proofToken)}
       WHERE id = ${Number(row.id)}
     `;
-    return { ok: true, resetProofToken: proofToken };
+    return { kind: "verified" as const, resetProofToken: proofToken };
   });
+
+  if (outcome.kind === "invalid_or_expired") {
+    throw new HttpError(400, "This verification code is invalid or has expired.");
+  }
+  if (outcome.kind === "locked" || (outcome.kind === "wrong_code" && outcome.locked)) {
+    throw new HttpError(429, "Too many incorrect attempts. Request a new code.");
+  }
+  if (outcome.kind === "wrong_code") {
+    throw new HttpError(400, "Invalid verification code.");
+  }
+  return { ok: true, resetProofToken: outcome.resetProofToken };
 }

@@ -1,5 +1,6 @@
 import type { EdgeEnvConfig } from "./config.ts";
 import type { SqlClient } from "./db.ts";
+import { getReaderAccessSummary } from "./access.ts";
 import {
   buildUnsubscribeUrl,
   enqueueEmail,
@@ -89,7 +90,7 @@ export async function evaluateScheduledEmailReminders(
     // Find today's published devotional (exact date match first, then same MM-DD for upcoming year)
     const mmdd = localDate.slice(5);
     const devRows = await sql`
-      SELECT id, date, title, theme, memory_verse
+      SELECT id, date, title, theme, bible_text, memory_verse, sample
       FROM public.devotionals
       WHERE published = true
         AND (date = ${localDate} OR right(date, 5) = ${mmdd})
@@ -99,6 +100,11 @@ export async function evaluateScheduledEmailReminders(
     const dev = devRows[0];
     if (!dev) continue;
 
+    // Never expose locked premium devotional content (scripture, memory verse, reflection) to unauthorized readers.
+    const isSample = Boolean(dev.sample);
+    const access = isSample ? { hasAccess: true } : await getReaderAccessSummary(sql, userId);
+    const canExposeContent = isSample || access.hasAccess;
+
     const unsubscribeUrl = buildUnsubscribeUrl(config, userId, "daily_reminder");
     const rendered = renderEmailTemplate(
       "daily_devotional_reminder",
@@ -106,8 +112,11 @@ export async function evaluateScheduledEmailReminders(
         name: String(candidate.name || "Reader"),
         devotionalTitle: String(dev.title),
         theme: String(dev.theme || ""),
-        memoryVerse: String(dev.memory_verse || ""),
-        actionUrl: `${config.appOrigin}/read/${Number(dev.id)}`,
+        bibleText: canExposeContent ? String(dev.bible_text || "") : "",
+        memoryVerse: canExposeContent ? String(dev.memory_verse || "") : "",
+        actionUrl: canExposeContent
+          ? `${config.appOrigin}/read/${Number(dev.id)}`
+          : `${config.appOrigin}/dashboard`,
         unsubscribeUrl,
       },
       config.appOrigin,
@@ -248,30 +257,46 @@ export async function runEmailWorkerBatch(
     const isTransactional = job.channel_kind === "transactional";
     if (job.campaign_id) touchedCampaignIds.add(Number(job.campaign_id));
 
-    // Re-check suppression & opt-out for optional emails before reserving quota.
-    if (!isTransactional && job.user_id) {
-      const [pref] = await sql`
-        SELECT email_suppressed_at, email_suppressed_reason,
-               email_daily_reminder_enabled, email_announcements_enabled, email_community_updates_enabled
-        FROM public.notification_preferences
-        WHERE user_id = ${Number(job.user_id)}
-        LIMIT 1
+    // Revalidate account status, bounce/complaint suppression, and email consent immediately before dispatch.
+    if (job.admin_id) {
+      const [adminRow] = await sql`
+        SELECT status FROM public.admin_users WHERE id = ${Number(job.admin_id)} LIMIT 1
       `;
-      const isSuppressed = Boolean(pref?.email_suppressed_at);
-      const isOptedOut =
-        (job.channel_kind === "optional_daily" && pref?.email_daily_reminder_enabled === false) ||
-        (job.channel_kind === "optional_announcements" && pref?.email_announcements_enabled === false) ||
-        (job.channel_kind === "optional_community" && pref?.email_community_updates_enabled === false);
-
-      if (isSuppressed || isOptedOut) {
-        const reason = isSuppressed
-          ? `Suppressed (${String(pref?.email_suppressed_reason || "bounce/complaint")})`
-          : "Skipped: recipient unsubscribed from this optional email category";
+      if (!adminRow || String(adminRow.status) !== "active") {
         await sql`
           UPDATE public.email_queue
-          SET status = ${isSuppressed ? "suppressed" : "skipped"},
+          SET status = 'skipped',
               locked_until = NULL,
-              last_error = ${reason},
+              last_error = 'Skipped: administrator account is not active',
+              updated_at = ${nowIso}
+          WHERE id = ${jobId}
+        `;
+        suppressed++;
+        continue;
+      }
+    }
+
+    if (job.user_id) {
+      const [userRow] = await sql`
+        SELECT u.status,
+               p.email_suppressed_at,
+               p.email_suppressed_reason,
+               p.email_daily_reminder_enabled,
+               p.email_announcements_enabled,
+               p.email_community_updates_enabled,
+               p.subscription_alerts_enabled
+        FROM public.users u
+        LEFT JOIN public.notification_preferences p ON p.user_id = u.id
+        WHERE u.id = ${Number(job.user_id)}
+        LIMIT 1
+      `;
+
+      if (!userRow || String(userRow.status) !== "active") {
+        await sql`
+          UPDATE public.email_queue
+          SET status = 'skipped',
+              locked_until = NULL,
+              last_error = 'Skipped: reader account is not active',
               updated_at = ${nowIso}
           WHERE id = ${jobId}
         `;
@@ -282,6 +307,65 @@ export async function runEmailWorkerBatch(
             WHERE id = ${Number(job.campaign_id)}
           `;
         }
+        suppressed++;
+        continue;
+      }
+
+      if (!isTransactional) {
+        const isSuppressed = Boolean(userRow.email_suppressed_at);
+        const channel = String(job.channel_kind || "");
+        const isOptedOut =
+          (channel === "optional_daily" && userRow.email_daily_reminder_enabled !== true) ||
+          ((channel === "optional_announcements" || channel === "optional") &&
+            userRow.email_announcements_enabled !== true) ||
+          (channel === "optional_community" && userRow.email_community_updates_enabled !== true) ||
+          (channel === "optional_expiry" && userRow.subscription_alerts_enabled === false);
+
+        if (isSuppressed || isOptedOut) {
+          const reason = isSuppressed
+            ? `Suppressed (${String(userRow.email_suppressed_reason || "bounce/complaint")})`
+            : "Skipped: recipient unsubscribed from this optional email category";
+          await sql`
+            UPDATE public.email_queue
+            SET status = ${isSuppressed ? "suppressed" : "skipped"},
+                locked_until = NULL,
+                last_error = ${reason},
+                updated_at = ${nowIso}
+            WHERE id = ${jobId}
+          `;
+          if (job.campaign_id) {
+            await sql`
+              UPDATE public.email_campaigns
+              SET skipped_count = skipped_count + 1, updated_at = ${nowIso}
+              WHERE id = ${Number(job.campaign_id)}
+            `;
+          }
+          suppressed++;
+          continue;
+        }
+      }
+    } else if (!isTransactional && job.recipient_email) {
+      const [prefByEmail] = await sql`
+        SELECT u.status, p.email_suppressed_at, p.email_suppressed_reason
+        FROM public.users u
+        LEFT JOIN public.notification_preferences p ON p.user_id = u.id
+        WHERE lower(u.email) = ${String(job.recipient_email).trim().toLowerCase()}
+        LIMIT 1
+      `;
+      if (prefByEmail && (String(prefByEmail.status) !== "active" || prefByEmail.email_suppressed_at)) {
+        const isSuppressed = Boolean(prefByEmail.email_suppressed_at);
+        await sql`
+          UPDATE public.email_queue
+          SET status = ${isSuppressed ? "suppressed" : "skipped"},
+              locked_until = NULL,
+              last_error = ${
+                isSuppressed
+                  ? `Suppressed (${String(prefByEmail.email_suppressed_reason || "bounce/complaint")})`
+                  : "Skipped: recipient account is not active"
+              },
+              updated_at = ${nowIso}
+          WHERE id = ${jobId}
+        `;
         suppressed++;
         continue;
       }
