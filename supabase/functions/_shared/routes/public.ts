@@ -187,11 +187,12 @@ export function registerPublicRoutes(router: EdgeRouter, sql: SqlClient) {
     if (!entry) throw new HttpError(404, "Devotional entry not found.");
 
     const isSample = Boolean(entry.sample);
-    let hasFullAccess = isSample;
-    if (!hasFullAccess && ctx.user) {
+    let premiumAllowed = false;
+    if (ctx.user) {
       const access = await getReaderAccessSummary(sql, ctx.user.id);
-      hasFullAccess = access.hasFullAccess;
+      premiumAllowed = access.hasAccess;
     }
+    const hasFullAccess = isSample || premiumAllowed;
 
     if (!hasFullAccess) {
       return {
@@ -202,6 +203,11 @@ export function registerPublicRoutes(router: EdgeRouter, sql: SqlClient) {
         sample: false,
         published: true,
         locked: true,
+        completed: false,
+        saved: false,
+        accountabilityEntry: null,
+        previousId: null,
+        nextId: null,
         bibleText: "",
         memoryVerse: "",
         reflection: "",
@@ -210,6 +216,33 @@ export function registerPublicRoutes(router: EdgeRouter, sql: SqlClient) {
         challenge: "",
       };
     }
+
+    const [publishedList, progressRows, bookmarkRows, journalRows] = await Promise.all([
+      sql`SELECT id, sample FROM public.devotionals WHERE published = true ORDER BY date ASC`,
+      ctx.user
+        ? sql`SELECT 1 FROM public.reading_progress WHERE user_id = ${ctx.user.id} AND devotional_id = ${id} LIMIT 1`
+        : Promise.resolve([]),
+      ctx.user
+        ? sql`SELECT 1 FROM public.bookmarks WHERE user_id = ${ctx.user.id} AND devotional_id = ${id} LIMIT 1`
+        : Promise.resolve([]),
+      ctx.user
+        ? sql`
+            SELECT id, user_id AS "userId", devotional_id AS "devotionalId",
+                   title, lesson_learned AS "lessonLearned", body,
+                   action_step AS "actionStep", prayer_focus AS "prayerFocus",
+                   created_at AS "createdAt", updated_at AS "updatedAt"
+            FROM public.journal_entries
+            WHERE user_id = ${ctx.user.id} AND devotional_id = ${id}
+            ORDER BY updated_at DESC, id DESC
+            LIMIT 1
+          `
+        : Promise.resolve([]),
+    ]);
+
+    const accessibleIds = publishedList
+      .filter((item) => Boolean(item.sample) || premiumAllowed)
+      .map((item) => Number(item.id));
+    const idx = accessibleIds.indexOf(id);
 
     return {
       id: Number(entry.id),
@@ -225,6 +258,11 @@ export function registerPublicRoutes(router: EdgeRouter, sql: SqlClient) {
       sample: isSample,
       published: true,
       locked: false,
+      completed: progressRows.length > 0,
+      saved: bookmarkRows.length > 0,
+      accountabilityEntry: journalRows[0] || null,
+      previousId: idx > 0 ? accessibleIds[idx - 1] : null,
+      nextId: idx >= 0 && idx < accessibleIds.length - 1 ? accessibleIds[idx + 1] : null,
     };
   });
 

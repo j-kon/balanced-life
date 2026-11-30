@@ -21,6 +21,15 @@ import {
 import { computeEntitlementWindow } from "../access.ts";
 import { registerAdminExtendedRoutes } from "./adminExtended.ts";
 import { formatCampaignSummary, formatNotificationEvent } from "../notifications.ts";
+import {
+  formatAdminBulkOrder,
+  formatAdminDevotional,
+  formatAdminDigitalPurchase,
+  formatAdminInquiry,
+  formatAdminPayment,
+  formatAdminPlan,
+  formatAdminPrintedOrder,
+} from "../formatters.ts";
 
 export function registerAdminRoutes(router: EdgeRouter, sql: SqlClient) {
   registerAdminExtendedRoutes(router, sql);
@@ -53,8 +62,19 @@ export function registerAdminRoutes(router: EdgeRouter, sql: SqlClient) {
       sql`SELECT * FROM public.devotionals ORDER BY date ASC`,
       sql`SELECT * FROM public.monthly_themes ORDER BY month ASC`,
       sql`SELECT * FROM public.subscription_plans ORDER BY id ASC`,
-      sql`SELECT * FROM public.payments ORDER BY id DESC LIMIT 200`,
-      sql`SELECT * FROM public.digital_purchases ORDER BY id DESC LIMIT 200`,
+      sql`
+        SELECT p.*, u.name AS user_name, u.email AS user_email, sp.name AS plan_name
+        FROM public.payments p
+        LEFT JOIN public.users u ON u.id = p.user_id
+        LEFT JOIN public.subscription_plans sp ON sp.id = p.plan_id
+        ORDER BY p.id DESC LIMIT 200
+      `,
+      sql`
+        SELECT dp.*, u.name AS user_name, u.email AS user_email
+        FROM public.digital_purchases dp
+        LEFT JOIN public.users u ON u.id = dp.user_id
+        ORDER BY dp.id DESC LIMIT 200
+      `,
       sql`SELECT * FROM public.printed_orders ORDER BY id DESC LIMIT 200`,
       sql`SELECT * FROM public.bulk_orders ORDER BY id DESC LIMIT 200`,
       sql`SELECT * FROM public.hardcover_inquiries ORDER BY id DESC LIMIT 200`,
@@ -293,13 +313,13 @@ export function registerAdminRoutes(router: EdgeRouter, sql: SqlClient) {
       users,
       devotionals,
       themes,
-      plans: planRows,
-      payments: paymentRows,
-      digitalPurchases: digitalRows,
-      onlineAccessRecords: digitalRows,
-      printedOrders: printedRows,
-      bulkOrders: bulkRows,
-      inquiries: inquiryRows,
+      plans: planRows.map(formatAdminPlan),
+      payments: paymentRows.map(formatAdminPayment),
+      digitalPurchases: digitalRows.map(formatAdminDigitalPurchase),
+      onlineAccessRecords: digitalRows.map(formatAdminDigitalPurchase),
+      printedOrders: printedRows.map(formatAdminPrintedOrder),
+      bulkOrders: bulkRows.map(formatAdminBulkOrder),
+      inquiries: inquiryRows.map(formatAdminInquiry),
       operationalAlerts: [],
       pushStatusSummary: {
         configured: ctx.config.webPush.configured,
@@ -357,7 +377,7 @@ export function registerAdminRoutes(router: EdgeRouter, sql: SqlClient) {
       }
       return true;
     });
-    return { items, total: items.length };
+    return { items: items.map(formatAdminDevotional), total: items.length };
   });
 
   router.get("/api/v1/admin/devotionals/summary", async (ctx) => {
@@ -379,7 +399,7 @@ export function registerAdminRoutes(router: EdgeRouter, sql: SqlClient) {
     const id = z.coerce.number().int().positive().parse(ctx.params.id);
     const [row] = await sql`SELECT * FROM public.devotionals WHERE id = ${id} LIMIT 1`;
     if (!row) throw new HttpError(404, "Devotional entry not found.");
-    return row;
+    return formatAdminDevotional(row);
   });
 
   router.patch("/api/v1/admin/devotionals/:id/status", async (ctx) => {
