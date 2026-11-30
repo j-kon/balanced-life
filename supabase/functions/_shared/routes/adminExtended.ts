@@ -956,7 +956,7 @@ export function registerAdminExtendedRoutes(router: EdgeRouter, sql: SqlClient) 
       owner,
       `Neutralized historical email backlog (${summary.cancelledQueueJobs} queue jobs, ${summary.cancelledCampaigns} campaigns)`,
       "email_queue",
-      null,
+      undefined,
     );
     return summary;
   });

@@ -342,7 +342,7 @@ export function registerPublicRoutes(router: EdgeRouter, sql: SqlClient) {
     const accessToken = newToken(24);
     const expiresAt = new Date(Date.now() + 30 * 86400000).toISOString();
 
-    const created = await sql.begin(async (tx: SqlClient) => {
+    const created = await sql.begin(async (tx) => {
       const [order] = await tx`
         INSERT INTO public.printed_orders (
           order_number, user_id, full_name, email, phone,
@@ -800,7 +800,13 @@ export function registerPublicRoutes(router: EdgeRouter, sql: SqlClient) {
         ? "bounced"
         : isComplaint
         ? "complained"
-        : parsed.eventType;
+        : parsed.eventType === "delivered"
+        ? "delivered"
+        : parsed.eventType === "delivery_delayed"
+        ? "delivery_delayed"
+        : parsed.eventType === "failed"
+        ? "failed"
+        : "sent";
 
       normalized = {
         eventType: mappedType,
@@ -831,7 +837,7 @@ export function registerPublicRoutes(router: EdgeRouter, sql: SqlClient) {
       complained: 50,
     };
 
-    const result = await sql.begin(async (tx: SqlClient) => {
+    const result = await sql.begin(async (tx) => {
       // Strictly match by provider_message_id ONLY — never fall back to recipient_email,
       // which could corrupt an unrelated email record.
       let queueRow: Record<string, unknown> | undefined;

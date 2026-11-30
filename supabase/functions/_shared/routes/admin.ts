@@ -845,7 +845,7 @@ export function registerAdminRoutes(router: EdgeRouter, sql: SqlClient) {
       },
       freeTierPolicy: {
         autoUpgradeDisabled: true,
-        paystackEnabled: ctx.config.paystack.enabled,
+        paystackEnabled: ctx.config.paystack.configured,
         emailDeliveryEnabled: ctx.config.email.configured,
         thresholds: {
           supabaseDbWarningPercent: 70,

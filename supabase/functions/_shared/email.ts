@@ -148,9 +148,14 @@ function wrapBrandedHtml(params: {
 export function renderEmailTemplate(
   templateId: EmailTemplateId,
   vars: Record<string, string | undefined>,
+  appOrigin?: string,
 ): { subject: string; html: string; text: string } {
   const name = (vars.name || "Reader").trim();
-  const appUrl = (vars.appUrl || "https://balanced-life-reader.pages.dev").replace(/\/$/, "");
+  const appUrl = (
+    vars.appUrl ||
+    appOrigin ||
+    "https://balanced-life-reader.pages.dev"
+  ).replace(/\/$/, "");
   const isOptional =
     templateId === "online_access_expiry_reminder" ||
     templateId === "admin_announcement" ||
@@ -694,7 +699,15 @@ export async function enqueueEmail(
     recipientEmail: string;
     recipientName?: string;
     templateKey: EmailTemplateId;
-    channelKind: "transactional" | "optional";
+    channelKind:
+      | "transactional"
+      | "optional"
+      | "optional_daily"
+      | "optional_announcements"
+      | "optional_community"
+      | "optional_expiry"
+      | "optional_marketing"
+      | "optional_reminder";
     subject: string;
     htmlBody: string;
     textBody: string;
@@ -766,7 +779,7 @@ export async function requestPasswordResetCode(
   const cooldownAgo = new Date(nowMs - 60_000).toISOString();
 
   // Concurrency-safe cooldown & hourly rate-limit gate using transaction-scoped advisory lock
-  const gate = await sql.begin(async (tx: SqlClient) => {
+  const gate = await sql.begin(async (tx) => {
     await tx`
       SELECT pg_advisory_xact_lock(hashtext(${`pwreset:${params.actorType}:${emailHmac}`}))
     `;
@@ -842,7 +855,7 @@ export async function requestPasswordResetCode(
   // 1. Safely persist challenge BEFORE attempting external delivery
   let challengeId = 0;
   try {
-    challengeId = await sql.begin(async (tx: SqlClient) => {
+    challengeId = await sql.begin(async (tx) => {
       await tx`
         UPDATE public.password_reset_codes
         SET status = 'invalidated', invalidated_at = ${nowIso}
@@ -936,7 +949,7 @@ export async function verifyPasswordResetCode(
 
   // IMPORTANT: Never throw HttpError inside sql.begin() after mutating attempt_count/status,
   // otherwise PostgreSQL rolls back the failed-attempt increment and lockout!
-  const outcome = await sql.begin(async (tx: SqlClient) => {
+  const outcome = await sql.begin(async (tx) => {
     const rows = await tx`
       SELECT * FROM public.password_reset_codes
       WHERE actor_type = ${params.actorType} AND email = ${email} AND status = 'active'
