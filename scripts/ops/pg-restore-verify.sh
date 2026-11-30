@@ -1,15 +1,18 @@
 #!/usr/bin/env bash
-# Isolated PostgreSQL Disaster Recovery & Integrity Verification Script
+# Isolated PostgreSQL Disaster Recovery & Comprehensive Integrity Verification
 #
-# Verifies SHA-256 checksum, decrypts an encrypted pg_dump artifact, restores it
-# into an ISOLATED PostgreSQL database (strictly refusing production targets),
-# disables external workers/push/email side effects in the restored database,
-# and validates table count, foreign keys, sequences, RLS, and permissions.
+# - Enforces strict production safety guards (blocks Supabase hosts/project ref)
+# - Requires mandatory .sha256 integrity sidecar file and AES-256-GCM auth check
+# - Restores into isolated PostgreSQL database
+# - Neutralizes all external notification/email/push channels and ASSERTS 0 active
+# - Dynamically verifies ALL public tables, ALL sequences, ALL foreign keys,
+#   100% RLS enablement, and 0 anon/authenticated/PUBLIC table privilege leaks
 
 set -euo pipefail
 
 umask 077
 
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PRODUCTION_REF="aoymshvnjqdpdyyisqxy"
 
 if [[ $# -lt 1 ]]; then
@@ -40,9 +43,9 @@ if [[ -z "${BACKUP_ENCRYPTION_PASSPHRASE:-}" ]]; then
   exit 1
 fi
 
-# Hard safety guard: NEVER restore a test/DR backup into production.
-if [[ "$TARGET_DATABASE_URL" == *"$PRODUCTION_REF"* ]]; then
-  echo "ABORTED: Refusing to restore into production project ref ($PRODUCTION_REF)." >&2
+# Hard safety guards: NEVER restore a test/DR backup into production or hosted Supabase.
+if [[ "$TARGET_DATABASE_URL" == *"$PRODUCTION_REF"* || "$TARGET_DATABASE_URL" == *"supabase.co"* || "$TARGET_DATABASE_URL" == *"supabase.com"* ]]; then
+  echo "ABORTED: Refusing to run isolated DR restore verification against hosted Supabase / production target." >&2
   exit 2
 fi
 
@@ -51,7 +54,7 @@ if [[ -n "${PRODUCTION_DATABASE_URL:-}" && "$TARGET_DATABASE_URL" == "$PRODUCTIO
   exit 2
 fi
 
-for cmd in pg_restore psql openssl; do
+for cmd in pg_restore psql node; do
   if ! command -v "$cmd" >/dev/null 2>&1; then
     echo "ERROR: Required tool '$cmd' is not installed." >&2
     exit 1
@@ -66,17 +69,18 @@ hash_file() {
   fi
 }
 
-# Verify SHA-256 checksum if sidecar .sha256 file exists.
+# Mandatory SHA-256 integrity verification before decryption.
 SHA_FILE="${ENC_PATH}.sha256"
+if [[ ! -f "$SHA_FILE" ]]; then
+  echo "ERROR: Mandatory SHA-256 checksum sidecar file missing: ${SHA_FILE}" >&2
+  exit 1
+fi
+
 ACTUAL_SHA256="$(hash_file "$ENC_PATH")"
-CHECKSUM_VERIFIED="false"
-if [[ -f "$SHA_FILE" ]]; then
-  EXPECTED_SHA256="$(awk '{print $1}' "$SHA_FILE")"
-  if [[ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]]; then
-    echo "ERROR: SHA-256 checksum mismatch for encrypted backup artifact!" >&2
-    exit 1
-  fi
-  CHECKSUM_VERIFIED="true"
+EXPECTED_SHA256="$(awk '{print $1}' "$SHA_FILE")"
+if [[ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]]; then
+  echo "ERROR: SHA-256 checksum mismatch for encrypted backup artifact!" >&2
+  exit 1
 fi
 
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/balanced-pg-restore-XXXXXX")"
@@ -87,12 +91,9 @@ trap cleanup EXIT
 
 DEC_DUMP="${WORK_DIR}/restored.dump"
 
-openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 \
-  -in "$ENC_PATH" \
-  -out "$DEC_DUMP" \
-  -pass env:BACKUP_ENCRYPTION_PASSPHRASE
+# Authenticated AES-256-GCM decryption (aborts on any tampering or wrong passphrase).
+node "${SCRIPT_DIR}/backup-crypto.mjs" decrypt "$ENC_PATH" "$DEC_DUMP"
 
-# Restore into isolated target database.
 pg_restore \
   --clean \
   --if-exists \
@@ -107,8 +108,7 @@ pg_restore \
 
 rm -f "$DEC_DUMP"
 
-# Neutralize external side effects in the restored environment so it can NEVER
-# dispatch real push notifications, emails, or scheduled worker jobs.
+# Neutralize external side effects so restored environments CANNOT dispatch real notifications or emails.
 psql "$TARGET_DATABASE_URL" -v ON_ERROR_STOP=1 -q <<'SQL'
 UPDATE public.admin_notification_campaigns
 SET status = 'cancelled'
@@ -126,68 +126,85 @@ WHERE status IN ('scheduled', 'sending', 'enqueueing');
 DELETE FROM public.push_subscriptions;
 SQL
 
-# Integrity verification queries (sanitized aggregate counts only).
+# Verify neutralization is 100% effective (zero active push subscriptions, queued emails, or active campaigns).
+ACTIVE_DISPATCH_RESIDUAL="$(psql "$TARGET_DATABASE_URL" -Atqc "
+  SELECT
+    (SELECT count(*) FROM public.push_subscriptions) +
+    (SELECT count(*) FROM public.email_queue WHERE status IN ('queued', 'pending', 'processing')) +
+    (SELECT count(*) FROM public.admin_notification_campaigns WHERE status IN ('scheduled', 'enqueueing', 'sending')) +
+    (SELECT count(*) FROM public.email_campaigns WHERE status IN ('scheduled', 'sending', 'enqueueing'))
+")"
+if [[ "$ACTIVE_DISPATCH_RESIDUAL" -ne 0 ]]; then
+  echo "ERROR: Restored environment still has ${ACTIVE_DISPATCH_RESIDUAL} active notification/email/push dispatch items." >&2
+  exit 1
+fi
+
+# Comprehensive integrity verification across ALL public tables, sequences, FKs, RLS, and privileges.
 TABLE_COUNT="$(psql "$TARGET_DATABASE_URL" -Atqc "SELECT count(*) FROM pg_tables WHERE schemaname = 'public'")"
 RLS_ENABLED_COUNT="$(psql "$TARGET_DATABASE_URL" -Atqc "SELECT count(*) FROM pg_tables WHERE schemaname = 'public' AND rowsecurity = true")"
 INVALID_CONSTRAINTS="$(psql "$TARGET_DATABASE_URL" -Atqc "SELECT count(*) FROM pg_constraint WHERE connamespace = 'public'::regnamespace AND NOT convalidated")"
-SEQUENCE_ISSUES="$(psql "$TARGET_DATABASE_URL" -Atqc "
-  SELECT count(*) FROM (
-    SELECT c.relname
-    FROM pg_class c
-    JOIN pg_namespace n ON n.oid = c.relnamespace
-    WHERE n.nspname = 'public' AND c.relkind = 'S'
-  ) s WHERE false
+FK_COUNT="$(psql "$TARGET_DATABASE_URL" -Atqc "SELECT count(*) FROM pg_constraint WHERE connamespace = 'public'::regnamespace AND contype = 'f'")"
+
+# Dynamically verify EVERY owned sequence in public is >= MAX(column).
+SEQUENCES_CHECKED="$(psql "$TARGET_DATABASE_URL" -v ON_ERROR_STOP=1 -Atqc "
+  DO \$\$
+  DECLARE
+    r RECORD;
+    seq_val bigint;
+    max_val bigint;
+    checked int := 0;
+  BEGIN
+    FOR r IN
+      SELECT
+        s.relname AS seq_name,
+        t.relname AS tbl_name,
+        a.attname AS col_name
+      FROM pg_class s
+      JOIN pg_depend d ON d.objid = s.oid AND d.deptype IN ('a', 'i')
+      JOIN pg_class t ON t.oid = d.refobjid
+      JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = d.refobjsubid
+      JOIN pg_namespace n ON n.oid = s.relnamespace
+      WHERE s.relkind = 'S' AND n.nspname = 'public'
+    LOOP
+      EXECUTE format('SELECT last_value FROM public.%I', r.seq_name) INTO seq_val;
+      EXECUTE format('SELECT COALESCE(MAX(%I), 0) FROM public.%I', r.col_name, r.tbl_name) INTO max_val;
+      IF max_val > 0 AND seq_val < max_val THEN
+        RAISE EXCEPTION 'Sequence % is behind %.% (seq=% < max=%)', r.seq_name, r.tbl_name, r.col_name, seq_val, max_val;
+      END IF;
+      checked := checked + 1;
+    END LOOP;
+    PERFORM set_config('balanced.sequences_checked', checked::text, false);
+  END \$\$;
+  SELECT current_setting('balanced.sequences_checked');
 ")"
 
-# Verify key table counts & sequence alignment on devotionals and users.
+CLIENT_PRIV_LEAKS="$(psql "$TARGET_DATABASE_URL" -Atqc "
+  SELECT count(*)
+  FROM information_schema.role_table_grants
+  WHERE table_schema = 'public'
+    AND grantee IN ('anon', 'authenticated', 'PUBLIC')
+")"
+
 DEVOTIONALS_COUNT="$(psql "$TARGET_DATABASE_URL" -Atqc "SELECT count(*) FROM public.devotionals")"
 USERS_COUNT="$(psql "$TARGET_DATABASE_URL" -Atqc "SELECT count(*) FROM public.users")"
 ADMIN_USERS_COUNT="$(psql "$TARGET_DATABASE_URL" -Atqc "SELECT count(*) FROM public.admin_users")"
 THEMES_COUNT="$(psql "$TARGET_DATABASE_URL" -Atqc "SELECT count(*) FROM public.monthly_themes")"
 PLANS_COUNT="$(psql "$TARGET_DATABASE_URL" -Atqc "SELECT count(*) FROM public.subscription_plans")"
 
-# Verify sequences are >= max(id) for core tables.
-SEQ_SYNC_OK="$(psql "$TARGET_DATABASE_URL" -Atqc "
-  WITH checks AS (
-    SELECT COALESCE((SELECT last_value FROM public.devotionals_id_seq), 0) >= COALESCE((SELECT MAX(id) FROM public.devotionals), 0) AS ok
-    UNION ALL
-    SELECT COALESCE((SELECT last_value FROM public.users_id_seq), 0) >= COALESCE((SELECT MAX(id) FROM public.users), 0) AS ok
-    UNION ALL
-    SELECT COALESCE((SELECT last_value FROM public.admin_users_id_seq), 0) >= COALESCE((SELECT MAX(id) FROM public.admin_users), 0) AS ok
-  )
-  SELECT bool_and(ok) FROM checks;
-")"
-
-# Check client role privileges if Supabase anon/authenticated roles exist.
-CLIENT_PRIV_LEAKS="$(psql "$TARGET_DATABASE_URL" -Atqc "
-  SELECT count(*)
-  FROM information_schema.role_table_grants
-  WHERE table_schema = 'public'
-    AND grantee IN ('anon', 'authenticated')
-")"
-
 if [[ "$TABLE_COUNT" -lt 38 ]]; then
   echo "ERROR: Expected at least 38 public tables, found ${TABLE_COUNT}." >&2
   exit 1
 fi
-
 if [[ "$RLS_ENABLED_COUNT" -ne "$TABLE_COUNT" ]]; then
   echo "ERROR: RLS enabled on ${RLS_ENABLED_COUNT}/${TABLE_COUNT} public tables." >&2
   exit 1
 fi
-
 if [[ "$INVALID_CONSTRAINTS" -ne 0 ]]; then
   echo "ERROR: Found ${INVALID_CONSTRAINTS} unvalidated constraints." >&2
   exit 1
 fi
-
-if [[ "$SEQ_SYNC_OK" != "t" ]]; then
-  echo "ERROR: One or more sequences are behind table MAX(id)." >&2
-  exit 1
-fi
-
 if [[ "$CLIENT_PRIV_LEAKS" -ne 0 ]]; then
-  echo "ERROR: Found ${CLIENT_PRIV_LEAKS} direct anon/authenticated table grants." >&2
+  echo "ERROR: Found ${CLIENT_PRIV_LEAKS} direct anon/authenticated/PUBLIC table grants." >&2
   exit 1
 fi
 
@@ -196,16 +213,18 @@ cat <<EOF
   "ok": true,
   "mode": "postgres_isolated_restore_verify",
   "timestampUtc": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
-  "checksumVerified": ${CHECKSUM_VERIFIED},
+  "checksumVerified": true,
+  "authenticatedDecryption": "aes-256-gcm",
   "encryptedSha256": "${ACTUAL_SHA256}",
   "externalSideEffectsNeutralized": true,
+  "activeDispatchResidual": ${ACTIVE_DISPATCH_RESIDUAL},
   "integrity": {
     "publicTables": ${TABLE_COUNT},
     "rlsEnabledTables": ${RLS_ENABLED_COUNT},
+    "foreignKeyConstraints": ${FK_COUNT},
     "unvalidatedConstraints": ${INVALID_CONSTRAINTS},
-    "sequencesSynced": true,
-    "clientRolePrivilegeLeaks": ${CLIENT_PRIV_LEAKS},
-    "sequenceIssues": ${SEQUENCE_ISSUES}
+    "allSequencesVerifiedCount": ${SEQUENCES_CHECKED},
+    "clientAndPublicPrivilegeLeaks": ${CLIENT_PRIV_LEAKS}
   },
   "counts": {
     "devotionals": ${DEVOTIONALS_COUNT},

@@ -177,13 +177,13 @@ function createSpaProxyServer(distDir: string, apiPort: number, port: number): P
       }
       const rel = urlPath === "/" ? "index.html" : urlPath.replace(/^\/+/, "");
       let filePath = resolve(distDir, rel);
-      let exists = false;
       try {
-        exists = statSync(filePath).isFile();
+        if (!statSync(filePath).isFile()) {
+          filePath = resolve(distDir, "index.html");
+        }
       } catch {
-        exists = false;
+        filePath = resolve(distDir, "index.html");
       }
-      if (!exists) filePath = resolve(distDir, "index.html");
       res.writeHead(200, { "Content-Type": MIME[extname(filePath)] || "application/octet-stream" });
       res.end(readFileSync(filePath));
     });
@@ -207,7 +207,7 @@ test("Browser E2E: delayed responses during rapid account switching never flash 
   const store = openDatabase(databasePath);
   const now = new Date().toISOString();
   const existingDevs = store.db.select().from(devotionals).all();
-  let sampleId = 0;
+  let sampleId: number;
   if (existingDevs.length === 0) {
     const inserted = store.db
       .insert(devotionals)

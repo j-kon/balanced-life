@@ -6,16 +6,20 @@ on:
   workflow_dispatch:
     inputs:
       simulate_failure:
-        description: "Simulate an outage to test alert delivery without affecting production"
+        description: "Simulate outage, scheduler failure, and stale backup to test alert delivery"
         type: boolean
         default: false
 
 permissions:
   contents: read
 
+concurrency:
+  group: ops-monitor
+  cancel-in-progress: true
+
 jobs:
   monitor:
-    name: Probe Reader, Admin, Liveness & Readiness
+    name: Probe Reader, Admin, Liveness, Readiness, Scheduler & Backup Freshness
     runs-on: ubuntu-latest
     steps:
       - name: Check out repository
@@ -26,9 +30,10 @@ jobs:
         with:
           node-version: "24"
 
-      - name: Run uptime, liveness and readiness monitor
+      - name: Run uptime, readiness, scheduler and backup freshness monitor
         env:
           ALERT_WEBHOOK_URL: ${{ secrets.ALERT_WEBHOOK_URL }}
+          MONITOR_WORKER_SECRET: ${{ secrets.MONITOR_WORKER_SECRET }}
         run: |
           if [ "${{ inputs.simulate_failure }}" = "true" ]; then
             node scripts/ops/monitor-health.mjs --simulate-failure

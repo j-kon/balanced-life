@@ -59,7 +59,7 @@ async function apiCall(page, path, method = "GET", body = undefined, isAdmin = f
         headers,
         body: body !== undefined ? JSON.stringify(body) : undefined,
       });
-      let json = null;
+      let json;
       try {
         json = await res.json();
       } catch {

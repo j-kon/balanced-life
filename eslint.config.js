@@ -1,7 +1,16 @@
 const js = require("@eslint/js");
 const tseslint = require("typescript-eslint");
 module.exports = tseslint.config(
-  { ignores: ["**/dist/**", "**/node_modules/**", "eslint.config.js", "frontend/public/sw.js", "supabase/functions/**"] },
+  {
+    ignores: [
+      "**/dist/**",
+      "**/node_modules/**",
+      "**/.wrangler/**",
+      "eslint.config.js",
+      "frontend/public/sw.js",
+      "supabase/functions/**",
+    ],
+  },
   js.configs.recommended,
   ...tseslint.configs.recommended,
   {
@@ -12,6 +21,24 @@ module.exports = tseslint.config(
         window: "readonly",
         document: "readonly",
         localStorage: "readonly",
+      },
+    },
+  },
+  {
+    files: ["scripts/**/*.mjs", "tests/**/*.mjs"],
+    languageOptions: {
+      sourceType: "module",
+      globals: {
+        process: "readonly",
+        console: "readonly",
+        fetch: "readonly",
+        URL: "readonly",
+        Buffer: "readonly",
+        AbortController: "readonly",
+        setTimeout: "readonly",
+        clearTimeout: "readonly",
+        window: "readonly",
+        document: "readonly",
       },
     },
   },

@@ -8,30 +8,42 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: pg-backup-production
+  cancel-in-progress: false
+
 jobs:
   backup:
-    name: Daily Encrypted PostgreSQL Backup (30-Day Retention)
+    name: Daily Encrypted PostgreSQL Backup (Persistent R2 + 30-Day Retention)
     runs-on: ubuntu-latest
     # Remains disabled until the repository owner explicitly sets repository variable
-    # ENABLE_AUTOMATED_PG_BACKUPS=true and configures PRODUCTION_DATABASE_URL + BACKUP_ENCRYPTION_PASSPHRASE.
+    # ENABLE_AUTOMATED_PG_BACKUPS=true and configures PRODUCTION_DATABASE_URL,
+    # BACKUP_ENCRYPTION_PASSPHRASE, and off-site R2/S3 credentials.
     if: github.event_name == 'workflow_dispatch' || vars.ENABLE_AUTOMATED_PG_BACKUPS == 'true'
 
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Install PostgreSQL 16 client tools
+      - name: Setup Node.js 24 LTS
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Install PostgreSQL client tools
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq postgresql-client-16 openssl
+          sudo apt-get install -y -qq postgresql-client
+          pg_dump --version
 
-      - name: Run encrypted PostgreSQL backup
+      - name: Run authenticated AES-256-GCM backup and verify persistent off-site storage
         env:
           DATABASE_URL: ${{ secrets.PRODUCTION_DATABASE_URL }}
           BACKUP_ENCRYPTION_PASSPHRASE: ${{ secrets.BACKUP_ENCRYPTION_PASSPHRASE }}
           BACKUP_DIR: /tmp/balanced-prod-backups
           RETENTION_DAYS: "30"
-          BACKUP_UPLOAD_ENABLED: ${{ vars.BACKUP_UPLOAD_ENABLED || 'false' }}
+          REQUIRE_PERSISTENT_STORAGE: "true"
+          BACKUP_UPLOAD_ENABLED: "true"
           R2_BUCKET: ${{ secrets.R2_BUCKET }}
           R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}

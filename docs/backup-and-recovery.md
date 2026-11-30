@@ -15,12 +15,13 @@
 - Uses `pg_dump --format=custom --compress=9 --no-owner --strict-names` covering:
   - `public` schema (all 38 tables, data, constraints, indexes, sequences, functions, triggers, RLS policies, and grants).
   - `supabase_migrations` schema (when present, preserving migration history).
-- **Mandatory Encryption Before Storage**:
-  - Every dump is encrypted with `openssl enc -aes-256-cbc -pbkdf2 -iter 600000 -salt` using `BACKUP_ENCRYPTION_PASSPHRASE` (minimum 24 characters).
+- **Mandatory Authenticated Encryption Before Storage**:
+  - Every dump is encrypted via `scripts/ops/backup-crypto.mjs` using authenticated **AES-256-GCM** with `scrypt` KDF (`N=65536, r=8, p=1`), 32-byte random salt, 12-byte random IV, AAD-bound header, and 16-byte GCM auth tag. Any tampering or wrong passphrase fails decryption immediately without writing plaintext.
   - The temporary unencrypted `.dump` file is deleted immediately after encryption (and via `EXIT` trap on failure).
+  - Scheduled backups enforce `REQUIRE_PERSISTENT_STORAGE=true`, refusing to report success unless the encrypted artifact is uploaded to persistent off-site storage and verified via remote byte-length (`head-object`).
 - **Integrity Checksums & Sanitized Reports**:
-  - Generates `<artifact>.dump.enc.sha256` and `<artifact>.report.json` containing byte counts, SHA-256 hashes, PostgreSQL version, and retention stats — **never** credentials, DSNs, journals, or customer PII.
-- **Retention Policy**: **30 days** (`RETENTION_DAYS=30`), automatically pruning expired local encrypted artifacts and reports.
+  - Generates mandatory `<artifact>.dump.enc.sha256` sidecar and `<artifact>.report.json` containing byte counts, SHA-256 hashes, PostgreSQL version, remote verification status, and local/remote retention stats — **never** credentials, DSNs, journals, or customer PII.
+- **Retention Policy**: **30 days** (`RETENTION_DAYS=30`), pruning both local and remote expired encrypted artifacts.
 - **Git Safety**: `.gitignore` blocks `*.dump`, `*.dump.enc`, `*.sha256`, `*.key`, and `private/backups/**`. Never commit backups or passphrases to GitHub.
 
 ---

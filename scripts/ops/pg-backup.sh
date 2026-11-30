@@ -1,21 +1,24 @@
 #!/usr/bin/env bash
-# Production PostgreSQL Encrypted Backup Script for The Balanced Life Devotional
+# Production PostgreSQL Authenticated Encrypted Backup Script
 #
-# Creates a consistent logical dump (schema, data, constraints, RLS, permissions,
-# and migration history when present), computes SHA-256 integrity checksums,
-# encrypts with OpenSSL AES-256-CBC + PBKDF2 (600,000 iterations), prunes expired
-# backups (30-day default retention), and emits a sanitized JSON report.
-#
-# Never prints database URLs, passphrases, or customer/journal data.
+# - Dumps public (+ supabase_migrations when present) via pg_dump custom format
+# - Encrypts with authenticated AES-256-GCM + scrypt (scripts/ops/backup-crypto.mjs)
+# - Computes mandatory SHA-256 integrity checksums
+# - Enforces REQUIRE_PERSISTENT_STORAGE=true in scheduled jobs so backups NEVER
+#   report success when only saved to ephemeral runner disks
+# - Verifies remote upload size via S3/R2 head-object and prunes expired remote
+#   & local artifacts beyond RETENTION_DAYS (default: 30)
 
 set -euo pipefail
 
 umask 077
 
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 BACKUP_DIR="${BACKUP_DIR:-private/backups/postgres}"
 RETENTION_DAYS="${RETENTION_DAYS:-30}"
 BACKUP_PREFIX="${BACKUP_PREFIX:-balanced-life-pg}"
 BACKUP_UPLOAD_ENABLED="${BACKUP_UPLOAD_ENABLED:-false}"
+REQUIRE_PERSISTENT_STORAGE="${REQUIRE_PERSISTENT_STORAGE:-false}"
 TIMESTAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 
 if [[ -z "${DATABASE_URL:-}" ]]; then
@@ -28,7 +31,12 @@ if [[ -z "${BACKUP_ENCRYPTION_PASSPHRASE:-}" || "${#BACKUP_ENCRYPTION_PASSPHRASE
   exit 1
 fi
 
-for cmd in pg_dump psql openssl; do
+if [[ "$REQUIRE_PERSISTENT_STORAGE" == "true" && "$BACKUP_UPLOAD_ENABLED" != "true" ]]; then
+  echo "ERROR: REQUIRE_PERSISTENT_STORAGE=true requires BACKUP_UPLOAD_ENABLED=true with configured off-site storage. Refusing to report success for an ephemeral local-only backup." >&2
+  exit 1
+fi
+
+for cmd in pg_dump psql node; do
   if ! command -v "$cmd" >/dev/null 2>&1; then
     echo "ERROR: Required tool '$cmd' is not installed." >&2
     exit 1
@@ -57,7 +65,6 @@ ENC_PATH="${BACKUP_DIR}/${ENC_NAME}"
 SHA_PATH="${BACKUP_DIR}/${ENC_NAME}.sha256"
 REPORT_PATH="${BACKUP_DIR}/${BACKUP_PREFIX}-${TIMESTAMP}.report.json"
 
-# Detect optional supabase_migrations schema so migration history is preserved.
 DUMP_SCHEMAS=("--schema=public")
 HAS_MIGRATIONS_SCHEMA="$(psql "$DATABASE_URL" -Atqc "SELECT 1 FROM information_schema.schemata WHERE schema_name = 'supabase_migrations'" 2>/dev/null || true)"
 if [[ "$HAS_MIGRATIONS_SCHEMA" == "1" ]]; then
@@ -66,7 +73,6 @@ fi
 
 PG_SERVER_VERSION="$(psql "$DATABASE_URL" -Atqc "SHOW server_version" 2>/dev/null | awk '{print $1}' || echo "unknown")"
 
-# Create custom-format compressed dump preserving schema, data, RLS, sequences, and privileges.
 pg_dump \
   --format=custom \
   --compress=9 \
@@ -79,12 +85,8 @@ pg_dump \
 RAW_BYTES="$(wc -c < "$RAW_DUMP" | tr -d ' ')"
 RAW_SHA256="$(hash_file "$RAW_DUMP")"
 
-# Encrypt backup artifact before it ever leaves ephemeral scratch space.
-openssl enc -aes-256-cbc -pbkdf2 -iter 600000 -salt \
-  -in "$RAW_DUMP" \
-  -out "$ENC_PATH" \
-  -pass env:BACKUP_ENCRYPTION_PASSPHRASE
-
+# Authenticated AES-256-GCM encryption (AEAD) with scrypt KDF.
+node "${SCRIPT_DIR}/backup-crypto.mjs" encrypt "$RAW_DUMP" "$ENC_PATH"
 chmod 600 "$ENC_PATH"
 rm -f "$RAW_DUMP"
 
@@ -93,27 +95,62 @@ ENC_SHA256="$(hash_file "$ENC_PATH")"
 printf '%s  %s\n' "$ENC_SHA256" "$ENC_NAME" > "$SHA_PATH"
 chmod 600 "$SHA_PATH"
 
-# Optional off-site upload (disabled by default; requires explicit operator opt-in).
 UPLOAD_STATUS="skipped_local_only"
+REMOTE_VERIFIED="false"
+REMOTE_PRUNED_COUNT=0
+
 if [[ "$BACKUP_UPLOAD_ENABLED" == "true" ]]; then
   if [[ -z "${R2_BUCKET:-}" || -z "${R2_ENDPOINT:-}" ]]; then
     echo "ERROR: BACKUP_UPLOAD_ENABLED=true requires R2_BUCKET and R2_ENDPOINT." >&2
     exit 1
   fi
   if ! command -v aws >/dev/null 2>&1; then
-    echo "ERROR: AWS CLI (S3-compatible) is required for R2 upload." >&2
+    echo "ERROR: AWS CLI (S3-compatible) is required for R2/S3 off-site upload." >&2
     exit 1
   fi
-  aws s3 cp "$ENC_PATH" "s3://${R2_BUCKET}/backups/postgres/${ENC_NAME}" \
+
+  REMOTE_KEY="backups/postgres/${ENC_NAME}"
+  REMOTE_SHA_KEY="backups/postgres/${ENC_NAME}.sha256"
+
+  aws s3 cp "$ENC_PATH" "s3://${R2_BUCKET}/${REMOTE_KEY}" \
     --endpoint-url "$R2_ENDPOINT" \
     --only-show-errors
-  aws s3 cp "$SHA_PATH" "s3://${R2_BUCKET}/backups/postgres/${ENC_NAME}.sha256" \
+  aws s3 cp "$SHA_PATH" "s3://${R2_BUCKET}/${REMOTE_SHA_KEY}" \
     --endpoint-url "$R2_ENDPOINT" \
     --only-show-errors
-  UPLOAD_STATUS="uploaded_encrypted_r2"
+
+  # Verify remote persistence and byte-length integrity.
+  REMOTE_SIZE="$(aws s3api head-object \
+    --bucket "$R2_BUCKET" \
+    --key "$REMOTE_KEY" \
+    --endpoint-url "$R2_ENDPOINT" \
+    --query 'ContentLength' \
+    --output text)"
+  if [[ "$REMOTE_SIZE" != "$ENC_BYTES" ]]; then
+    echo "ERROR: Remote backup size mismatch (expected ${ENC_BYTES}, got ${REMOTE_SIZE})." >&2
+    exit 1
+  fi
+  REMOTE_VERIFIED="true"
+  UPLOAD_STATUS="uploaded_and_verified_r2"
+
+  # Enforce remote retention policy (prune encrypted artifacts older than RETENTION_DAYS).
+  if [[ "$RETENTION_DAYS" =~ ^[0-9]+$ ]] && [[ "$RETENTION_DAYS" -gt 0 ]]; then
+    CUTOFF_ISO="$(node -e "console.log(new Date(Date.now() - ${RETENTION_DAYS} * 86400000).toISOString())")"
+    EXPIRED_KEYS="$(aws s3api list-objects-v2 \
+      --bucket "$R2_BUCKET" \
+      --prefix "backups/postgres/${BACKUP_PREFIX}-" \
+      --endpoint-url "$R2_ENDPOINT" \
+      --query "Contents[?LastModified<='${CUTOFF_ISO}'].Key" \
+      --output text 2>/dev/null || true)"
+    for key in $EXPIRED_KEYS; do
+      [[ -n "$key" && "$key" != "None" ]] || continue
+      aws s3 rm "s3://${R2_BUCKET}/${key}" --endpoint-url "$R2_ENDPOINT" --only-show-errors
+      REMOTE_PRUNED_COUNT=$((REMOTE_PRUNED_COUNT + 1))
+    done
+  fi
 fi
 
-# Enforce 30-day retention policy on local encrypted backups and reports.
+# Enforce local retention policy.
 PRUNED_COUNT=0
 if [[ "$RETENTION_DAYS" =~ ^[0-9]+$ ]] && [[ "$RETENTION_DAYS" -gt 0 ]]; then
   while IFS= read -r expired_file; do
@@ -131,9 +168,10 @@ cat > "$REPORT_PATH" <<EOF
   "postgresServerVersion": "${PG_SERVER_VERSION}",
   "schemas": ["public"$( [[ "$HAS_MIGRATIONS_SCHEMA" == "1" ]] && echo ', "supabase_migrations"' )],
   "encryption": {
-    "cipher": "aes-256-cbc",
-    "kdf": "pbkdf2",
-    "iterations": 600000
+    "cipher": "aes-256-gcm",
+    "authenticated": true,
+    "kdf": "scrypt",
+    "scryptN": 65536
   },
   "artifact": {
     "filename": "${ENC_NAME}",
@@ -143,7 +181,10 @@ cat > "$REPORT_PATH" <<EOF
     "rawDumpSha256": "${RAW_SHA256}"
   },
   "retentionDays": ${RETENTION_DAYS},
-  "prunedExpiredFiles": ${PRUNED_COUNT},
+  "prunedLocalExpiredFiles": ${PRUNED_COUNT},
+  "prunedRemoteExpiredFiles": ${REMOTE_PRUNED_COUNT},
+  "persistentStorageRequired": ${REQUIRE_PERSISTENT_STORAGE},
+  "remoteVerified": ${REMOTE_VERIFIED},
   "offsiteUploadStatus": "${UPLOAD_STATUS}"
 }
 EOF

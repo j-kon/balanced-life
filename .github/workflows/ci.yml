@@ -99,7 +99,7 @@ jobs:
         ports:
           - 5432:5432
         options: >-
-          --health-cmd pg_isready
+          --health-cmd "pg_isready -U postgres"
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
@@ -108,17 +108,24 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Install PostgreSQL 16 client tools
+      - name: Setup Node.js 24 LTS
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Install PostgreSQL client tools
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq postgresql-client-16 openssl
+          sudo apt-get install -y -qq postgresql-client
+          pg_dump --version
+          psql --version
 
       - name: Apply all Supabase PostgreSQL migrations to isolated source database
         env:
           TARGET_DATABASE_URL: postgresql://postgres:ci_ephemeral_pg_password@127.0.0.1:5432/balanced_source
         run: bash scripts/ops/pg-apply-migrations-local.sh
 
-      - name: Seed synthetic data and verify encrypted backup + isolated DR restore
+      - name: Seed synthetic data and verify authenticated AES-256-GCM backup + isolated DR restore
         env:
           DATABASE_URL: postgresql://postgres:ci_ephemeral_pg_password@127.0.0.1:5432/balanced_source
           TARGET_DATABASE_URL: postgresql://postgres:ci_ephemeral_pg_password@127.0.0.1:5432/balanced_restore
@@ -130,6 +137,12 @@ jobs:
             INSERT INTO public.devotionals (date, title, theme, bible_text, memory_verse, reflection, think_about, prayer, challenge, sample, published, review_status, created_at, updated_at)
             VALUES ('2027-01-01', 'CI Synthetic Devotional', 'Gratitude', 'Psalm 118:24', 'Synthetic verse', 'Synthetic reflection', 'Think', 'Prayer', 'Challenge', true, true, 'approved', now(), now())
             ON CONFLICT (date) DO NOTHING;
+            INSERT INTO public.users (name, email, password_hash, role, status, age_group, created_at, updated_at)
+            VALUES ('CI Synthetic Reader', 'ci-synthetic@dr.test', 'salt:hash', 'reader', 'active', '18_25', now(), now())
+            ON CONFLICT (email) DO NOTHING;
+            INSERT INTO public.push_subscriptions (user_id, endpoint, p256dh_key, auth_key, user_agent, created_at, updated_at)
+            SELECT id, 'https://push.ci.test/sub/1', 'key', 'auth', 'CI-Test', now(), now()
+            FROM public.users WHERE email = 'ci-synthetic@dr.test' LIMIT 1;
           "
           psql "postgresql://postgres:ci_ephemeral_pg_password@127.0.0.1:5432/postgres" -v ON_ERROR_STOP=1 -c "CREATE DATABASE balanced_restore;"
           psql "$TARGET_DATABASE_URL" -v ON_ERROR_STOP=1 -c "

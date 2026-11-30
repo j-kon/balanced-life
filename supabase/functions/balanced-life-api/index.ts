@@ -107,7 +107,9 @@ Deno.serve(async (req: Request): Promise<Response> => {
       pathname.startsWith("/api/v1/webhooks/paystack") ||
       pathname.startsWith("/api/v1/webhooks/email");
     const isHealthCheck =
-      pathname === "/api/v1/health" || pathname === "/api/v1/ready";
+      pathname === "/api/v1/health" ||
+      pathname === "/api/v1/ready" ||
+      pathname === "/api/v1/ops/health";
     const isAdminRoute =
       pathname === "/api/v1/admin" || pathname.startsWith("/api/v1/admin/");
 

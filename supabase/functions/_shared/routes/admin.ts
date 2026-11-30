@@ -1,6 +1,6 @@
 import { z } from "zod";
 import type { SqlClient } from "../db.ts";
-import { EdgeRouter, HttpError } from "../http.ts";
+import { EdgeRouter, HttpError, type RouteContext } from "../http.ts";
 import {
   ADMIN_ROLES,
   assertStrongAdminPassword,
@@ -10,7 +10,7 @@ import {
   toPublicAdmin,
 } from "../auth.ts";
 import { getAppSettings, updateAppSettings } from "../settings.ts";
-import { hashPassword, newToken } from "../crypto.ts";
+import { hashPassword, newToken, safeEqualStrings } from "../crypto.ts";
 import {
   EMAIL_TEMPLATE_CATALOG,
   getEmailQuotaSnapshot,
@@ -693,9 +693,7 @@ export function registerAdminRoutes(router: EdgeRouter, sql: SqlClient) {
     return { ok: true, id: newToken(4) };
   });
 
-  // Authenticated operational health & free-tier resource usage endpoint (never public).
-  router.get("/api/v1/admin/ops/health", async (ctx) => {
-    requireAdminPermission(ctx, "audit.read");
+  async function collectOpsHealth(ctx: RouteContext) {
     const since24h = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
 
     const [sizeRow] = await sql`
@@ -801,6 +799,46 @@ export function registerAdminRoutes(router: EdgeRouter, sql: SqlClient) {
         },
       },
     };
+  }
+
+  // Authenticated operational health & free-tier resource usage endpoint (MFA-verified admin).
+  router.get("/api/v1/admin/ops/health", async (ctx) => {
+    requireAdminPermission(ctx, "audit.read");
+    return collectOpsHealth(ctx);
+  });
+
+  // Automated monitor ops endpoint — strictly protected by constant-time X-Worker-Secret.
+  router.get("/api/v1/ops/health", async (ctx) => {
+    const supplied = (ctx.req.headers.get("x-worker-secret") || "").trim();
+    if (!supplied) {
+      throw new HttpError(401, "Unauthorized operational health probe.");
+    }
+    let authorized = Boolean(
+      ctx.config.workerSecret && safeEqualStrings(supplied, ctx.config.workerSecret),
+    );
+    if (!authorized) {
+      try {
+        const [vaultRow] = await sql`
+          SELECT decrypted_secret
+          FROM vault.decrypted_secrets
+          WHERE name = 'balanced_life_worker_secret'
+          ORDER BY created_at DESC
+          LIMIT 1
+        `;
+        const vaultSecret = vaultRow?.decrypted_secret
+          ? String(vaultRow.decrypted_secret).trim()
+          : "";
+        if (vaultSecret && safeEqualStrings(supplied, vaultSecret)) {
+          authorized = true;
+        }
+      } catch {
+        // Vault unavailable
+      }
+    }
+    if (!authorized) {
+      throw new HttpError(401, "Unauthorized operational health probe.");
+    }
+    return collectOpsHealth(ctx);
   });
 }
 

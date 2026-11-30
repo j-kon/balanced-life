@@ -1,7 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { readFileSync, writeFileSync, mkdtempSync, rmSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 
 import {
   redactSensitiveText,
@@ -54,11 +56,52 @@ test("Edge Function contracts separate liveness (/health) from DB readiness (/re
   assert.match(apiIndex, /pathname === "\/api\/v1\/ready"/);
   assert.match(apiIndex, /X-Request-Id/);
 
-  // Ops health must require authenticated admin permission
+  // Ops health must require authenticated admin permission or worker secret
   assert.match(adminRoutes, /router\.get\("\/api\/v1\/admin\/ops\/health"/);
   assert.match(adminRoutes, /requireAdminPermission\(ctx,\s*"audit\.read"\)/);
+  assert.match(adminRoutes, /router\.get\("\/api\/v1\/ops\/health"/);
 
   // Worker must propagate X-Request-Id and structured error logging
   assert.match(workerIndex, /X-Request-Id/);
   assert.match(workerIndex, /logStructuredError/);
+});
+
+test("AES-256-GCM backup crypto round-trips cleanly and rejects tampered ciphertext or wrong passphrase", () => {
+  const dir = mkdtempSync(join(tmpdir(), "balanced-crypto-test-"));
+  const plain = join(dir, "sample.dump");
+  const enc = join(dir, "sample.dump.enc");
+  const dec = join(dir, "sample.restored.dump");
+  const script = resolve(ROOT, "scripts/ops/backup-crypto.mjs");
+  const pass = "test-authenticated-gcm-passphrase-2027";
+  try {
+    writeFileSync(plain, "BALANCED_LIFE_PG_DUMP_PAYLOAD_2027", "utf8");
+    execFileSync("node", [script, "encrypt", plain, enc], {
+      env: { ...process.env, BACKUP_ENCRYPTION_PASSPHRASE: pass },
+    });
+    execFileSync("node", [script, "decrypt", enc, dec], {
+      env: { ...process.env, BACKUP_ENCRYPTION_PASSPHRASE: pass },
+    });
+    assert.equal(readFileSync(dec, "utf8"), "BALANCED_LIFE_PG_DUMP_PAYLOAD_2027");
+
+    // Wrong passphrase must fail
+    assert.throws(() => {
+      execFileSync("node", [script, "decrypt", enc, dec], {
+        env: { ...process.env, BACKUP_ENCRYPTION_PASSPHRASE: "wrong-passphrase-2027-should-fail" },
+        stdio: "pipe",
+      });
+    });
+
+    // Flipping 1 bit in ciphertext must fail GCM authentication
+    const bytes = readFileSync(enc);
+    bytes[bytes.length - 1] ^= 0xff;
+    writeFileSync(enc, bytes);
+    assert.throws(() => {
+      execFileSync("node", [script, "decrypt", enc, dec], {
+        env: { ...process.env, BACKUP_ENCRYPTION_PASSPHRASE: pass },
+        stdio: "pipe",
+      });
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
