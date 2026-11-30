@@ -874,7 +874,7 @@ test.describe("End-to-End Production Workflows", () => {
   test("5. Light/Dark/System themes (no FOUC & live OS reactivity), Pending/Scheduled/Expired dashboards, Admin Notification Composer, Reader Notification Center & Mobile viewports", async ({
     browser,
   }) => {
-    const context = await browser.newContext();
+    const context = await browser.newContext({ colorScheme: "light" });
     const page = await context.newPage();
     await page.setViewportSize({ width: 1440, height: 960 });
 
