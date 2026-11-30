@@ -10,6 +10,20 @@ import {
   settleDigitalPurchaseTransactionally,
   verifyPaystackTransaction,
 } from "../payments.ts";
+import {
+  createNotificationEvent,
+  deriveDeviceLabel,
+  dispatchPendingPushNotifications,
+  formatNotificationEvent,
+  formatNotificationPreferences,
+  formatPushDevice,
+  getOrCreateNotificationPreferences,
+  isValidTimeHHMM,
+  isValidTimezone,
+  SUPPORTED_TIMEZONES,
+  validatePushEndpointUrl,
+  validatePushKeys,
+} from "../notifications.ts";
 
 export function registerReaderRoutes(router: EdgeRouter, sql: SqlClient) {
   router.get("/api/v1/me/dashboard", async (ctx) => {
@@ -475,29 +489,61 @@ export function registerReaderRoutes(router: EdgeRouter, sql: SqlClient) {
 
   router.get("/api/v1/me/notifications", async (ctx) => {
     const user = requireUser(ctx);
-    const [items, prefsRows] = await Promise.all([
+    const filter = ctx.query.get("filter") === "unread" ? "unread" : "all";
+    const limit = Math.min(Math.max(1, Number(ctx.query.get("limit")) || 50), 100);
+
+    const [eventRows, unreadRow, preferences, deviceRows] = await Promise.all([
+      filter === "unread"
+        ? sql`
+            SELECT * FROM public.notification_events
+            WHERE user_id = ${user.id} AND read_at IS NULL
+            ORDER BY created_at DESC, id DESC LIMIT ${limit}
+          `
+        : sql`
+            SELECT * FROM public.notification_events
+            WHERE user_id = ${user.id}
+            ORDER BY created_at DESC, id DESC LIMIT ${limit}
+          `,
       sql`
-        SELECT * FROM public.notification_events
-        WHERE user_id = ${user.id}
-        ORDER BY id DESC LIMIT 50
+        SELECT COUNT(*)::int AS total FROM public.notification_events
+        WHERE user_id = ${user.id} AND read_at IS NULL
       `,
-      sql`SELECT * FROM public.notification_preferences WHERE user_id = ${user.id} LIMIT 1`,
+      getOrCreateNotificationPreferences(sql, user.id),
+      sql`
+        SELECT * FROM public.push_subscriptions
+        WHERE user_id = ${user.id}
+        ORDER BY updated_at DESC, id DESC
+      `,
     ]);
+
+    const events = eventRows.map(formatNotificationEvent);
+    const devices = deviceRows.map(formatPushDevice);
+    const activeDevices = devices.filter((d) => d.status === "active");
+
     return {
-      items,
-      unreadCount: items.filter((n) => !n.read_at).length,
-      preferences: prefsRows[0] || null,
+      events,
+      items: events,
+      unreadCount: Number(unreadRow[0]?.total || 0),
+      preferences,
+      devices,
+      pushSubscriptionsCount: activeDevices.length,
+      supportedTimezones: [...SUPPORTED_TIMEZONES],
+      webPush: {
+        configured: ctx.config.webPush.configured,
+        publicKey: ctx.config.webPush.publicKey,
+      },
     };
   });
 
   router.post("/api/v1/me/notifications/read-all", async (ctx) => {
     const user = requireUser(ctx);
-    await sql`
+    const updated = await sql`
       UPDATE public.notification_events
       SET read_at = ${new Date().toISOString()}
       WHERE user_id = ${user.id} AND read_at IS NULL
+      RETURNING id
     `;
-    return { unreadCount: 0 };
+    return { ok: true, updated: updated.length, unreadCount: 0 };
   });
 
   router.post("/api/v1/me/notifications/:id/read", async (ctx) => {
@@ -508,13 +554,31 @@ export function registerReaderRoutes(router: EdgeRouter, sql: SqlClient) {
       SET read_at = ${new Date().toISOString()}
       WHERE id = ${id} AND user_id = ${user.id} AND read_at IS NULL
     `;
-    return { ok: true };
+    const [unreadRow] = await sql`
+      SELECT COUNT(*)::int AS total FROM public.notification_events
+      WHERE user_id = ${user.id} AND read_at IS NULL
+    `;
+    return { ok: true, unreadCount: Number(unreadRow?.total || 0) };
   });
 
   router.patch("/api/v1/me/notifications/preferences", async (ctx) => {
     const user = requireUser(ctx);
     const body = (ctx.body || {}) as Record<string, unknown>;
     const nowIso = new Date().toISOString();
+
+    if (typeof body.timezone === "string" && !isValidTimezone(body.timezone.trim())) {
+      throw new HttpError(400, "Invalid IANA timezone selected.");
+    }
+    if (typeof body.reminderTime === "string" && !isValidTimeHHMM(body.reminderTime)) {
+      throw new HttpError(400, "Reminder time must be in HH:MM (24-hour) format.");
+    }
+    if (typeof body.quietHoursStart === "string" && body.quietHoursStart.trim() !== "" && !isValidTimeHHMM(body.quietHoursStart)) {
+      throw new HttpError(400, "Quiet hours start time must be in HH:MM (24-hour) format.");
+    }
+    if (typeof body.quietHoursEnd === "string" && body.quietHoursEnd.trim() !== "" && !isValidTimeHHMM(body.quietHoursEnd)) {
+      throw new HttpError(400, "Quiet hours end time must be in HH:MM (24-hour) format.");
+    }
+
     await sql`
       INSERT INTO public.notification_preferences (user_id, updated_at)
       VALUES (${user.id}, ${nowIso})
@@ -525,8 +589,12 @@ export function registerReaderRoutes(router: EdgeRouter, sql: SqlClient) {
       SET notifications_enabled = COALESCE(${typeof body.notificationsEnabled === "boolean" ? body.notificationsEnabled : null}, notifications_enabled),
           daily_reminder_enabled = COALESCE(${typeof body.dailyReminderEnabled === "boolean" ? body.dailyReminderEnabled : null}, daily_reminder_enabled),
           unread_reminder_enabled = COALESCE(${typeof body.unreadReminderEnabled === "boolean" ? body.unreadReminderEnabled : null}, unread_reminder_enabled),
-          reminder_time = COALESCE(${typeof body.reminderTime === "string" ? body.reminderTime : null}, reminder_time),
-          timezone = COALESCE(${typeof body.timezone === "string" ? body.timezone : null}, timezone),
+          reminder_time = COALESCE(${typeof body.reminderTime === "string" ? body.reminderTime.trim() : null}, reminder_time),
+          timezone = COALESCE(${typeof body.timezone === "string" ? body.timezone.trim() : null}, timezone),
+          quiet_hours_start = COALESCE(${typeof body.quietHoursStart === "string" ? body.quietHoursStart.trim() : null}, quiet_hours_start),
+          quiet_hours_end = COALESCE(${typeof body.quietHoursEnd === "string" ? body.quietHoursEnd.trim() : null}, quiet_hours_end),
+          subscription_alerts_enabled = COALESCE(${typeof body.subscriptionAlertsEnabled === "boolean" ? body.subscriptionAlertsEnabled : null}, subscription_alerts_enabled),
+          purchase_alerts_enabled = COALESCE(${typeof body.purchaseAlertsEnabled === "boolean" ? body.purchaseAlertsEnabled : null}, purchase_alerts_enabled),
           announcements_enabled = COALESCE(${typeof body.announcementsEnabled === "boolean" ? body.announcementsEnabled : null}, announcements_enabled),
           email_daily_reminder_enabled = COALESCE(${typeof body.emailDailyReminderEnabled === "boolean" ? body.emailDailyReminderEnabled : null}, email_daily_reminder_enabled),
           email_announcements_enabled = COALESCE(${typeof body.emailAnnouncementsEnabled === "boolean" ? body.emailAnnouncementsEnabled : null}, email_announcements_enabled),
@@ -535,7 +603,7 @@ export function registerReaderRoutes(router: EdgeRouter, sql: SqlClient) {
       WHERE user_id = ${user.id}
       RETURNING *
     `;
-    return { preferences: updated };
+    return { preferences: formatNotificationPreferences(updated) };
   });
 
   router.post("/api/v1/me/notifications/push-subscribe", async (ctx) => {
@@ -550,44 +618,70 @@ export function registerReaderRoutes(router: EdgeRouter, sql: SqlClient) {
       userAgent?: string;
       deviceLabel?: string;
     };
-    const endpoint = String(body.endpoint || "").trim();
+    const rawEndpoint = String(body.endpoint || "").trim();
     const p256dhKey = String(body.p256dhKey || body.p256dh || body.keys?.p256dh || "").trim();
     const authKey = String(body.authKey || body.auth || body.keys?.auth || "").trim();
-    if (!endpoint || !p256dhKey || !authKey) {
-      throw new HttpError(400, "Push subscription endpoint and keys (p256dh, auth) are required.");
-    }
+
+    const endpoint = validatePushEndpointUrl(rawEndpoint);
+    validatePushKeys(p256dhKey, authKey);
+
     const nowIso = new Date().toISOString();
+    const ua = String(body.userAgent || ctx.userAgent || "").slice(0, 500);
+    const deviceLabel = deriveDeviceLabel(ua, body.deviceLabel);
+
+    // Rebinding on conflict guarantees a shared device exclusively belongs to the current signed-in user.
     const [sub] = await sql`
       INSERT INTO public.push_subscriptions (
         user_id, endpoint, p256dh_key, auth_key, user_agent, device_label,
         status, failure_count, last_error, created_at, updated_at
       ) VALUES (
-        ${user.id}, ${endpoint}, ${p256dhKey}, ${authKey},
-        ${String(body.userAgent || ctx.userAgent || "").slice(0, 500)},
-        ${String(body.deviceLabel || "Browser Device").slice(0, 80)},
+        ${user.id}, ${endpoint}, ${p256dhKey}, ${authKey}, ${ua}, ${deviceLabel},
         'active', 0, '', ${nowIso}, ${nowIso}
       )
       ON CONFLICT (endpoint) DO UPDATE
       SET user_id = ${user.id},
           p256dh_key = EXCLUDED.p256dh_key,
           auth_key = EXCLUDED.auth_key,
+          user_agent = EXCLUDED.user_agent,
+          device_label = EXCLUDED.device_label,
           status = 'active',
           failure_count = 0,
           last_error = '',
           updated_at = ${nowIso}
       RETURNING *
     `;
-    return { subscription: sub };
+
+    // Auto-enable master notifications preference when user explicitly subscribes a push device
+    await sql`
+      INSERT INTO public.notification_preferences (user_id, notifications_enabled, updated_at)
+      VALUES (${user.id}, true, ${nowIso})
+      ON CONFLICT (user_id) DO UPDATE
+      SET notifications_enabled = true, updated_at = ${nowIso}
+    `;
+
+    const [countRow] = await sql`
+      SELECT COUNT(*)::int AS total FROM public.push_subscriptions
+      WHERE user_id = ${user.id} AND status = 'active'
+    `;
+    return {
+      ok: true,
+      subscription: formatPushDevice(sub),
+      pushSubscriptionsCount: Number(countRow?.total || 0),
+    };
   });
 
   router.post("/api/v1/me/notifications/push-unsubscribe", async (ctx) => {
     const user = requireUser(ctx);
-    const { endpoint } = z.object({ endpoint: z.string().trim().min(1) }).parse(ctx.body);
+    const { endpoint } = z.object({ endpoint: z.string().trim().min(1).max(2048) }).parse(ctx.body);
     await sql`
       DELETE FROM public.push_subscriptions
       WHERE user_id = ${user.id} AND endpoint = ${endpoint}
     `;
-    return { ok: true };
+    const [countRow] = await sql`
+      SELECT COUNT(*)::int AS total FROM public.push_subscriptions
+      WHERE user_id = ${user.id} AND status = 'active'
+    `;
+    return { ok: true, pushSubscriptionsCount: Number(countRow?.total || 0) };
   });
 
   router.delete("/api/v1/me/notifications/devices/:id", async (ctx) => {
@@ -599,24 +693,63 @@ export function registerReaderRoutes(router: EdgeRouter, sql: SqlClient) {
       RETURNING id
     `;
     if (deleted.length === 0) throw new HttpError(404, "Push device not found.");
-    return { ok: true };
+    const [countRow] = await sql`
+      SELECT COUNT(*)::int AS total FROM public.push_subscriptions
+      WHERE user_id = ${user.id} AND status = 'active'
+    `;
+    return { ok: true, pushSubscriptionsCount: Number(countRow?.total || 0) };
   });
 
   router.post("/api/v1/me/notifications/test", async (ctx) => {
     const user = requireUser(ctx);
-    const nowIso = new Date().toISOString();
-    const dedupeKey = `test_${user.id}_${Date.now()}_${newToken(4)}`;
-    const [event] = await sql`
-      INSERT INTO public.notification_events (
-        user_id, category, title, body, action_url, dedupe_key, push_status, created_at
-      ) VALUES (
-        ${user.id}, 'system', 'Test Notification',
-        'Your Balanced Life notifications are active on this device.',
-        '/notifications', ${dedupeKey}, 'pending', ${nowIso}
-      )
-      RETURNING *
-    `;
-    return { ok: true, notification: event };
+    const prefs = await getOrCreateNotificationPreferences(sql, user.id);
+    if (!prefs.notificationsEnabled) {
+      throw new HttpError(
+        400,
+        "Notifications are currently disabled in your preferences. Enable notifications first to send a test alert.",
+      );
+    }
+
+    const dedupeKey = `test_notif_${user.id}_${Date.now()}_${newToken(4)}`;
+    const event = await createNotificationEvent(sql, {
+      userId: user.id,
+      category: "system",
+      title: "Test Notification · The Balanced Life Devotional",
+      body: "Your devotional reminder channel is connected and working properly.",
+      actionUrl: "/account",
+      dedupeKey,
+      respectPreferences: false,
+    });
+    if (!event) {
+      throw new HttpError(500, "Could not create test notification record.");
+    }
+
+    const delivery = await dispatchPendingPushNotifications(sql, ctx.config, 10);
+
+    const [[updatedRow], [activeRow], [sentRow]] = await Promise.all([
+      sql`SELECT * FROM public.notification_events WHERE id = ${event.id} LIMIT 1`,
+      sql`SELECT COUNT(*)::int AS total FROM public.push_subscriptions WHERE user_id = ${user.id} AND status = 'active'`,
+      sql`SELECT COUNT(*)::int AS total FROM public.notification_deliveries WHERE notification_event_id = ${event.id} AND status = 'sent'`,
+    ]);
+
+    const activeDevicesCount = Number(activeRow?.total || 0);
+    const deliveredCount = Number(sentRow?.total || 0);
+
+    return {
+      ok: true,
+      eventId: event.id,
+      event: updatedRow ? formatNotificationEvent(updatedRow) : event,
+      notification: updatedRow ? formatNotificationEvent(updatedRow) : event,
+      pushConfigured: ctx.config.webPush.configured,
+      webPushConfigured: ctx.config.webPush.configured,
+      activeDevicesCount,
+      deliveredCount,
+      delivery,
+      message:
+        deliveredCount > 0
+          ? `Test notification sent to ${deliveredCount} active device${deliveredCount === 1 ? "" : "s"}.`
+          : "Test notification recorded in your account alerts.",
+    };
   });
 }
 

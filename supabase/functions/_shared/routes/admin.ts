@@ -20,6 +20,7 @@ import {
 } from "../email.ts";
 import { computeEntitlementWindow } from "../access.ts";
 import { registerAdminExtendedRoutes } from "./adminExtended.ts";
+import { formatCampaignSummary, formatNotificationEvent } from "../notifications.ts";
 
 export function registerAdminRoutes(router: EdgeRouter, sql: SqlClient) {
   registerAdminExtendedRoutes(router, sql);
@@ -218,6 +219,10 @@ export function registerAdminRoutes(router: EdgeRouter, sql: SqlClient) {
       createdAt: String(a.created_at || ""),
     }));
 
+    const formattedCampaigns = await Promise.all(
+      notifCampaigns.map((c) => formatCampaignSummary(sql, c)),
+    );
+
     return {
       settings,
       paymentsConfig: {
@@ -299,8 +304,8 @@ export function registerAdminRoutes(router: EdgeRouter, sql: SqlClient) {
       pushStatusSummary: {
         configured: ctx.config.webPush.configured,
         activePushDevicesCount: Number(pushDevicesRow[0]?.total || 0),
-        recentEvents: recentNotifEvents,
-        campaigns: notifCampaigns,
+        recentEvents: recentNotifEvents.map(formatNotificationEvent),
+        campaigns: formattedCampaigns,
       },
       emailStatusSummary: {
         configured: ctx.config.email.configured,

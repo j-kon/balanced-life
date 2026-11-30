@@ -131,8 +131,28 @@ export function registerAuthRoutes(router: EdgeRouter, sql: SqlClient) {
 
   router.post("/api/v1/auth/logout", async (ctx) => {
     const token = ctx.cookies[READER_SESSION_COOKIE];
+    const body = (ctx.body && typeof ctx.body === "object" ? ctx.body : {}) as {
+      pushEndpoint?: string;
+    };
+    const pushEndpoint = typeof body.pushEndpoint === "string" ? body.pushEndpoint.trim() : "";
+
     if (token) {
-      await sql`DELETE FROM public.sessions WHERE token_hash = ${tokenHash(token)}`;
+      const [session] = await sql`
+        DELETE FROM public.sessions
+        WHERE token_hash = ${tokenHash(token)}
+        RETURNING user_id
+      `;
+      if (pushEndpoint && session?.user_id) {
+        await sql`
+          DELETE FROM public.push_subscriptions
+          WHERE user_id = ${Number(session.user_id)} AND endpoint = ${pushEndpoint}
+        `;
+      }
+    } else if (pushEndpoint && ctx.user) {
+      await sql`
+        DELETE FROM public.push_subscriptions
+        WHERE user_id = ${ctx.user.id} AND endpoint = ${pushEndpoint}
+      `;
     }
     clearReaderCookie(ctx);
     return { ok: true };

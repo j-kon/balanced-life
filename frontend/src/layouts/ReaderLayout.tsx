@@ -31,6 +31,7 @@ import { useTheme } from "../context/ThemeContext";
 import { Brand, PwaInstallBanner, ThemeSelector } from "../components/Common";
 import { useVirtualKeyboardOpen } from "../hooks/useViewport";
 import { api } from "../api";
+import { unsubscribeCurrentBrowserPush } from "../utils/pwa";
 
 export const readerLinks = [
   {
@@ -211,7 +212,8 @@ export function ReaderLayout({ children }: { children: ReactNode }) {
   const handleSignOut = async () => {
     closeMoreDrawer();
     try {
-      await api("/auth/logout", {});
+      const pushEndpoint = await unsubscribeCurrentBrowserPush();
+      await api("/auth/logout", pushEndpoint ? { pushEndpoint } : {});
       navigate("/", { replace: true });
       await refresh();
     } catch (e) {

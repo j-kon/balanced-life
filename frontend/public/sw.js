@@ -1,18 +1,73 @@
-const CACHE = "balanced-public-v3";
+const CACHE = "balanced-public-v4";
+const OFFLINE_URL = "/offline";
 const PUBLIC_ASSETS = [
   "/icon.svg",
   "/icon-192.png",
   "/icon-512.png",
   "/manifest.webmanifest",
   "/theme-init.js",
-  "/offline.html",
 ];
+
+const ALLOWED_ACTION_PREFIXES = [
+  "/dashboard",
+  "/library",
+  "/read/",
+  "/journal",
+  "/saved",
+  "/subscription",
+  "/digital-edition",
+  "/bookstore",
+  "/account",
+  "/notifications",
+  "/install",
+  "/sample",
+  "/contact",
+  "/themes",
+  "/about",
+  "/pricing",
+];
+
+function sanitizeActionUrl(rawUrl) {
+  const url = String(rawUrl || "/dashboard").trim();
+  if (!url.startsWith("/") || url.startsWith("//")) return "/dashboard";
+  if (/[\s<>'"\\]/.test(url)) return "/dashboard";
+  const lower = url.toLowerCase();
+  if (lower.includes("javascript:") || lower.includes("data:")) return "/dashboard";
+  const basePath = url.split("?")[0].split("#")[0];
+  const allowed = ALLOWED_ACTION_PREFIXES.some(
+    (prefix) => basePath === prefix || basePath.startsWith(prefix),
+  );
+  return allowed ? url : "/dashboard";
+}
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
-    caches.open(CACHE).then((cache) => cache.addAll(PUBLIC_ASSETS)),
+    caches.open(CACHE).then(async (cache) => {
+      await cache.addAll(PUBLIC_ASSETS);
+      // Fetch /offline (or /offline.html) and store a clean non-redirected 200 Response
+      // so Cloudflare Pages Pretty URLs (308) never triggers ERR_FAILED on offline navigation.
+      try {
+        const res = await fetch(OFFLINE_URL, { redirect: "follow" });
+        if (res.ok) {
+          const body = await res.arrayBuffer();
+          await cache.put(
+            OFFLINE_URL,
+            new Response(body, {
+              status: 200,
+              headers: { "Content-Type": "text/html; charset=utf-8" },
+            }),
+          );
+        }
+      } catch {
+        // Ignore if offline during install
+      }
+    }),
   );
-  self.skipWaiting();
+  // Activate immediately on first install; for updates over an existing controller,
+  // wait for user confirmation via SKIP_WAITING message so active sessions aren't disrupted.
+  if (!self.registration.active) {
+    self.skipWaiting();
+  }
 });
 
 self.addEventListener("activate", (event) => {
@@ -23,9 +78,9 @@ self.addEventListener("activate", (event) => {
         Promise.all(
           keys.filter((key) => key !== CACHE).map((key) => caches.delete(key)),
         ),
-      ),
+      )
+      .then(() => self.clients.claim()),
   );
-  self.clients.claim();
 });
 
 self.addEventListener("message", (event) => {
@@ -40,7 +95,12 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // Serve only cached static public shell assets; never cache API payloads or private devotionals.
+  // Never cache authenticated API responses, private journals, or restricted devotionals.
+  if (url.pathname.startsWith("/api/")) {
+    return;
+  }
+
+  // Serve only approved static public shell assets from cache.
   if (PUBLIC_ASSETS.includes(url.pathname)) {
     event.respondWith(
       caches
@@ -50,10 +110,10 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // For document navigations when completely offline, show the static themed offline fallback.
+  // For document navigations when offline, serve the static themed offline fallback.
   if (event.request.mode === "navigate") {
     event.respondWith(
-      fetch(event.request).catch(() => caches.match("/offline.html")),
+      fetch(event.request).catch(() => caches.match(OFFLINE_URL)),
     );
   }
 });
@@ -73,6 +133,7 @@ self.addEventListener("push", (event) => {
       payload.body = event.data.text() || payload.body;
     }
   }
+  const safeUrl = sanitizeActionUrl(payload.actionUrl || payload.url || "/dashboard");
   event.waitUntil(
     self.registration.showNotification(payload.title, {
       body: payload.body,
@@ -80,28 +141,29 @@ self.addEventListener("push", (event) => {
       badge: "/icon-192.png",
       tag: payload.tag || "balanced-life-reminder",
       renotify: false,
-      data: { actionUrl: payload.actionUrl || "/dashboard" },
+      data: { actionUrl: safeUrl },
     }),
   );
 });
 
 self.addEventListener("notificationclick", (event) => {
   event.notification.close();
-  const targetUrl =
-    (event.notification.data && event.notification.data.actionUrl) ||
-    "/dashboard";
+  const targetPath = sanitizeActionUrl(
+    event.notification.data && event.notification.data.actionUrl,
+  );
+  const fullTargetUrl = new URL(targetPath, self.location.origin).href;
+
   event.waitUntil(
     self.clients
       .matchAll({ type: "window", includeUncontrolled: true })
       .then((clientList) => {
         for (const client of clientList) {
-          if ("focus" in client) {
-            client.navigate(targetUrl);
-            return client.focus();
+          if (client.url.startsWith(self.location.origin) && "focus" in client) {
+            return client.navigate(fullTargetUrl).then(() => client.focus()).catch(() => client.focus());
           }
         }
         if (self.clients.openWindow) {
-          return self.clients.openWindow(targetUrl);
+          return self.clients.openWindow(fullTargetUrl);
         }
       }),
   );

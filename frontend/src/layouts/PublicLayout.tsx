@@ -18,6 +18,7 @@ import {
   useIsStandalonePwa,
 } from "../hooks/useViewport";
 import { api } from "../api";
+import { unsubscribeCurrentBrowserPush } from "../utils/pwa";
 
 export function Header() {
   const { user, unreadNotificationsCount, refresh, toast } = useApp();
@@ -37,7 +38,8 @@ export function Header() {
   const handleSignOut = async () => {
     setOpen(false);
     try {
-      await api("/auth/logout", {});
+      const pushEndpoint = await unsubscribeCurrentBrowserPush();
+      await api("/auth/logout", pushEndpoint ? { pushEndpoint } : {});
       await refresh();
       navigate("/");
     } catch (error) {

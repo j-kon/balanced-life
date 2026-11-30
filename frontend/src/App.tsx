@@ -15,6 +15,7 @@ import {
   useIsStandalonePwa,
 } from "./hooks/useViewport";
 import { ErrorBox, Loading } from "./components/Common";
+import { PwaManager } from "./components/PwaManager";
 import { PublicLayout } from "./layouts/PublicLayout";
 import { Protected, ReaderLayout } from "./layouts/ReaderLayout";
 import { HomePage } from "./pages/public/HomePage";
@@ -136,6 +137,7 @@ export default function App() {
         }}
       >
         <RouteScroll />
+        <PwaManager />
         {startupError ? (
           <PublicLayout>
             <div className="container section">
