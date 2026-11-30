@@ -30,11 +30,14 @@ jobs:
         with:
           node-version: "24"
 
-      - name: Install PostgreSQL client tools
+      - name: Install PostgreSQL 16 client tools
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq postgresql-client
-          pg_dump --version
+          sudo apt-get install -y -qq postgresql-common
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y -qq postgresql-client-16
+          echo "/usr/lib/postgresql/16/bin" >> "$GITHUB_PATH"
+          /usr/lib/postgresql/16/bin/pg_dump --version
 
       - name: Run authenticated AES-256-GCM backup and verify persistent off-site storage
         env:

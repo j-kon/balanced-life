@@ -244,7 +244,11 @@ test("Browser E2E: delayed responses during rapid account switching never flash 
   const app = await buildApp({ databasePath });
   await app.listen({ port: 4280, host: "127.0.0.1" });
   const readerServer = await createSpaProxyServer(join(ROOT, "frontend/dist"), 4280, 4273);
-  const browser = await chromium.launch({ channel: "chrome", headless: true });
+  const browser = await chromium.launch(
+    process.env.CI
+      ? { headless: true }
+      : { channel: "chrome", headless: true },
+  );
 
   try {
     const ctx = await browser.newContext({ viewport: { width: 390, height: 844 } });
@@ -258,10 +262,18 @@ test("Browser E2E: delayed responses during rapid account switching never flash 
     await page.fill('input[name="name"]', "Alpha Reader");
     await page.fill('input[type="email"]', "alpha@isolation.test");
     await page.fill('input[type="password"]', "IsolationPass!2027");
-    await page.locator('form button:not([type="button"])').first().click();
-    await page.waitForFunction(() => /\/(dashboard|onboarding)/.test(window.location.pathname), {
-      timeout: 15000,
-    });
+    const [regResA] = await Promise.all([
+      page.waitForResponse((r: { url: () => string; request: () => { method: () => string } }) =>
+        r.url().includes("/api/v1/auth/register") && r.request().method() === "POST",
+      ),
+      page.locator('form button:not([type="button"])').first().click(),
+    ]);
+    assert.equal(regResA.status(), 200, `Reader A register failed: ${await regResA.text()}`);
+    await page.waitForFunction(
+      () => /\/(dashboard|onboarding)/.test(window.location.pathname),
+      undefined,
+      { timeout: 15000 },
+    );
 
     await page.evaluate(async ({ devId, secret }) => {
       await fetch("/api/v1/me/onboarding", {
@@ -318,10 +330,18 @@ test("Browser E2E: delayed responses during rapid account switching never flash 
     await page.fill('input[name="name"]', "Beta Reader");
     await page.fill('input[type="email"]', "beta@isolation.test");
     await page.fill('input[type="password"]', "IsolationPass!2027");
-    await page.locator('form button:not([type="button"])').first().click();
-    await page.waitForFunction(() => /\/(dashboard|onboarding)/.test(window.location.pathname), {
-      timeout: 15000,
-    });
+    const [regResB] = await Promise.all([
+      page.waitForResponse((r: { url: () => string; request: () => { method: () => string } }) =>
+        r.url().includes("/api/v1/auth/register") && r.request().method() === "POST",
+      ),
+      page.locator('form button:not([type="button"])').first().click(),
+    ]);
+    assert.equal(regResB.status(), 200, `Reader B register failed: ${await regResB.text()}`);
+    await page.waitForFunction(
+      () => /\/(dashboard|onboarding)/.test(window.location.pathname),
+      undefined,
+      { timeout: 15000 },
+    );
 
     // Install DOM MutationObserver to detect even a single render frame leaking Alpha's secret
     await page.evaluate((secret: string) => {

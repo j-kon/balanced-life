@@ -113,10 +113,14 @@ jobs:
         with:
           node-version: "24"
 
-      - name: Install PostgreSQL client tools
+      - name: Install PostgreSQL 16 client tools
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq postgresql-client
+          sudo apt-get install -y -qq postgresql-common
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y -qq postgresql-client-16
+          export PATH="/usr/lib/postgresql/16/bin:$PATH"
+          echo "/usr/lib/postgresql/16/bin" >> "$GITHUB_PATH"
           pg_dump --version
           psql --version
 
