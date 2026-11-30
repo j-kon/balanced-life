@@ -3666,3 +3666,42 @@ body {
     font-size: clamp(1.6rem, 6.8vw, 2.2rem);
   }
 }
+
+/* --- WCAG 2.2 AA Skip Link, Focus-Visible & Coarse Pointer Touch Targets --- */
+.skip-link {
+  position: fixed;
+  top: -120px;
+  left: 16px;
+  z-index: 9999;
+  padding: 12px 18px;
+  background: #570008;
+  color: #faf5ed;
+  font-weight: 700;
+  font-size: 0.95rem;
+  border-radius: 10px;
+  border: 2px solid #d5a52b;
+  text-decoration: none;
+}
+
+.skip-link:focus-visible {
+  top: 14px;
+  outline: 3px solid #d5a52b;
+  outline-offset: 3px;
+}
+
+@media (pointer: coarse) {
+  button,
+  .button,
+  .icon-button,
+  a.nav-link {
+    min-block-size: 44px;
+    min-inline-size: 44px;
+  }
+}
+
+@media (forced-colors: active) {
+  :focus-visible {
+    outline: 3px solid Highlight;
+    outline-offset: 2px;
+  }
+}

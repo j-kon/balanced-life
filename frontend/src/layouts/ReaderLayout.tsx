@@ -28,7 +28,7 @@ import {
 } from "lucide-react";
 import { useApp } from "../context/AppContext";
 import { useTheme } from "../context/ThemeContext";
-import { Brand, PwaInstallBanner, ThemeSelector } from "../components/Common";
+import { Brand, Loading, PwaInstallBanner, ThemeSelector } from "../components/Common";
 import { useVirtualKeyboardOpen } from "../hooks/useViewport";
 import { api } from "../api";
 import { unsubscribeCurrentBrowserPush } from "../utils/pwa";
@@ -278,7 +278,7 @@ export function ReaderLayout({ children }: { children: ReactNode }) {
           </nav>
         </aside>
 
-        <main id="main" className="reader-main">
+        <main id="main" className="reader-main" tabIndex={-1}>
           <PwaInstallBanner />
           {children}
         </main>
@@ -411,8 +411,15 @@ export function ReaderLayout({ children }: { children: ReactNode }) {
 export const ReaderShell = ReaderLayout;
 
 export function Protected({ children }: { children: ReactNode }) {
-  const { user } = useApp();
+  const { user, authReady } = useApp();
   const location = useLocation();
+  if (!authReady) {
+    return (
+      <div className="container section">
+        <Loading variant="dashboard" />
+      </div>
+    );
+  }
   if (!user) {
     return <Navigate to="/login" state={{ from: location.pathname }} replace />;
   }

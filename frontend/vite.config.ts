@@ -38,6 +38,21 @@ function blockSensitiveFsPlugin(): Plugin {
 
 export default defineConfig({
   plugins: [blockSensitiveFsPlugin(), react(), tailwindcss()],
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (id.includes("node_modules/react/") || id.includes("node_modules/react-dom/") || id.includes("node_modules/react-router")) {
+            return "react-vendor";
+          }
+          if (id.includes("node_modules/lucide-react/")) {
+            return "lucide-icons";
+          }
+          return undefined;
+        },
+      },
+    },
+  },
   server: {
     fs: {
       strict: true,
