@@ -85,6 +85,7 @@ export const defaultConfig: AppConfig = {
 
 export type AppContextValue = {
   user: User | null;
+  authReady: boolean;
   access: ReaderAccessSummary;
   unreadNotificationsCount: number;
   refresh: () => Promise<User | null>;
@@ -95,6 +96,7 @@ export type AppContextValue = {
 
 export const AppContext = createContext<AppContextValue>({
   user: null,
+  authReady: false,
   access: defaultGuestAccess,
   unreadNotificationsCount: 0,
   refresh: async () => null,

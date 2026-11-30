@@ -6,10 +6,61 @@
   Permissions-Policy: camera=(), microphone=(), geolocation=()
   Content-Security-Policy: default-src 'self'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'; object-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' https: data:; connect-src 'self'; manifest-src 'self'; worker-src 'self'; upgrade-insecure-requests
 
+/assets/*
+  Cache-Control: public, max-age=31536000, immutable
+
+/brand/*
+  Cache-Control: public, max-age=86400, stale-while-revalidate=604800
+
+/og-card.png
+  Cache-Control: public, max-age=86400, stale-while-revalidate=604800
+
 /api/v1/*
   Cache-Control: no-store
+  X-Robots-Tag: noindex, nofollow
 
 /sw.js
   Cache-Control: no-cache
   Service-Worker-Allowed: /
 
+/dashboard*
+  X-Robots-Tag: noindex, nofollow
+
+/journal*
+  X-Robots-Tag: noindex, nofollow
+
+/saved*
+  X-Robots-Tag: noindex, nofollow
+
+/notifications*
+  X-Robots-Tag: noindex, nofollow
+
+/subscription*
+  X-Robots-Tag: noindex, nofollow
+
+/account*
+  X-Robots-Tag: noindex, nofollow
+
+/read/*
+  X-Robots-Tag: noindex, nofollow
+
+/login
+  X-Robots-Tag: noindex, nofollow
+
+/register
+  X-Robots-Tag: noindex, nofollow
+
+/forgot-password
+  X-Robots-Tag: noindex, nofollow
+
+/reset-password
+  X-Robots-Tag: noindex, nofollow
+
+/unsubscribe
+  X-Robots-Tag: noindex, nofollow
+
+/checkout*
+  X-Robots-Tag: noindex, nofollow
+
+/order-printed*
+  X-Robots-Tag: noindex, nofollow

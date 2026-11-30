@@ -121,12 +121,24 @@ export function Brand({ to = "/" }: { to?: string }) {
 
 export function Cover() {
   const { config } = useApp();
+  const webpSrc =
+    config.cover && config.cover.endsWith(".png")
+      ? config.cover.replace(/\.png$/, ".webp")
+      : "/brand/book-cover.webp";
   return config.cover ? (
-    <img
-      className="real-cover"
-      src={config.cover}
-      alt="The Balanced Life Devotional book cover"
-    />
+    <picture>
+      <source type="image/webp" srcSet={webpSrc} />
+      <img
+        className="real-cover"
+        src={config.cover}
+        alt="The Balanced Life Devotional book cover"
+        width={720}
+        height={1080}
+        fetchPriority="high"
+        loading="eager"
+        decoding="async"
+      />
+    </picture>
   ) : (
     <div className="cover-missing">
       <BookOpen size={48} strokeWidth={1} />

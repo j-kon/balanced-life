@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { Suspense, lazy, useEffect, useState, type ReactNode } from "react";
 import { Link, Navigate, Route, Routes, useLocation } from "react-router-dom";
 import { CheckCircle2, ChevronRight, X } from "lucide-react";
 import { api, setApiSessionScope } from "./api";
@@ -17,38 +17,78 @@ import {
 import { ErrorBox, Loading } from "./components/Common";
 import { AppErrorBoundary } from "./components/AppErrorBoundary";
 import { PwaManager } from "./components/PwaManager";
+import { SeoHead } from "./components/SeoHead";
 import { PublicLayout } from "./layouts/PublicLayout";
 import { Protected, ReaderLayout } from "./layouts/ReaderLayout";
 import { HomePage } from "./pages/public/HomePage";
-import {
-  AboutAuthorPage,
-  AboutDevotionalPage,
-  ThemesPage,
-} from "./pages/public/AboutPages";
-import {
-  BookstorePage,
-  ContactPage,
-  DigitalEditionPage,
-  PricingPage,
-} from "./pages/public/CommercePages";
-import {
-  AuthPage,
-  ForgotPasswordPage,
-  ResetPasswordPage,
-} from "./pages/public/AuthPages";
-import {
-  EmailUnsubscribePage,
-  InstallPage,
-  PrivacyPage,
-  TermsPage,
-} from "./pages/public/LegalPages";
-import { DashboardPage } from "./pages/reader/DashboardPage";
-import { LibraryPage } from "./pages/reader/LibraryPage";
-import { ReadingPage, SamplePage } from "./pages/reader/ReadingPage";
-import { JournalPage } from "./pages/reader/JournalPage";
-import { SubscriptionPage } from "./pages/reader/SubscriptionPage";
-import { AccountPage } from "./pages/reader/AccountPage";
-import { NotificationsCenterPage } from "./pages/reader/NotificationsPage";
+
+// Route-level code splitting keeps the initial public landing bundle lean on slow mobile networks.
+const AboutAuthorPage = lazy(() =>
+  import("./pages/public/AboutPages").then((m) => ({ default: m.AboutAuthorPage })),
+);
+const AboutDevotionalPage = lazy(() =>
+  import("./pages/public/AboutPages").then((m) => ({ default: m.AboutDevotionalPage })),
+);
+const ThemesPage = lazy(() =>
+  import("./pages/public/AboutPages").then((m) => ({ default: m.ThemesPage })),
+);
+const BookstorePage = lazy(() =>
+  import("./pages/public/CommercePages").then((m) => ({ default: m.BookstorePage })),
+);
+const ContactPage = lazy(() =>
+  import("./pages/public/CommercePages").then((m) => ({ default: m.ContactPage })),
+);
+const DigitalEditionPage = lazy(() =>
+  import("./pages/public/CommercePages").then((m) => ({ default: m.DigitalEditionPage })),
+);
+const PricingPage = lazy(() =>
+  import("./pages/public/CommercePages").then((m) => ({ default: m.PricingPage })),
+);
+const AuthPage = lazy(() =>
+  import("./pages/public/AuthPages").then((m) => ({ default: m.AuthPage })),
+);
+const ForgotPasswordPage = lazy(() =>
+  import("./pages/public/AuthPages").then((m) => ({ default: m.ForgotPasswordPage })),
+);
+const ResetPasswordPage = lazy(() =>
+  import("./pages/public/AuthPages").then((m) => ({ default: m.ResetPasswordPage })),
+);
+const EmailUnsubscribePage = lazy(() =>
+  import("./pages/public/LegalPages").then((m) => ({ default: m.EmailUnsubscribePage })),
+);
+const InstallPage = lazy(() =>
+  import("./pages/public/LegalPages").then((m) => ({ default: m.InstallPage })),
+);
+const PrivacyPage = lazy(() =>
+  import("./pages/public/LegalPages").then((m) => ({ default: m.PrivacyPage })),
+);
+const TermsPage = lazy(() =>
+  import("./pages/public/LegalPages").then((m) => ({ default: m.TermsPage })),
+);
+const DashboardPage = lazy(() =>
+  import("./pages/reader/DashboardPage").then((m) => ({ default: m.DashboardPage })),
+);
+const LibraryPage = lazy(() =>
+  import("./pages/reader/LibraryPage").then((m) => ({ default: m.LibraryPage })),
+);
+const ReadingPage = lazy(() =>
+  import("./pages/reader/ReadingPage").then((m) => ({ default: m.ReadingPage })),
+);
+const SamplePage = lazy(() =>
+  import("./pages/reader/ReadingPage").then((m) => ({ default: m.SamplePage })),
+);
+const JournalPage = lazy(() =>
+  import("./pages/reader/JournalPage").then((m) => ({ default: m.JournalPage })),
+);
+const SubscriptionPage = lazy(() =>
+  import("./pages/reader/SubscriptionPage").then((m) => ({ default: m.SubscriptionPage })),
+);
+const AccountPage = lazy(() =>
+  import("./pages/reader/AccountPage").then((m) => ({ default: m.AccountPage })),
+);
+const NotificationsCenterPage = lazy(() =>
+  import("./pages/reader/NotificationsPage").then((m) => ({ default: m.NotificationsCenterPage })),
+);
 
 function RouteScroll() {
   const { pathname, hash } = useLocation();
@@ -131,6 +171,7 @@ export default function App() {
       <AppContext.Provider
         value={{
           user,
+          authReady: ready,
           access,
           unreadNotificationsCount,
           refresh,
@@ -139,6 +180,7 @@ export default function App() {
           toast: setMessage,
         }}
       >
+        <SeoHead />
         <RouteScroll />
         <PwaManager />
         {startupError ? (
@@ -158,13 +200,16 @@ export default function App() {
               </button>
             </div>
           </PublicLayout>
-        ) : !ready ? (
-          <PublicLayout>
-            <div className="container section">
-              <Loading />
-            </div>
-          </PublicLayout>
         ) : (
+          <Suspense
+            fallback={
+              <PublicLayout>
+                <div className="container section">
+                  <Loading />
+                </div>
+              </PublicLayout>
+            }
+          >
           <Routes>
             <Route
               path="/"
@@ -414,6 +459,7 @@ export default function App() {
               }
             />
           </Routes>
+          </Suspense>
         )}
 
         <div

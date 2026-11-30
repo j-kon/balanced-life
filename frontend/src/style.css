@@ -4443,3 +4443,49 @@ body {
     padding-inline: 16px;
   }
 }
+
+/* --- WCAG 2.2 AA Skip Link, Focus-Visible & Coarse Pointer Touch Targets --- */
+.skip-link {
+  position: fixed;
+  top: -120px;
+  left: 16px;
+  z-index: 9999;
+  padding: 12px 18px;
+  background: var(--maroon, #570008);
+  color: #faf5ed;
+  font-weight: 700;
+  font-size: 0.95rem;
+  border-radius: 10px;
+  border: 2px solid var(--gold, #d5a52b);
+  text-decoration: none;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.25);
+  transition: top 0.15s ease;
+}
+
+.skip-link:focus-visible {
+  top: 14px;
+  outline: 3px solid var(--gold, #d5a52b);
+  outline-offset: 3px;
+}
+
+main[tabindex="-1"]:focus {
+  outline: none;
+}
+
+@media (pointer: coarse) {
+  .button,
+  .icon-button,
+  .text-link,
+  .footer-links a,
+  .public-nav a {
+    min-block-size: 44px;
+    min-inline-size: 44px;
+  }
+}
+
+@media (forced-colors: active) {
+  :focus-visible {
+    outline: 3px solid Highlight;
+    outline-offset: 2px;
+  }
+}

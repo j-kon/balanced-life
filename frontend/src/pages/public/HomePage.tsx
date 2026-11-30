@@ -33,19 +33,19 @@ export function HomePage() {
           </p>
           <div className="actions">
             <Link className="button" to="/digital-edition">
-              Read online · ₦3,500 <ArrowRight size={18} />
+              Read online · ₦3,500 <ArrowRight size={18} aria-hidden="true" />
             </Link>
             <Link className="button outline" to="/sample">
-              Read free sample <ArrowUpRight size={16} />
+              Read free sample <ArrowUpRight size={16} aria-hidden="true" />
             </Link>
             {!user && (
               <Link className="text-link" to="/register">
-                Create free account <ArrowRight size={15} />
+                Create free account <ArrowRight size={15} aria-hidden="true" />
               </Link>
             )}
           </div>
           <div className="hero-note">
-            <BookOpen size={18} />
+            <BookOpen size={18} aria-hidden="true" />
             <span>
               {settings.siteTagline}
               <br />
@@ -54,12 +54,12 @@ export function HomePage() {
           </div>
         </div>
         <div className="hero-art">
-          <div className="orbit" />
+          <div className="orbit" aria-hidden="true" />
           <div className="book-display">
             <Cover />
           </div>
           <div className="art-caption">
-            <Heart size={22} />
+            <Heart size={22} aria-hidden="true" />
             <span>
               A daily companion.
               <br />
@@ -107,11 +107,18 @@ export function HomePage() {
       <PricingSection embedded />
       <section className="author-band">
         <div className="container author-content">
-          <img
-            className="author-profile"
-            src={config.authorPortrait || "/brand/author-profile.png"}
-            alt={settings.authorName}
-          />
+          <picture>
+            <source type="image/webp" srcSet="/brand/author-profile.webp" />
+            <img
+              className="author-profile"
+              src={config.authorPortrait || "/brand/author-profile.png"}
+              alt={settings.authorName}
+              width={600}
+              height={900}
+              loading="lazy"
+              decoding="async"
+            />
+          </picture>
           <div>
             <span className="eyebrow">Meet the author</span>
             <h2>

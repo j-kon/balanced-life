@@ -1,0 +1,19 @@
+User-agent: *
+Allow: /
+Disallow: /api/
+Disallow: /dashboard
+Disallow: /journal
+Disallow: /saved
+Disallow: /notifications
+Disallow: /subscription
+Disallow: /account
+Disallow: /read/
+Disallow: /login
+Disallow: /register
+Disallow: /forgot-password
+Disallow: /reset-password
+Disallow: /unsubscribe
+Disallow: /checkout
+Disallow: /order-printed
+
+Sitemap: https://balanced-life-reader.pages.dev/sitemap.xml

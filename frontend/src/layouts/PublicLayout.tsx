@@ -230,8 +230,11 @@ export function PublicLayout({ children }: { children: ReactNode }) {
 
   return (
     <div className="app-shell public-shell">
+      <a href="#main" className="skip-link">
+        Skip to main content
+      </a>
       <Header />
-      <main id="main" className="app-main">
+      <main id="main" className="app-main" tabIndex={-1}>
         {children}
       </main>
       {showFooter && <Footer />}
