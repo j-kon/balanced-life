@@ -25,7 +25,7 @@ const API_BASE =
   process.env.MONITOR_API_BASE ||
   "https://aoymshvnjqdpdyyisqxy.supabase.co/functions/v1/balanced-life-api/api/v1";
 const ALERT_WEBHOOK_URL = (process.env.ALERT_WEBHOOK_URL || "").trim();
-const MONITOR_WORKER_SECRET = (process.env.MONITOR_WORKER_SECRET || "").trim();
+const OPS_MONITOR_SECRET = (process.env.OPS_MONITOR_SECRET || "").trim();
 const AUTOMATED_BACKUPS_ENABLED =
   process.env.ENABLE_AUTOMATED_PG_BACKUPS === "true";
 const SIMULATE_FAILURE = process.argv.includes("--simulate-failure");
@@ -132,7 +132,8 @@ async function sendAlert(summary) {
     return { delivered: false, reason: "no_webhook_configured" };
   }
   const body = {
-    content: `[Balanced Life Ops Alert] ${summary.failedCount} check(s) failed at ${summary.timestamp}: ${summary.failedNames.join(", ")}`,
+    username: "Balanced Life Ops Monitor",
+    content: `**[Balanced Life Ops Alert]** ${summary.failedCount} check(s) failed at \`${summary.timestamp}\`: \`${summary.failedNames.join(", ")}\`${summary.simulated ? " *(simulated drill)*" : ""}`,
     service: "balanced-life-monitor",
     timestamp: summary.timestamp,
     simulated: summary.simulated,
@@ -234,12 +235,12 @@ async function main() {
       });
     }
 
-    if (MONITOR_WORKER_SECRET) {
+    if (OPS_MONITOR_SECRET) {
       const opsRes = await checkEndpoint(
         "ops_health_endpoint",
         `${API_BASE}/ops/health`,
         (status) => status === 200,
-        { "X-Worker-Secret": MONITOR_WORKER_SECRET },
+        { "X-Monitor-Secret": OPS_MONITOR_SECRET },
       );
       if (!opsRes.ok) {
         checks.push({

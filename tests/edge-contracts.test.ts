@@ -57,10 +57,13 @@ test("Edge Function contracts separate liveness (/health) from DB readiness (/re
   assert.match(apiIndex, /pathname === "\/api\/v1\/ready"/);
   assert.match(apiIndex, /X-Request-Id/);
 
-  // Ops health must require authenticated admin permission or worker secret
+  // Ops health must require authenticated admin permission or dedicated read-only X-Monitor-Secret
   assert.match(adminRoutes, /router\.get\("\/api\/v1\/admin\/ops\/health"/);
   assert.match(adminRoutes, /requireAdminPermission\(ctx,\s*"audit\.read"\)/);
   assert.match(adminRoutes, /router\.get\("\/api\/v1\/ops\/health"/);
+  assert.match(adminRoutes, /x-monitor-secret/);
+  assert.match(adminRoutes, /balanced_life_ops_monitor_secret/);
+  assert.equal(adminRoutes.includes("'balanced_life_worker_secret'"), false);
   // Must query actual public.settings table, never nonexistent public.app_settings
   assert.match(adminRoutes, /FROM public\.settings WHERE key = 'last_verified_backup_at'/);
   assert.equal(adminRoutes.includes("public.app_settings"), false);

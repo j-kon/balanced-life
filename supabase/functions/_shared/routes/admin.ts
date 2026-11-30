@@ -807,21 +807,23 @@ export function registerAdminRoutes(router: EdgeRouter, sql: SqlClient) {
     return collectOpsHealth(ctx);
   });
 
-  // Automated monitor ops endpoint — strictly protected by constant-time X-Worker-Secret.
+  // Automated monitor ops endpoint — strictly protected by dedicated read-only X-Monitor-Secret
+  // (separate from balanced_life_worker_secret so monitoring credentials can never invoke workers).
   router.get("/api/v1/ops/health", async (ctx) => {
-    const supplied = (ctx.req.headers.get("x-worker-secret") || "").trim();
+    const supplied = (ctx.req.headers.get("x-monitor-secret") || "").trim();
     if (!supplied) {
       throw new HttpError(401, "Unauthorized operational health probe.");
     }
     let authorized = Boolean(
-      ctx.config.workerSecret && safeEqualStrings(supplied, ctx.config.workerSecret),
+      ctx.config.opsMonitorSecret &&
+        safeEqualStrings(supplied, ctx.config.opsMonitorSecret),
     );
     if (!authorized) {
       try {
         const [vaultRow] = await sql`
           SELECT decrypted_secret
           FROM vault.decrypted_secrets
-          WHERE name = 'balanced_life_worker_secret'
+          WHERE name = 'balanced_life_ops_monitor_secret'
           ORDER BY created_at DESC
           LIMIT 1
         `;

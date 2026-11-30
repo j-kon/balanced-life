@@ -33,7 +33,7 @@ jobs:
       - name: Run uptime, readiness, scheduler and backup freshness monitor
         env:
           ALERT_WEBHOOK_URL: ${{ secrets.ALERT_WEBHOOK_URL }}
-          MONITOR_WORKER_SECRET: ${{ secrets.MONITOR_WORKER_SECRET }}
+          OPS_MONITOR_SECRET: ${{ secrets.OPS_MONITOR_SECRET }}
           ENABLE_AUTOMATED_PG_BACKUPS: ${{ vars.ENABLE_AUTOMATED_PG_BACKUPS || 'false' }}
         run: |
           if [ "${{ inputs.simulate_failure }}" = "true" ]; then

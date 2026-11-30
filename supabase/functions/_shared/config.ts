@@ -14,6 +14,7 @@ export type EdgeEnvConfig = {
   adminSessionIdleMinutes: number;
   adminSessionMaxHours: number;
   workerSecret: string;
+  opsMonitorSecret: string;
   cloudflareProxySecret: string;
   paystack: {
     configured: boolean;
@@ -152,6 +153,7 @@ export function getEdgeConfig(): EdgeEnvConfig {
     adminSessionIdleMinutes: Math.max(5, Number(env("ADMIN_SESSION_IDLE_MINUTES")) || 30),
     adminSessionMaxHours: Math.max(1, Number(env("ADMIN_SESSION_MAX_HOURS")) || 8),
     workerSecret: env("WORKER_SECRET"),
+    opsMonitorSecret: env("OPS_MONITOR_SECRET"),
     cloudflareProxySecret: env("CLOUDFLARE_PROXY_SECRET"),
     paystack: {
       configured: paystackConfigured,

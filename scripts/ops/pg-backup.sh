@@ -117,9 +117,11 @@ if [[ "$BACKUP_UPLOAD_ENABLED" == "true" ]]; then
 
   aws s3 cp "$ENC_PATH" "s3://${R2_BUCKET}/${REMOTE_KEY}" \
     --endpoint-url "$R2_ENDPOINT" \
+    --storage-class STANDARD \
     --only-show-errors
   aws s3 cp "$SHA_PATH" "s3://${R2_BUCKET}/${REMOTE_SHA_KEY}" \
     --endpoint-url "$R2_ENDPOINT" \
+    --storage-class STANDARD \
     --only-show-errors
 
   # Verify remote persistence and byte-length integrity.
@@ -151,6 +153,25 @@ if [[ "$BACKUP_UPLOAD_ENABLED" == "true" ]]; then
       aws s3 rm "s3://${R2_BUCKET}/${key}" --endpoint-url "$R2_ENDPOINT" --only-show-errors
       REMOTE_PRUNED_COUNT=$((REMOTE_PRUNED_COUNT + 1))
     done
+  fi
+
+  # Cloudflare R2 Free Tier storage safeguard (10 GB free limit -> warn at 7 GB, abort at 8.5 GB).
+  R2_TOTAL_BYTES="$(aws s3api list-objects-v2 \
+    --bucket "$R2_BUCKET" \
+    --prefix "backups/postgres/" \
+    --endpoint-url "$R2_ENDPOINT" \
+    --query 'sum(Contents[].Size) || `0`' \
+    --output text 2>/dev/null || echo "0")"
+  R2_FREE_LIMIT_BYTES=$((10 * 1024 * 1024 * 1024))
+  R2_WARN_BYTES=$((7 * 1024 * 1024 * 1024))
+  R2_CRIT_BYTES=$((85 * R2_FREE_LIMIT_BYTES / 100))
+  if [[ "$R2_TOTAL_BYTES" =~ ^[0-9]+$ ]]; then
+    if [[ "$R2_TOTAL_BYTES" -ge "$R2_CRIT_BYTES" ]]; then
+      echo "ERROR: R2 backup storage reached ${R2_TOTAL_BYTES} bytes (>= 85% of 10 GB free tier). Operator intervention required." >&2
+      exit 1
+    elif [[ "$R2_TOTAL_BYTES" -ge "$R2_WARN_BYTES" ]]; then
+      echo "WARNING: R2 backup storage reached ${R2_TOTAL_BYTES} bytes (>= 70% of 10 GB free tier)." >&2
+    fi
   fi
 fi
 
