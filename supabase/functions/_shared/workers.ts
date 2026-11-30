@@ -1,7 +1,7 @@
-import webpush from "web-push";
 import type { EdgeEnvConfig } from "./config.ts";
 import type { SqlClient } from "./db.ts";
 import { sendViaProvider } from "./email.ts";
+import { dispatchPendingPushNotifications } from "./notifications.ts";
 
 /**
  * Concurrency-safe email worker batch:
@@ -145,130 +145,6 @@ export async function runNotificationWorkerBatch(
   config: EdgeEnvConfig,
   limit = 25,
 ) {
-  const nowIso = new Date().toISOString();
-  const claimed = await sql`SELECT * FROM public.claim_due_notification_events(${limit}, 120)`;
-  let sent = 0;
-  let skipped = 0;
-  let failed = 0;
-
-  if (config.webPush.configured && config.webPush.publicKey && config.webPush.privateKey) {
-    webpush.setVapidDetails(
-      config.webPush.subject,
-      config.webPush.publicKey,
-      config.webPush.privateKey,
-    );
-  }
-
-  for (const ev of claimed) {
-    const subs = await sql`
-      SELECT id, endpoint, p256dh_key, auth_key
-      FROM public.push_subscriptions
-      WHERE user_id = ${Number(ev.user_id)} AND status = 'active'
-    `;
-    if (subs.length === 0 || !config.webPush.configured) {
-      await sql`
-        UPDATE public.notification_events
-        SET push_status = 'skipped',
-            locked_until = NULL,
-            push_sent_at = NULL,
-            last_error = ${subs.length === 0 ? "No active push subscriptions" : "Web Push VAPID is not configured"}
-        WHERE id = ${Number(ev.id)}
-      `;
-      skipped++;
-      continue;
-    }
-
-    const payload = JSON.stringify({
-      title: String(ev.title),
-      body: String(ev.body),
-      url: String(ev.action_url || "/dashboard"),
-      category: String(ev.category),
-      notificationId: Number(ev.id),
-    });
-
-    let deliveredCount = 0;
-    let lastErr = "";
-
-    for (const sub of subs) {
-      try {
-        const res = await webpush.sendNotification(
-          {
-            endpoint: String(sub.endpoint),
-            keys: {
-              p256dh: String(sub.p256dh_key),
-              auth: String(sub.auth_key),
-            },
-          },
-          payload,
-        );
-        const statusCode = Number((res as { statusCode?: number })?.statusCode || 201);
-        await sql`
-          INSERT INTO public.notification_deliveries (
-            notification_event_id, push_subscription_id, status, status_code, error_message, delivered_at
-          ) VALUES (
-            ${Number(ev.id)}, ${Number(sub.id)}, 'sent', ${statusCode}, '', ${nowIso}
-          )
-        `;
-        await sql`
-          UPDATE public.push_subscriptions
-          SET failure_count = 0, last_error = '', last_success_at = ${nowIso}, updated_at = ${nowIso}
-          WHERE id = ${Number(sub.id)}
-        `;
-        deliveredCount++;
-      } catch (err) {
-        const pushErr = err as { statusCode?: number; message?: string };
-        const code = Number(pushErr?.statusCode || 0);
-        const msg = String(pushErr?.message || "Web Push delivery failed").slice(0, 300);
-        lastErr = msg;
-        const expired = code === 404 || code === 410;
-        await sql`
-          INSERT INTO public.notification_deliveries (
-            notification_event_id, push_subscription_id, status, status_code, error_message, delivered_at
-          ) VALUES (
-            ${Number(ev.id)}, ${Number(sub.id)}, ${expired ? "expired" : "failed"}, ${code || null}, ${msg}, ${nowIso}
-          )
-        `;
-        await sql`
-          UPDATE public.push_subscriptions
-          SET status = ${expired ? "expired" : "active"},
-              failure_count = failure_count + 1,
-              last_error = ${msg},
-              updated_at = ${nowIso}
-          WHERE id = ${Number(sub.id)}
-        `;
-      }
-    }
-
-    const attempts = Number(ev.delivery_attempts || 0) + 1;
-    const maxAttempts = Number(ev.max_attempts || 3);
-
-    if (deliveredCount > 0) {
-      await sql`
-        UPDATE public.notification_events
-        SET push_status = 'sent',
-            delivery_attempts = ${attempts},
-            locked_until = NULL,
-            push_sent_at = ${nowIso},
-            last_error = ''
-        WHERE id = ${Number(ev.id)}
-      `;
-      sent++;
-    } else {
-      const exhausted = attempts >= maxAttempts;
-      await sql`
-        UPDATE public.notification_events
-        SET push_status = ${exhausted ? "failed" : "pending"},
-            delivery_attempts = ${attempts},
-            next_attempt_at = ${exhausted ? null : new Date(Date.now() + 5 * 60_000).toISOString()},
-            locked_until = NULL,
-            push_sent_at = NULL,
-            last_error = ${lastErr || "Push delivery failed"}
-        WHERE id = ${Number(ev.id)}
-      `;
-      failed++;
-    }
-  }
-
-  return { claimed: claimed.length, sent, skipped, failed };
+  return await dispatchPendingPushNotifications(sql, config, limit);
 }
 

@@ -18,6 +18,15 @@ import {
   renderEmailTemplate,
 } from "../email.ts";
 import { runEmailWorkerBatch, runNotificationWorkerBatch } from "../workers.ts";
+import {
+  createAndQueueNotificationCampaign,
+  evaluateCampaignRecipients,
+  formatCampaignSummary,
+  runFullNotificationWorkerCycle,
+  searchNotificationReaders,
+  validateAdminNotificationPayload,
+  type ReaderAudienceSegment,
+} from "../notifications.ts";
 
 const entrySchema = z
   .object({
@@ -450,14 +459,10 @@ export function registerAdminExtendedRoutes(router: EdgeRouter, sql: SqlClient) 
   // --- 4. Admin Notification Campaigns & Worker ---
   router.get("/api/v1/admin/notifications/readers", async (ctx) => {
     requireAdminPermission(ctx, "notifications.read");
-    const q = (ctx.query.get("search") || ctx.query.get("q") || "").trim().toLowerCase();
-    const rows = await sql`
-      SELECT id, name, email, status FROM public.users
-      WHERE role = 'reader' ORDER BY id DESC LIMIT 200
-    `;
-    const items = q
-      ? rows.filter((r) => `${r.name} ${r.email}`.toLowerCase().includes(q))
-      : rows;
+    const search = (ctx.query.get("search") || ctx.query.get("q") || "").trim();
+    const segment = (ctx.query.get("segment") || "all").trim() as ReaderAudienceSegment;
+    const limit = Number(ctx.query.get("limit")) || 40;
+    const items = await searchNotificationReaders(sql, { search, segment, limit });
     return { items };
   });
 
@@ -465,74 +470,124 @@ export function registerAdminExtendedRoutes(router: EdgeRouter, sql: SqlClient) 
     requireAdminPermission(ctx, "notifications.read");
     const data = z.object({
       targetType: z.enum(["individual", "all", "segment"]),
+      targetSegment: z.enum(["free", "pending_payment", "scheduled", "active", "expired", "revoked"]).optional(),
       targetUserId: z.coerce.number().int().positive().optional(),
       category: z.enum(["announcement", "account", "system", "subscription"]).default("announcement"),
+      title: z.string().trim().min(2).max(120).default("Preview Notification"),
+      body: z.string().trim().min(4).max(600).default("Preview notification content."),
+      actionUrl: z.string().trim().max(240).default("/dashboard"),
+      scheduledFor: z.string().trim().max(64).nullable().optional(),
     }).parse(ctx.body || {});
-    const users = data.targetType === "individual" && data.targetUserId
-      ? await sql`SELECT u.id, COALESCE(np.announcements_enabled, false) AS announcements_enabled FROM public.users u LEFT JOIN public.notification_preferences np ON np.user_id = u.id WHERE u.id = ${data.targetUserId} AND u.role = 'reader' AND u.status = 'active'`
-      : await sql`SELECT u.id, COALESCE(np.announcements_enabled, false) AS announcements_enabled FROM public.users u LEFT JOIN public.notification_preferences np ON np.user_id = u.id WHERE u.role = 'reader' AND u.status = 'active'`;
-    const eligible = data.category === "announcement" ? users.filter((u) => Boolean(u.announcements_enabled)) : users;
-    return { eligibleCount: eligible.length, skippedOptOutCount: users.length - eligible.length, totalMatched: users.length };
+
+    const sanitized = validateAdminNotificationPayload({
+      category: data.category,
+      title: data.title,
+      body: data.body,
+      actionUrl: data.actionUrl,
+      scheduledFor: data.scheduledFor,
+    });
+    const audience = await evaluateCampaignRecipients(sql, {
+      targetType: data.targetType,
+      targetSegment: data.targetSegment,
+      targetUserId: data.targetUserId,
+      category: sanitized.category,
+    });
+
+    return {
+      totalMatchedReaders: audience.totalMatchedReaders,
+      eligibleCount: audience.eligible.length,
+      skippedOptOutCount: audience.skippedOptOutCount,
+      subscribedPushReadersCount: audience.subscribedPushReadersCount,
+      sampleRecipients: audience.eligible.slice(0, 5).map((r) => ({
+        id: r.userId,
+        name: r.name,
+        accessStatus: r.accessStatus,
+      })),
+      sanitized,
+    };
   });
 
   router.get("/api/v1/admin/notifications/campaigns", async (ctx) => {
     requireAdminPermission(ctx, "notifications.read");
-    const items = await sql`SELECT * FROM public.admin_notification_campaigns ORDER BY id DESC LIMIT 50`;
-    return { items };
+    const page = Math.max(1, Number(ctx.query.get("page")) || 1);
+    const limit = Math.min(Math.max(1, Number(ctx.query.get("limit")) || 20), 50);
+    const offset = (page - 1) * limit;
+
+    const [[countRow], rows] = await Promise.all([
+      sql`SELECT COUNT(*)::int AS total FROM public.admin_notification_campaigns`,
+      sql`
+        SELECT * FROM public.admin_notification_campaigns
+        ORDER BY created_at DESC, id DESC
+        LIMIT ${limit} OFFSET ${offset}
+      `,
+    ]);
+    const total = Number(countRow?.total || 0);
+    const items = await Promise.all(rows.map((r) => formatCampaignSummary(sql, r)));
+    return {
+      items,
+      total,
+      page,
+      totalPages: Math.max(1, Math.ceil(total / limit)),
+    };
   });
 
   router.post("/api/v1/admin/notifications/campaigns", async (ctx) => {
-    const admin = requireAdminPermission(ctx, "notifications.broadcast");
     const data = z.object({
       targetType: z.enum(["individual", "all", "segment"]),
-      targetSegment: z.string().trim().max(40).optional(),
+      targetSegment: z.enum(["free", "pending_payment", "scheduled", "active", "expired", "revoked"]).optional(),
       targetUserId: z.coerce.number().int().positive().optional(),
       category: z.enum(["announcement", "account", "system", "subscription"]).default("announcement"),
       title: z.string().trim().min(2).max(120),
       body: z.string().trim().min(4).max(600),
       actionUrl: z.string().trim().max(240).default("/dashboard"),
       scheduledFor: z.string().trim().max(64).nullable().optional(),
+      confirmed: z.boolean().optional(),
       idempotencyKey: z.string().trim().min(8).max(120).optional(),
     }).parse(ctx.body);
-    const nowIso = new Date().toISOString();
-    if (data.scheduledFor && data.scheduledFor <= nowIso) {
-      throw new HttpError(400, "Scheduled delivery time must be in the future.");
-    }
-    const idempotencyKey = data.idempotencyKey || `nc_${admin.id}_${Date.now()}_${newToken(4)}`;
-    const status = data.scheduledFor ? "scheduled" : "queued";
-    const [campaign] = await sql`
-      INSERT INTO public.admin_notification_campaigns (
-        created_by_admin_id, actor_name, actor_email, target_type, target_segment,
-        target_user_id, category, title, body, action_url, idempotency_key,
-        status, scheduled_for, confirmed_by_admin, created_at, updated_at
-      ) VALUES (
-        ${admin.id}, ${admin.name}, ${admin.email}, ${data.targetType}, ${data.targetSegment || ""},
-        ${data.targetUserId ?? null}, ${data.category}, ${data.title}, ${data.body}, ${data.actionUrl},
-        ${idempotencyKey}, ${status}, ${data.scheduledFor || null}, true, ${nowIso}, ${nowIso}
-      )
-      RETURNING *
-    `;
-    await logAdminAudit(sql, admin, `Created notification campaign #${Number(campaign.id)}`, "notification_campaign", Number(campaign.id));
-    return { campaign };
+
+    const admin =
+      data.targetType === "individual"
+        ? requireAdminPermission(ctx, "notifications.write")
+        : requireAdminPermission(ctx, "notifications.broadcast");
+
+    return await createAndQueueNotificationCampaign(sql, admin, data);
   });
 
   router.post("/api/v1/admin/notifications/campaigns/:id/cancel", async (ctx) => {
     const admin = requireAdminPermission(ctx, "notifications.write");
     const id = z.coerce.number().int().positive().parse(ctx.params.id);
+    const nowIso = new Date().toISOString();
+    const [existing] = await sql`
+      SELECT * FROM public.admin_notification_campaigns WHERE id = ${id} LIMIT 1
+    `;
+    if (!existing) throw new HttpError(404, "Notification campaign not found.");
+    if (!["scheduled", "queued"].includes(String(existing.status))) {
+      throw new HttpError(400, "Only scheduled or queued campaigns that have not started can be cancelled.");
+    }
     const [campaign] = await sql`
       UPDATE public.admin_notification_campaigns
-      SET status = 'cancelled', updated_at = ${new Date().toISOString()}
+      SET status = 'cancelled', updated_at = ${nowIso}
       WHERE id = ${id} AND status IN ('scheduled', 'queued')
       RETURNING *
     `;
-    if (!campaign) throw new HttpError(404, "Cancellable notification campaign not found.");
-    await logAdminAudit(sql, admin, `Cancelled notification campaign #${id}`, "notification_campaign", id);
-    return { campaign };
+    await sql`
+      UPDATE public.admin_notification_campaign_recipients
+      SET status = 'skipped', skip_reason = 'Campaign cancelled by administrator', updated_at = ${nowIso}
+      WHERE campaign_id = ${id} AND status = 'pending'
+    `;
+    await logAdminAudit(
+      sql,
+      admin,
+      `Cancelled notification campaign #${id} ("${String(existing.title)}")`,
+      "notifications_campaign",
+      id,
+    );
+    return { campaign: await formatCampaignSummary(sql, campaign) };
   });
 
   router.post("/api/v1/admin/notifications/run-worker", async (ctx) => {
     requireAdminPermission(ctx, "notifications.write");
-    return await runNotificationWorkerBatch(sql, ctx.config, 25);
+    return await runFullNotificationWorkerCycle(sql, ctx.config, { limit: 25 });
   });
 
   // --- 5. Admin Email Campaigns & Worker ---

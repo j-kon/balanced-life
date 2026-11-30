@@ -4,6 +4,8 @@ import {
   Bell,
   BookOpen,
   CheckCircle2,
+  Download,
+  Laptop,
   MailX,
   Shield,
   Smartphone,
@@ -11,6 +13,12 @@ import {
 import { useApp } from "../../context/AppContext";
 import { api, money } from "../../api";
 import { ErrorBox } from "../../components/Common";
+import {
+  getDeferredInstallPrompt,
+  subscribeInstallPrompt,
+  triggerNativeInstallPrompt,
+} from "../../components/PwaManager";
+import { detectPwaPlatform, isStandaloneDisplayMode } from "../../utils/pwa";
 
 export function PrivacyPage() {
   const { config } = useApp();
@@ -142,31 +150,87 @@ export function TermsPage() {
 }
 
 export function InstallPage() {
-  const { config, user } = useApp();
+  const { config, user, toast } = useApp();
+  const [canInstall, setCanInstall] = useState<boolean>(() =>
+    Boolean(getDeferredInstallPrompt()),
+  );
+  const standalone = isStandaloneDisplayMode();
+  const platform = detectPwaPlatform();
+  const notifPermission =
+    typeof window !== "undefined" && "Notification" in window
+      ? window.Notification.permission
+      : "unsupported";
+
+  useEffect(() => {
+    return subscribeInstallPrompt(() => {
+      setCanInstall(Boolean(getDeferredInstallPrompt()));
+    });
+  }, []);
+
   return (
     <div className="container section narrow install-guide-page">
       <span className="eyebrow">Mobile App &amp; Daily Reminders</span>
-      <h1>Install {config.settings.siteTitle} on Your Phone</h1>
+      <h1>Install {config.settings.siteTitle}</h1>
       <p className="lead">
-        Add {config.settings.siteTitle} to your home screen for one-tap daily
-        reading, 5-step accountability journaling, and daily reminder
-        notifications on Android or iPhone.
+        Add {config.settings.siteTitle} to your home screen or desktop for
+        one-tap daily reading, 5-step accountability journaling, and daily
+        reminder notifications.
       </p>
+
+      {standalone ? (
+        <div className="notice success" style={{ marginBottom: "20px" }}>
+          <CheckCircle2 size={20} />
+          <div>
+            <strong>Installed App Mode Active</strong>
+            <p style={{ margin: "4px 0 0" }}>
+              You are already running {config.settings.siteTitle} as an
+              installed app on this device.
+            </p>
+          </div>
+        </div>
+      ) : canInstall ? (
+        <div className="panel stack" style={{ marginBottom: "20px" }}>
+          <div className="section-title" style={{ margin: 0 }}>
+            <h2>
+              <Download size={20} /> Ready to Install on This Device
+            </h2>
+          </div>
+          <p style={{ margin: 0 }}>
+            Your browser supports direct one-tap installation with no app store
+            download required.
+          </p>
+          <div className="actions">
+            <button
+              type="button"
+              className="button"
+              onClick={async () => {
+                const outcome = await triggerNativeInstallPrompt();
+                if (outcome === "accepted") {
+                  toast("App installation started.");
+                }
+              }}
+            >
+              <Download size={16} /> Install App Now
+            </button>
+          </div>
+        </div>
+      ) : null}
+
       <hr />
       <div className="panel stack">
         <div className="section-title" style={{ margin: 0 }}>
           <h2>
             <Smartphone size={20} /> Android (Chrome or Edge)
           </h2>
+          {platform === "android" && <span className="pill">Your device</span>}
         </div>
         <ol className="stack">
           <li>
-            Open <strong>{config.settings.contactWebsite}</strong> in Chrome or
-            Edge on your Android phone.
+            Open this app in Chrome or Edge on your Android phone.
           </li>
           <li>
-            Tap the install prompt banner when offered, or open the browser
-            menu (<strong>&#8942;</strong>) in the top corner.
+            Tap the <strong>Install</strong> button above when offered, or open
+            the browser menu (<strong>&#8942;</strong>) in the top corner.
           </li>
           <li>
             Tap <strong>Install app</strong> or{" "}
@@ -180,11 +244,12 @@ export function InstallPage() {
           <h2>
             <BookOpen size={20} /> iPhone &amp; iPad (Safari, iOS 16.4+)
           </h2>
+          {platform === "ios" && <span className="pill">Your device</span>}
         </div>
         <ol className="stack">
           <li>
-            Open <strong>{config.settings.contactWebsite}</strong> in Safari
-            (required by Apple for Home Screen installation and push alerts).
+            Open this app in <strong>Safari</strong> (required by Apple for Home
+            Screen installation and Web Push reminders).
           </li>
           <li>
             Tap the <strong>Share</strong> icon in Safari&apos;s toolbar.
@@ -195,9 +260,55 @@ export function InstallPage() {
           </li>
           <li>
             Launch the app directly from the Home Screen icon before enabling
-            push reminders.
+            push reminders in Account settings.
           </li>
         </ol>
+      </div>
+
+      <div className="panel stack" style={{ marginTop: "20px" }}>
+        <div className="section-title" style={{ margin: 0 }}>
+          <h2>
+            <Laptop size={20} /> Desktop (Chrome, Edge or Brave)
+          </h2>
+          {platform === "desktop" && <span className="pill">Your device</span>}
+        </div>
+        <ol className="stack">
+          <li>
+            Click the <strong>Install</strong> icon in the right side of the
+            browser address bar (or use the Install App button above if shown).
+          </li>
+          <li>
+            Confirm installation to launch {config.settings.siteTitle} in its
+            own dedicated desktop window with taskbar/Dock pinning.
+          </li>
+        </ol>
+      </div>
+
+      <div className="panel stack" style={{ marginTop: "20px" }}>
+        <div className="section-title" style={{ margin: 0 }}>
+          <h2>
+            <Bell size={20} /> Notification Permission Guidance
+          </h2>
+          <span className="pill">
+            Status:{" "}
+            {notifPermission === "granted"
+              ? "Allowed"
+              : notifPermission === "denied"
+                ? "Blocked in browser"
+                : notifPermission === "default"
+                  ? "Not yet requested"
+                  : "In-app inbox only"}
+          </span>
+        </div>
+        <p style={{ margin: 0 }}>
+          {notifPermission === "granted"
+            ? "Browser notifications are allowed on this device. Manage your daily reminder time, quiet hours, and subscribed devices in Account settings."
+            : notifPermission === "denied"
+              ? "Notifications are currently blocked by your browser settings. To re-enable them, tap the site lock/settings icon in your address bar, allow Notifications, and return to Account settings."
+              : platform === "ios" && !standalone
+                ? "On iPhone and iPad, install the app to your Home Screen first and open it from the Home Screen icon — Apple only permits Web Push notifications inside installed Home Screen apps."
+                : "Sign in and open Account settings to choose your reminder time, quiet hours, and enable push notifications on this device."}
+        </p>
       </div>
 
       <div className="panel stack" style={{ marginTop: "20px" }}>
@@ -207,12 +318,13 @@ export function InstallPage() {
           </h2>
         </div>
         <p style={{ margin: 0 }}>
-          The installed app caches only public visual assets. Your private
-          Growth Journal entries, paid devotional chapters, and account details
-          stay strictly protected inside authenticated requests over HTTPS.
+          The installed app caches only approved public visual assets. Your
+          private Growth Journal entries, paid devotional chapters, and account
+          details stay strictly protected inside authenticated requests over
+          HTTPS and are never cached in service worker storage.
         </p>
         <div className="actions">
-          <Link className="button" to={user ? "/account" : "/login"}>
+          <Link className="button" to={user ? "/account#notifications" : "/login"}>
             <Bell size={16} />{" "}
             {user ? "Configure reminders in Account" : "Sign in for reminders"}
           </Link>
