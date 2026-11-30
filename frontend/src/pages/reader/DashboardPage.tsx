@@ -18,7 +18,7 @@ import {
   Sparkles,
   Sun,
 } from "lucide-react";
-import { useApp } from "../../context/AppContext";
+import { defaultGuestAccess, useApp } from "../../context/AppContext";
 import { useData } from "../../hooks/useData";
 import {
   DAILY_GROWTH_STEPS,
@@ -253,7 +253,28 @@ function NotificationSummaryPanel({
 
 export function DashboardPage() {
   const { user, config, refresh, toast } = useApp();
-  const { data, error, reload } = useData<DashboardData>("/me/dashboard");
+  const { data: rawData, error, reload } = useData<DashboardData>("/me/dashboard");
+  const data: DashboardData | null = rawData
+    ? {
+        ...rawData,
+        accessStatus: rawData.accessStatus || rawData.access?.status || "free",
+        access: rawData.access
+          ? { ...defaultGuestAccess, ...rawData.access }
+          : defaultGuestAccess,
+        completed: Number(rawData.completed || 0),
+        streakDays: Number(rawData.streakDays || 0),
+        bookmarksCount: Number(rawData.bookmarksCount || 0),
+        journalsCount: Number(rawData.journalsCount || 0),
+        lockedPreviews: Array.isArray(rawData.lockedPreviews)
+          ? rawData.lockedPreviews
+          : [],
+        history: Array.isArray(rawData.history) ? rawData.history : [],
+        notifications: Array.isArray(rawData.notifications)
+          ? rawData.notifications
+          : [],
+        unreadNotificationsCount: Number(rawData.unreadNotificationsCount || 0),
+      }
+    : null;
   const [verifyBusy, setVerifyBusy] = useState(false);
 
   const firstName = user?.name.split(" ")[0] || "Reader";

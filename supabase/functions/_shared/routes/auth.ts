@@ -39,10 +39,20 @@ const loginSchema = z.object({
 export function registerAuthRoutes(router: EdgeRouter, sql: SqlClient) {
   router.get("/api/v1/auth/me", async (ctx) => {
     if (!ctx.user) {
-      return { user: null, access: null };
+      return { user: null, access: null, unreadNotificationsCount: 0 };
     }
-    const access = await getReaderAccessSummary(sql, ctx.user.id);
-    return { user: ctx.user, access };
+    const [access, unreadRows] = await Promise.all([
+      getReaderAccessSummary(sql, ctx.user.id),
+      sql`
+        SELECT COUNT(*)::int AS total FROM public.notification_events
+        WHERE user_id = ${ctx.user.id} AND read_at IS NULL
+      `,
+    ]);
+    return {
+      user: ctx.user,
+      access,
+      unreadNotificationsCount: Number(unreadRows[0]?.total || 0),
+    };
   });
 
   router.post("/api/v1/me/onboarding", async (ctx) => {

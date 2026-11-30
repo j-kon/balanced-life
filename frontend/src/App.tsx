@@ -15,6 +15,7 @@ import {
   useIsStandalonePwa,
 } from "./hooks/useViewport";
 import { ErrorBox, Loading } from "./components/Common";
+import { AppErrorBoundary } from "./components/AppErrorBoundary";
 import { PwaManager } from "./components/PwaManager";
 import { PublicLayout } from "./layouts/PublicLayout";
 import { Protected, ReaderLayout } from "./layouts/ReaderLayout";
@@ -124,7 +125,8 @@ export default function App() {
   }, [message, toastPaused]);
 
   return (
-    <ThemeProvider>
+    <AppErrorBoundary>
+      <ThemeProvider>
       <AppContext.Provider
         value={{
           user,
@@ -446,5 +448,6 @@ export default function App() {
         </div>
       </AppContext.Provider>
     </ThemeProvider>
+    </AppErrorBoundary>
   );
 }

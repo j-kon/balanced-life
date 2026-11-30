@@ -2,7 +2,7 @@ import { z } from "zod";
 import type { SqlClient } from "../db.ts";
 import { EdgeRouter, HttpError } from "../http.ts";
 import { requireUser } from "../auth.ts";
-import { getReaderAccessSummary } from "../access.ts";
+import { computeReadingStreakDays, getReaderAccessSummary } from "../access.ts";
 import { getAppSettings } from "../settings.ts";
 import { newToken } from "../crypto.ts";
 import {
@@ -25,26 +25,181 @@ import {
   validatePushKeys,
 } from "../notifications.ts";
 
+function formatPrintedOrder(row: Record<string, unknown>) {
+  return {
+    id: Number(row.id),
+    orderNumber: String(row.order_number || ""),
+    userId: row.user_id ? Number(row.user_id) : null,
+    fullName: String(row.full_name || ""),
+    email: String(row.email || ""),
+    phone: String(row.phone || ""),
+    deliveryAddress: String(row.delivery_address || ""),
+    city: String(row.city || ""),
+    state: String(row.state || ""),
+    country: String(row.country || "Nigeria"),
+    quantity: Number(row.quantity || 1),
+    unitPriceKobo: Number(row.unit_price_kobo || 0),
+    subtotalKobo: Number(row.subtotal_kobo || 0),
+    deliveryFeeKobo: row.delivery_fee_kobo !== null && row.delivery_fee_kobo !== undefined ? Number(row.delivery_fee_kobo) : null,
+    deliveryFeeStatus: String(row.delivery_fee_status || "pending_quote"),
+    finalTotalKobo: row.final_total_kobo !== null && row.final_total_kobo !== undefined ? Number(row.final_total_kobo) : null,
+    paymentMethod: String(row.payment_method || "paystack"),
+    paymentStatus: String(row.payment_status || "unpaid"),
+    paymentReference: String(row.payment_reference || ""),
+    fulfillmentStatus: String(row.fulfillment_status || "pending"),
+    courierName: String(row.courier_name || ""),
+    trackingReference: String(row.tracking_reference || ""),
+    customerDeliveryNotes: String(row.customer_delivery_notes || ""),
+    createdAt: String(row.created_at || ""),
+    updatedAt: String(row.updated_at || ""),
+  };
+}
+
 export function registerReaderRoutes(router: EdgeRouter, sql: SqlClient) {
   router.get("/api/v1/me/dashboard", async (ctx) => {
     const user = requireUser(ctx);
-    const [access, completedRows, bookmarkRows, journalRows, unreadNotifRows] =
-      await Promise.all([
-        getReaderAccessSummary(sql, user.id),
-        sql`SELECT devotional_id, completed_at FROM public.reading_progress WHERE user_id = ${user.id}`,
-        sql`SELECT devotional_id FROM public.bookmarks WHERE user_id = ${user.id}`,
-        sql`SELECT COUNT(*)::int AS n FROM public.journal_entries WHERE user_id = ${user.id}`,
-        sql`SELECT COUNT(*)::int AS n FROM public.notification_events WHERE user_id = ${user.id} AND read_at IS NULL`,
-      ]);
-    return {
-      user,
+    const now = new Date();
+    const currentDate = now.toISOString().slice(0, 10);
+    const isUpcomingYear = currentDate < "2027-01-01";
+
+    const [
+      settings,
       access,
-      stats: {
-        completedCount: completedRows.length,
-        bookmarksCount: bookmarkRows.length,
-        journalCount: Number(journalRows[0]?.n || 0),
-        unreadNotifications: Number(unreadNotifRows[0]?.n || 0),
-      },
+      notificationPreferences,
+      publishedRows,
+      completedRows,
+      bookmarkRows,
+      journalCountRow,
+      notificationRows,
+      unreadNotifRow,
+      printedOrderRows,
+    ] = await Promise.all([
+      getAppSettings(sql),
+      getReaderAccessSummary(sql, user.id, now),
+      getOrCreateNotificationPreferences(sql, user.id),
+      sql`
+        SELECT id, date, title, theme, sample, published
+        FROM public.devotionals
+        WHERE published = true
+        ORDER BY date ASC
+      `,
+      sql`
+        SELECT devotional_id, completed_at
+        FROM public.reading_progress
+        WHERE user_id = ${user.id}
+        ORDER BY completed_at DESC
+      `,
+      sql`SELECT devotional_id FROM public.bookmarks WHERE user_id = ${user.id}`,
+      sql`SELECT COUNT(*)::int AS total FROM public.journal_entries WHERE user_id = ${user.id}`,
+      sql`
+        SELECT * FROM public.notification_events
+        WHERE user_id = ${user.id}
+        ORDER BY created_at DESC, id DESC
+        LIMIT 15
+      `,
+      sql`
+        SELECT COUNT(*)::int AS total FROM public.notification_events
+        WHERE user_id = ${user.id} AND read_at IS NULL
+      `,
+      sql`
+        SELECT * FROM public.printed_orders
+        WHERE user_id = ${user.id}
+        ORDER BY id DESC
+        LIMIT 25
+      `,
+    ]);
+
+    const streakDays = await computeReadingStreakDays(
+      sql,
+      user.id,
+      notificationPreferences.timezone,
+      now,
+    );
+
+    const canReadPremium = access.hasAccess;
+    const completedSet = new Set(completedRows.map((r) => Number(r.devotional_id)));
+    const savedSet = new Set(bookmarkRows.map((r) => Number(r.devotional_id)));
+
+    const entries = publishedRows.map((e) => {
+      const id = Number(e.id);
+      const isSample = Boolean(e.sample);
+      return {
+        id,
+        date: String(e.date),
+        title: String(e.title || ""),
+        theme: String(e.theme || ""),
+        sample: isSample,
+        published: Boolean(e.published),
+        completed: completedSet.has(id),
+        saved: savedSet.has(id),
+        locked: !isSample && !canReadPremium,
+      };
+    });
+
+    const accessibleEntries = entries.filter((e) => e.sample || canReadPremium);
+    const freeSample = entries.find((e) => e.sample) || null;
+    const todayEntry = entries.find((e) => e.date === currentDate) || null;
+    const todayEntryUnavailable =
+      !isUpcomingYear && (!todayEntry || (!todayEntry.sample && !canReadPremium));
+
+    const featured = canReadPremium
+      ? todayEntry ||
+        accessibleEntries.find((e) => !e.completed) ||
+        accessibleEntries[0] ||
+        null
+      : freeSample;
+
+    const continueReading = canReadPremium
+      ? accessibleEntries.find((e) => !e.completed) ||
+        accessibleEntries[0] ||
+        null
+      : freeSample;
+
+    const lockedPreviews = !canReadPremium
+      ? entries.filter((e) => !e.sample).slice(0, 6)
+      : [];
+
+    const entryById = new Map(entries.map((e) => [e.id, e]));
+    const history = completedRows
+      .slice(0, 8)
+      .map((p) => {
+        const entry = entryById.get(Number(p.devotional_id));
+        return entry ? { ...entry, completedAt: String(p.completed_at) } : null;
+      })
+      .filter(Boolean);
+
+    const notifications = notificationRows.map(formatNotificationEvent);
+    const unreadNotificationsCount = Number(unreadNotifRow[0]?.total || 0);
+    const printedOrders = printedOrderRows.map(formatPrintedOrder);
+    const hasDigitalEditionAccess = access.source === "digital_edition" && access.hasAccess;
+    const hasSubscriptionAccess = access.source === "subscription" && access.hasAccess;
+
+    return {
+      currentDate,
+      isUpcomingYear,
+      accessStatus: access.status,
+      access,
+      onboardingCompleted: Boolean(user.onboardingCompletedAt),
+      hasAccess: canReadPremium,
+      hasSubscriptionAccess,
+      hasDigitalEditionAccess,
+      digitalEntitlement: access.entitlement,
+      completed: completedRows.length,
+      streakDays,
+      bookmarksCount: bookmarkRows.length,
+      journalsCount: Number(journalCountRow[0]?.total || 0),
+      freeSample,
+      todayEntryUnavailable,
+      lockedPreviews,
+      featured,
+      continueReading,
+      history,
+      subscription: access.subscription,
+      printedOrders,
+      notifications,
+      unreadNotificationsCount,
+      notificationPreferences,
+      renewalReminderDays: settings.renewalReminderDays,
     };
   });
 
@@ -52,10 +207,11 @@ export function registerReaderRoutes(router: EdgeRouter, sql: SqlClient) {
     const user = requireUser(ctx);
     const orders = await sql`
       SELECT * FROM public.printed_orders
-      WHERE user_id = ${user.id} OR email = ${user.email}
+      WHERE user_id = ${user.id}
       ORDER BY id DESC
+      LIMIT 50
     `;
-    return { items: orders };
+    return orders.map(formatPrintedOrder);
   });
 
   router.get("/api/v1/me/progress", async (ctx) => {
@@ -242,15 +398,41 @@ export function registerReaderRoutes(router: EdgeRouter, sql: SqlClient) {
 
   router.get("/api/v1/me/subscription", async (ctx) => {
     const user = requireUser(ctx);
-    const [access, subRows, paymentRows] = await Promise.all([
+    const [access, paymentRows, printedOrderRows] = await Promise.all([
       getReaderAccessSummary(sql, user.id),
-      sql`SELECT * FROM public.subscriptions WHERE user_id = ${user.id} ORDER BY id DESC LIMIT 1`,
-      sql`SELECT * FROM public.payments WHERE user_id = ${user.id} ORDER BY id DESC LIMIT 20`,
+      sql`
+        SELECT p.*, sp.name AS plan_name
+        FROM public.payments p
+        LEFT JOIN public.subscription_plans sp ON sp.id = p.plan_id
+        WHERE p.user_id = ${user.id}
+        ORDER BY p.id DESC LIMIT 20
+      `,
+      sql`
+        SELECT * FROM public.printed_orders
+        WHERE user_id = ${user.id}
+        ORDER BY id DESC LIMIT 25
+      `,
     ]);
+    const payments = paymentRows.map((p) => ({
+      id: Number(p.id),
+      userId: Number(p.user_id),
+      subscriptionId: p.subscription_id ? Number(p.subscription_id) : null,
+      planId: Number(p.plan_id || 0),
+      planName: String(p.plan_name || "Membership"),
+      amountKobo: Number(p.amount_kobo || 0),
+      currency: String(p.currency || "NGN"),
+      reference: String(p.reference || ""),
+      provider: "paystack" as const,
+      status: String(p.status || "pending"),
+      renewalMode: String(p.renewal_mode || "manual"),
+      verifiedAt: p.verified_at ? String(p.verified_at) : null,
+      createdAt: String(p.created_at || ""),
+    }));
     return {
       access,
-      subscription: subRows[0] || null,
-      payments: paymentRows,
+      subscription: access.subscription,
+      payments,
+      printedOrders: printedOrderRows.map(formatPrintedOrder),
       autoRenewalSupported: false,
     };
   });
