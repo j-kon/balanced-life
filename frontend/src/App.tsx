@@ -1,7 +1,7 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { Link, Navigate, Route, Routes, useLocation } from "react-router-dom";
 import { CheckCircle2, ChevronRight, X } from "lucide-react";
-import { api } from "./api";
+import { api, setApiSessionScope } from "./api";
 import type { AppConfig, ReaderAccessSummary, User } from "./types";
 import {
   AppContext,
@@ -101,6 +101,7 @@ export default function App() {
       access?: ReaderAccessSummary;
       unreadNotificationsCount?: number;
     }>("/auth/me");
+    setApiSessionScope(u.user ? `user:${u.user.id}` : "guest");
     setUser(u.user);
     setAccess(u.access || defaultGuestAccess);
     setUnreadNotificationsCount(u.unreadNotificationsCount || 0);

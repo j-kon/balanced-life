@@ -1,44 +1,70 @@
-import { useEffect, useRef, useState } from "react";
-import { api } from "../api";
+import { useEffect, useState } from "react";
+import {
+  api,
+  getApiSessionEpoch,
+  isStaleSessionError,
+  setApiSessionScope,
+} from "../api";
 import { useAdminAuth } from "../context/AdminAuthContext";
 
 /**
  * Fetches JSON from the Admin API while preserving rendered data during
  * `reload()` calls for the same authenticated admin and path so tables,
- * modals, and scroll position stay stable. Automatically clears state when
- * the path or authenticated admin (`admin.id`) changes or when a request
- * fails so stale data is never exposed across admin accounts or after logout.
+ * modals, and scroll position stay stable.
+ *
+ * Rendered `data` and `error` are synchronously gated by `scopeKey`
+ * (`${accountKey}:${path}`), ensuring data belonging to a previous admin
+ * account can NEVER render — even temporarily before `useEffect` executes.
  */
 export function useData<T>(path: string) {
   const { admin } = useAdminAuth();
-  const scopeKey = `${admin?.id ?? "guest"}:${path}`;
-  const [data, setData] = useState<T | null>(null);
-  const [error, setError] = useState("");
+  const accountKey = admin ? `admin:${admin.id}` : "guest";
+  const scopeKey = `${accountKey}:${path}`;
+
+  const [entry, setEntry] = useState<{ scopeKey: string; data: T } | null>(
+    null,
+  );
+  const [errorState, setErrorState] = useState<{
+    scopeKey: string;
+    message: string;
+  } | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [version, setVersion] = useState(0);
-  const lastScopeRef = useRef<string>(scopeKey);
+
+  const data = entry && entry.scopeKey === scopeKey ? entry.data : null;
+  const error =
+    errorState && errorState.scopeKey === scopeKey ? errorState.message : "";
 
   useEffect(() => {
     let live = true;
-    const scopeChanged = lastScopeRef.current !== scopeKey;
-    lastScopeRef.current = scopeKey;
+    const requestScopeKey = scopeKey;
+    const requestEpoch = setApiSessionScope(accountKey);
 
-    setError("");
-    if (scopeChanged) {
-      setData(null);
-    } else {
-      setRefreshing(true);
-    }
+    setErrorState((prev) =>
+      prev && prev.scopeKey === requestScopeKey ? null : prev,
+    );
+    setRefreshing(true);
 
     api<T>(path)
       .then((d) => {
-        if (live) setData(d);
+        if (!live || getApiSessionEpoch() !== requestEpoch) return;
+        setEntry({ scopeKey: requestScopeKey, data: d });
       })
       .catch((e) => {
-        if (live) {
-          setData(null);
-          setError((e as Error).message);
+        if (
+          !live ||
+          getApiSessionEpoch() !== requestEpoch ||
+          isStaleSessionError(e)
+        ) {
+          return;
         }
+        setEntry((prev) =>
+          prev && prev.scopeKey === requestScopeKey ? null : prev,
+        );
+        setErrorState({
+          scopeKey: requestScopeKey,
+          message: (e as Error).message,
+        });
       })
       .finally(() => {
         if (live) setRefreshing(false);
@@ -47,7 +73,7 @@ export function useData<T>(path: string) {
     return () => {
       live = false;
     };
-  }, [path, scopeKey, version]);
+  }, [accountKey, path, scopeKey, version]);
 
   return {
     data,

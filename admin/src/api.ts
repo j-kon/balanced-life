@@ -16,10 +16,68 @@ export const dateLabel = (date: string) =>
 export const monthName = (month: number) =>
   new Date(2027, month - 1, 1).toLocaleString("en-GB", { month: "long" });
 
-export async function api<T = any>(
+const ADMIN_AUTH_MUTATION_PATHS = new Set([
+  "/admin/auth/login",
+  "/admin/auth/logout",
+  "/admin/auth/mfa/confirm",
+  "/admin/auth/mfa/verify",
+  "/admin/auth/reset-password",
+]);
+
+let activeAdminSessionScope = "guest";
+let adminSessionEpoch = 0;
+
+const inflightAdminGets = new Map<
+  string,
+  { promise: Promise<unknown>; controller: AbortController; epoch: number }
+>();
+
+export class StaleSessionRequestError extends Error {
+  readonly isStaleSession = true;
+  constructor() {
+    super("Request cancelled because the authenticated admin session changed.");
+    this.name = "StaleSessionRequestError";
+  }
+}
+
+export function isStaleSessionError(err: unknown): boolean {
+  return (
+    err instanceof StaleSessionRequestError ||
+    (typeof err === "object" &&
+      err !== null &&
+      "name" in err &&
+      (err as { name?: string }).name === "AbortError")
+  );
+}
+
+export function invalidatePendingApiRequests(nextScope?: string): number {
+  if (nextScope !== undefined) {
+    activeAdminSessionScope = nextScope;
+  }
+  adminSessionEpoch += 1;
+  for (const [key, entry] of inflightAdminGets.entries()) {
+    entry.controller.abort();
+    inflightAdminGets.delete(key);
+  }
+  return adminSessionEpoch;
+}
+
+export function setApiSessionScope(nextScope: string): number {
+  if (nextScope !== activeAdminSessionScope) {
+    return invalidatePendingApiRequests(nextScope);
+  }
+  return adminSessionEpoch;
+}
+
+export function getApiSessionEpoch(): number {
+  return adminSessionEpoch;
+}
+
+async function executeAdminRequest<T>(
   path: string,
-  body?: unknown,
-  method = body === undefined ? "GET" : "POST",
+  body: unknown,
+  method: string,
+  signal?: AbortSignal,
 ): Promise<T> {
   const isMutation = !["GET", "HEAD", "OPTIONS"].includes(method.toUpperCase());
   const headers: Record<string, string> = {};
@@ -35,6 +93,7 @@ export async function api<T = any>(
     credentials: "same-origin",
     headers,
     body: body === undefined ? undefined : JSON.stringify(body),
+    signal,
   });
   const rawText = await res.text();
   let data: any = null;
@@ -54,5 +113,65 @@ export async function api<T = any>(
     throw new Error(errorMsg);
   }
   return data as T;
+}
+
+export async function api<T = any>(
+  path: string,
+  body?: unknown,
+  method = body === undefined ? "GET" : "POST",
+): Promise<T> {
+  const normalizedMethod = method.toUpperCase();
+  const cleanPath = path.split("?")[0] || path;
+
+  if (normalizedMethod === "GET" && body === undefined) {
+    const requestEpoch = adminSessionEpoch;
+    const dedupKey = `${requestEpoch}:${activeAdminSessionScope}:${path}`;
+    const existing = inflightAdminGets.get(dedupKey);
+    if (existing && existing.epoch === adminSessionEpoch) {
+      const result = (await existing.promise) as T;
+      if (existing.epoch !== adminSessionEpoch) {
+        throw new StaleSessionRequestError();
+      }
+      return result;
+    }
+
+    const controller = new AbortController();
+    const requestPromise = executeAdminRequest<T>(
+      path,
+      body,
+      normalizedMethod,
+      controller.signal,
+    ).then((result) => {
+      if (requestEpoch !== adminSessionEpoch) {
+        throw new StaleSessionRequestError();
+      }
+      return result;
+    });
+
+    inflightAdminGets.set(dedupKey, {
+      promise: requestPromise,
+      controller,
+      epoch: requestEpoch,
+    });
+    try {
+      return await requestPromise;
+    } finally {
+      if (inflightAdminGets.get(dedupKey)?.promise === requestPromise) {
+        inflightAdminGets.delete(dedupKey);
+      }
+    }
+  }
+
+  const isAuthTransition = ADMIN_AUTH_MUTATION_PATHS.has(cleanPath);
+  if (isAuthTransition) {
+    invalidatePendingApiRequests("guest");
+  }
+  try {
+    return await executeAdminRequest<T>(path, body, normalizedMethod);
+  } finally {
+    if (isAuthTransition) {
+      invalidatePendingApiRequests();
+    }
+  }
 }
 

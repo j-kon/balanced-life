@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { Navigate, Route, Routes, useNavigate } from "react-router-dom";
 import { CheckCircle2, X } from "lucide-react";
-import { api } from "./api";
+import { api, invalidatePendingApiRequests, setApiSessionScope } from "./api";
 import {
   AdminAuthContext,
   useAdminAuth,
@@ -272,6 +272,7 @@ export default function App() {
   const refresh = useCallback(async () => {
     try {
       const me = await api<AdminAuthMeResponse>("/admin/auth/me");
+      setApiSessionScope(me.admin ? `admin:${me.admin.id}` : "guest");
       setAuthState(me);
       setBootError("");
       return me;
@@ -282,11 +283,13 @@ export default function App() {
   }, []);
 
   const logout = useCallback(async () => {
+    invalidatePendingApiRequests("guest");
     try {
       await api("/admin/auth/logout", {});
     } catch {
       // Clear local state regardless
     } finally {
+      invalidatePendingApiRequests("guest");
       setAuthState((prev) => ({
         admin: null,
         mfaEnrollmentRequired: false,
