@@ -134,7 +134,7 @@ export async function evaluateScheduledEmailReminders(
       idempotencyKey: `email:daily:${userId}:${localDate}`,
     });
 
-    if (enq.enqueued) {
+    if (enq) {
       dailyEnqueued++;
     }
     await sql`
@@ -199,7 +199,7 @@ export async function evaluateScheduledEmailReminders(
       idempotencyKey: `email:expiry:${userId}:${marker}`,
     });
 
-    if (enq.enqueued) {
+    if (enq) {
       expiryEnqueued++;
     }
     await sql`

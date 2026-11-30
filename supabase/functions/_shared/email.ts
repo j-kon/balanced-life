@@ -659,6 +659,15 @@ export function createUnsubscribeToken(
   return `${payload}:${sig}`;
 }
 
+export function buildUnsubscribeUrl(
+  config: EdgeEnvConfig,
+  userId: number,
+  scope = "all_optional",
+): string {
+  const token = createUnsubscribeToken(config, userId, scope);
+  return `${config.appOrigin}/unsubscribe?token=${encodeURIComponent(token)}`;
+}
+
 export function verifyUnsubscribeToken(
   config: EdgeEnvConfig,
   token: string,
