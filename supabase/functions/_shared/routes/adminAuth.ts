@@ -23,7 +23,12 @@ import {
   requireAdminSessionPendingOk,
   toPublicAdmin,
 } from "../auth.ts";
-import { requestPasswordResetCode, verifyPasswordResetCode } from "../email.ts";
+import {
+  enqueueEmail,
+  renderEmailTemplate,
+  requestPasswordResetCode,
+  verifyPasswordResetCode,
+} from "../email.ts";
 
 export function registerAdminAuthRoutes(router: EdgeRouter, sql: SqlClient) {
   router.get("/api/v1/admin/auth/me", async (ctx) => {
@@ -277,6 +282,7 @@ export function registerAdminAuthRoutes(router: EdgeRouter, sql: SqlClient) {
       actorType: "admin",
       email,
       ip: ctx.ip,
+      requestId: ctx.requestId,
     });
   });
 
@@ -307,12 +313,13 @@ export function registerAdminAuthRoutes(router: EdgeRouter, sql: SqlClient) {
     const nowIso = new Date().toISOString();
     const newHash = await hashPassword(data.password);
 
-    await sql.begin(async (tx) => {
+    const updatedAdmin = await sql.begin(async (tx) => {
       const rows = await tx`
         SELECT * FROM public.password_reset_codes
         WHERE actor_type = 'admin'
           AND email = ${data.email}
           AND status = 'verified'
+          AND used_at IS NULL
           AND proof_token_hash = ${tokenHash(data.resetProofToken)}
         ORDER BY id DESC LIMIT 1 FOR UPDATE
       `;
@@ -320,10 +327,11 @@ export function registerAdminAuthRoutes(router: EdgeRouter, sql: SqlClient) {
       if (!row || !row.admin_id || String(row.expires_at) <= nowIso) {
         throw new HttpError(400, "Admin reset verification has expired.");
       }
-      await tx`
+      const [a] = await tx`
         UPDATE public.admin_users
         SET password_hash = ${newHash}, failed_login_attempts = 0, locked_until = NULL, updated_at = ${nowIso}
         WHERE id = ${Number(row.admin_id)}
+        RETURNING id, name, email
       `;
       // Revoke ALL admin sessions; MFA remains mandatory on next login!
       await tx`DELETE FROM public.admin_sessions WHERE admin_id = ${Number(row.admin_id)}`;
@@ -332,7 +340,32 @@ export function registerAdminAuthRoutes(router: EdgeRouter, sql: SqlClient) {
         SET status = 'used', used_at = ${nowIso}
         WHERE id = ${Number(row.id)}
       `;
+      return { admin: a, resetId: Number(row.id) };
     });
+
+    if (updatedAdmin.admin) {
+      const rendered = renderEmailTemplate(
+        "password_changed",
+        {
+          name: String(updatedAdmin.admin.name || "Administrator"),
+          changedAt: nowIso,
+          accountType: "Administrator Account (MFA Required)",
+          actionUrl: `${ctx.config.adminOrigin}/login`,
+        },
+        ctx.config.adminOrigin,
+      );
+      await enqueueEmail(sql, {
+        adminId: Number(updatedAdmin.admin.id),
+        recipientEmail: String(updatedAdmin.admin.email),
+        recipientName: String(updatedAdmin.admin.name || ""),
+        templateKey: "password_changed",
+        channelKind: "transactional",
+        subject: rendered.subject,
+        htmlBody: rendered.html,
+        textBody: rendered.text,
+        idempotencyKey: `password-changed:admin-reset:${updatedAdmin.resetId}`,
+      });
+    }
 
     clearAdminCookie(ctx);
     return {
@@ -355,11 +388,33 @@ export function registerAdminAuthRoutes(router: EdgeRouter, sql: SqlClient) {
       throw new HttpError(400, "Current password is incorrect.");
     }
     const newHash = await hashPassword(data.newPassword);
+    const nowIso = new Date().toISOString();
     await sql`
       UPDATE public.admin_users
-      SET password_hash = ${newHash}, updated_at = ${new Date().toISOString()}
+      SET password_hash = ${newHash}, updated_at = ${nowIso}
       WHERE id = ${admin.id}
     `;
+    const rendered = renderEmailTemplate(
+      "password_changed",
+      {
+        name: admin.name,
+        changedAt: nowIso,
+        accountType: "Administrator Account (MFA Active)",
+        actionUrl: `${ctx.config.adminOrigin}/security`,
+      },
+      ctx.config.adminOrigin,
+    );
+    await enqueueEmail(sql, {
+      adminId: admin.id,
+      recipientEmail: admin.email,
+      recipientName: admin.name,
+      templateKey: "password_changed",
+      channelKind: "transactional",
+      subject: rendered.subject,
+      htmlBody: rendered.html,
+      textBody: rendered.text,
+      idempotencyKey: `password-changed:admin:${admin.id}:${nowIso}`,
+    });
     await logAdminAudit(sql, admin, "Changed administrator password", "admin_user", admin.id);
     return { ok: true };
   });

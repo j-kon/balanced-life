@@ -3,6 +3,7 @@ import type { SqlClient } from "./db.ts";
 import { hmacHex, safeEqualStrings } from "./crypto.ts";
 import { HttpError } from "./http.ts";
 import { addCalendarMonths, computeEntitlementWindow } from "./access.ts";
+import { enqueueEmail, renderEmailTemplate } from "./email.ts";
 
 export type PaystackInitResult = {
   reference: string;
@@ -198,7 +199,9 @@ export async function settleDigitalPurchaseTransactionally(
     let expiresAt: string;
     let entitlement;
 
-    if (currentEnt && String(currentEnt.expires_at) > nowIso) {
+    const isRenewal = Boolean(currentEnt && String(currentEnt.expires_at) > nowIso);
+
+    if (isRenewal) {
       startsAt = String(currentEnt.starts_at);
       expiresAt = addCalendarMonths(
         new Date(String(currentEnt.expires_at)),
@@ -245,7 +248,37 @@ export async function settleDigitalPurchaseTransactionally(
       RETURNING *
     `;
 
-    return { replayed: false, purchase: updatedPurchase, entitlement };
+    return { replayed: false, purchase: updatedPurchase, entitlement, isRenewal };
+  }).then(async (settled) => {
+    if (!settled.replayed && settled.entitlement && settled.purchase?.status === "succeeded") {
+      const userId = Number(settled.purchase.user_id);
+      const [user] = await sql`SELECT id, name, email FROM public.users WHERE id = ${userId} LIMIT 1`;
+      if (user?.email) {
+        const templateKey = settled.isRenewal ? "online_access_renewed" : "online_access_confirmed";
+        const rendered = renderEmailTemplate(templateKey, {
+          name: String(user.name || "Reader"),
+          expiresAt: String(settled.entitlement.expires_at || "").slice(0, 10),
+          reference: String(settled.purchase.reference || reference),
+          amount: `₦${Math.round(Number(settled.purchase.amount_kobo || 0) / 100).toLocaleString("en-NG")}`,
+        });
+        await enqueueEmail(sql, {
+          userId,
+          recipientEmail: String(user.email),
+          recipientName: String(user.name || ""),
+          templateKey,
+          channelKind: "transactional",
+          subject: rendered.subject,
+          htmlBody: rendered.html,
+          textBody: rendered.text,
+          idempotencyKey: `digital-settled:${Number(settled.purchase.id)}:${templateKey}`,
+        });
+      }
+    }
+    return {
+      replayed: settled.replayed,
+      purchase: settled.purchase,
+      entitlement: settled.entitlement,
+    };
   });
 }
 
@@ -306,6 +339,27 @@ export async function settlePrintedOrderTransactionally(
     await tx`SELECT public.deduct_printed_book_stock_if_available(${Number(order.id)})`;
 
     return { replayed: false, order: updatedOrder };
+  }).then(async (settled) => {
+    if (!settled.replayed && settled.order?.payment_status === "paid" && settled.order?.email) {
+      const rendered = renderEmailTemplate("printed_payment_confirmed", {
+        name: String(settled.order.full_name || "Reader"),
+        orderNumber: String(settled.order.order_number || ""),
+        amount: `₦${Math.round(Number(settled.order.final_total_kobo ?? settled.order.subtotal_kobo ?? 0) / 100).toLocaleString("en-NG")}`,
+        paymentMethod: "Paystack",
+      });
+      await enqueueEmail(sql, {
+        userId: settled.order.user_id ? Number(settled.order.user_id) : null,
+        recipientEmail: String(settled.order.email),
+        recipientName: String(settled.order.full_name || ""),
+        templateKey: "printed_payment_confirmed",
+        channelKind: "transactional",
+        subject: rendered.subject,
+        htmlBody: rendered.html,
+        textBody: rendered.text,
+        idempotencyKey: `printed-payment-confirmed:${Number(settled.order.id)}`,
+      });
+    }
+    return settled;
   });
 }
 

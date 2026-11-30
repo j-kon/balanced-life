@@ -17,7 +17,11 @@ import {
   getEmailQuotaSnapshot,
   renderEmailTemplate,
 } from "../email.ts";
-import { runEmailWorkerBatch, runNotificationWorkerBatch } from "../workers.ts";
+import {
+  neutralizeHistoricalPendingEmails,
+  runEmailWorkerBatch,
+  runNotificationWorkerBatch,
+} from "../workers.ts";
 import {
   createAndQueueNotificationCampaign,
   evaluateCampaignRecipients,
@@ -353,7 +357,7 @@ export function registerAdminExtendedRoutes(router: EdgeRouter, sql: SqlClient) 
     }).parse(ctx.body || {});
     const nowIso = new Date().toISOString();
 
-    const updated = await sql.begin(async (tx) => {
+    const result = await sql.begin(async (tx) => {
       const [existing] = await tx`SELECT * FROM public.printed_orders WHERE id = ${id} FOR UPDATE`;
       if (!existing) throw new HttpError(404, "Printed order not found.");
 
@@ -399,8 +403,111 @@ export function registerAdminExtendedRoutes(router: EdgeRouter, sql: SqlClient) 
       if (nextPayment === "paid") {
         await tx`SELECT public.deduct_printed_book_stock_if_available(${id})`;
       }
-      return row;
+      return { existing, updated: row };
     });
+
+    const { existing, updated } = result;
+    const fmtNgn = (kobo: unknown) => `₦${Math.round(Number(kobo || 0) / 100).toLocaleString("en-NG")}`;
+    const orderUrl = `${ctx.config.appOrigin}/order-printed?order=${encodeURIComponent(String(updated.order_number))}`;
+
+    if (String(existing.delivery_quote_status) === "pending_quote" && String(updated.delivery_quote_status) === "quoted") {
+      const rendered = renderEmailTemplate(
+        "delivery_quotation_ready",
+        {
+          name: String(updated.full_name || "Reader"),
+          orderNumber: String(updated.order_number),
+          subtotal: fmtNgn(updated.subtotal_kobo),
+          deliveryFee: fmtNgn(updated.delivery_fee_kobo),
+          finalTotal: fmtNgn(updated.final_total_kobo),
+          actionUrl: orderUrl,
+        },
+        ctx.config.appOrigin,
+      );
+      await enqueueEmail(sql, {
+        userId: updated.user_id ? Number(updated.user_id) : null,
+        recipientEmail: String(updated.email),
+        recipientName: String(updated.full_name || ""),
+        templateKey: "delivery_quotation_ready",
+        channelKind: "transactional",
+        subject: rendered.subject,
+        htmlBody: rendered.html,
+        textBody: rendered.text,
+        idempotencyKey: `printed-quote-ready:${id}:${String(updated.final_total_kobo)}`,
+      });
+    }
+
+    if (String(existing.payment_status) !== "paid" && String(updated.payment_status) === "paid") {
+      const rendered = renderEmailTemplate(
+        "printed_payment_confirmed",
+        {
+          name: String(updated.full_name || "Reader"),
+          orderNumber: String(updated.order_number),
+          amount: fmtNgn(updated.final_total_kobo ?? updated.subtotal_kobo),
+          paymentMethod: String(updated.payment_method || "Verified"),
+          actionUrl: orderUrl,
+        },
+        ctx.config.appOrigin,
+      );
+      await enqueueEmail(sql, {
+        userId: updated.user_id ? Number(updated.user_id) : null,
+        recipientEmail: String(updated.email),
+        recipientName: String(updated.full_name || ""),
+        templateKey: "printed_payment_confirmed",
+        channelKind: "transactional",
+        subject: rendered.subject,
+        htmlBody: rendered.html,
+        textBody: rendered.text,
+        idempotencyKey: `printed-payment-confirmed:${id}`,
+      });
+    }
+
+    if (String(existing.fulfillment_status) !== "shipped" && String(updated.fulfillment_status) === "shipped") {
+      const rendered = renderEmailTemplate(
+        "order_dispatched",
+        {
+          name: String(updated.full_name || "Reader"),
+          orderNumber: String(updated.order_number),
+          courierName: String(updated.courier_name || "Assigned Courier"),
+          trackingReference: String(updated.tracking_reference || "Pending carrier scan"),
+          actionUrl: orderUrl,
+        },
+        ctx.config.appOrigin,
+      );
+      await enqueueEmail(sql, {
+        userId: updated.user_id ? Number(updated.user_id) : null,
+        recipientEmail: String(updated.email),
+        recipientName: String(updated.full_name || ""),
+        templateKey: "order_dispatched",
+        channelKind: "transactional",
+        subject: rendered.subject,
+        htmlBody: rendered.html,
+        textBody: rendered.text,
+        idempotencyKey: `printed-dispatched:${id}`,
+      });
+    }
+
+    if (String(existing.fulfillment_status) !== "delivered" && String(updated.fulfillment_status) === "delivered") {
+      const rendered = renderEmailTemplate(
+        "order_delivered",
+        {
+          name: String(updated.full_name || "Reader"),
+          orderNumber: String(updated.order_number),
+          actionUrl: orderUrl,
+        },
+        ctx.config.appOrigin,
+      );
+      await enqueueEmail(sql, {
+        userId: updated.user_id ? Number(updated.user_id) : null,
+        recipientEmail: String(updated.email),
+        recipientName: String(updated.full_name || ""),
+        templateKey: "order_delivered",
+        channelKind: "transactional",
+        subject: rendered.subject,
+        htmlBody: rendered.html,
+        textBody: rendered.text,
+        idempotencyKey: `printed-delivered:${id}`,
+      });
+    }
 
     await logAdminAudit(sql, admin, `Updated printed order #${id}`, "printed_order", id);
     return { order: formatAdminPrintedOrder(updated) };
@@ -786,7 +893,10 @@ export function registerAdminExtendedRoutes(router: EdgeRouter, sql: SqlClient) 
           recipientEmail: String(u.email),
           recipientName: String(u.name || ""),
           templateKey: "admin_announcement",
-          channelKind: "optional",
+          channelKind:
+            data.audienceChannel === "community_updates"
+              ? "optional_community"
+              : "optional_announcements",
           subject: rendered.subject,
           htmlBody: rendered.html,
           textBody: rendered.text,
@@ -833,6 +943,22 @@ export function registerAdminExtendedRoutes(router: EdgeRouter, sql: SqlClient) 
   router.post("/api/v1/admin/email/run-worker", async (ctx) => {
     requireAdminPermission(ctx, "notifications.write");
     return await runEmailWorkerBatch(sql, ctx.config, 25);
+  });
+
+  router.post("/api/v1/admin/email/neutralize-backlog", async (ctx) => {
+    const owner = requireOwner(ctx);
+    const data = z
+      .object({ cutoffIso: z.string().datetime().optional() })
+      .parse(ctx.body || {});
+    const summary = await neutralizeHistoricalPendingEmails(sql, data.cutoffIso);
+    await logAdminAudit(
+      sql,
+      owner,
+      `Neutralized historical email backlog (${summary.cancelledQueueJobs} queue jobs, ${summary.cancelledCampaigns} campaigns)`,
+      "email_queue",
+      undefined,
+    );
+    return summary;
   });
 
   // --- 6. Staff RBAC Update ---

@@ -522,35 +522,60 @@ export function registerAdminRoutes(router: EdgeRouter, sql: SqlClient) {
   // --- Email Management ---
   router.get("/api/v1/admin/email/overview", async (ctx) => {
     requireAdminPermission(ctx, "notifications.read");
-    const [quota, queueRows, eventRows, campaigns, countRows] = await Promise.all([
+    const [quota, queueRows, eventRows, campaigns, countRows, suppressedRows] = await Promise.all([
       getEmailQuotaSnapshot(sql, ctx.config),
       sql`SELECT * FROM public.email_queue ORDER BY id DESC LIMIT 50`,
-      sql`SELECT * FROM public.email_events ORDER BY id DESC LIMIT 50`,
+      sql`
+        SELECT e.id, e.email_queue_id, e.event_type, e.provider_name, e.provider_event_id,
+               e.detail, e.created_at, q.recipient_email, q.template_key
+        FROM public.email_delivery_events e
+        LEFT JOIN public.email_queue q ON q.id = e.email_queue_id
+        ORDER BY e.id DESC
+        LIMIT 50
+      `,
       sql`SELECT * FROM public.email_campaigns ORDER BY id DESC LIMIT 30`,
       sql`
         SELECT
           COUNT(*) FILTER (WHERE status = 'pending')::int AS pending,
           COUNT(*) FILTER (WHERE status = 'retrying')::int AS retrying,
           COUNT(*) FILTER (WHERE status = 'sent')::int AS sent,
+          COUNT(*) FILTER (WHERE status = 'delivered')::int AS delivered,
           COUNT(*) FILTER (WHERE status = 'failed')::int AS failed,
           COUNT(*) FILTER (WHERE status = 'bounced')::int AS bounced,
+          COUNT(*) FILTER (WHERE status = 'complained')::int AS complained,
           COUNT(*) FILTER (WHERE status = 'suppressed')::int AS suppressed
         FROM public.email_queue
       `,
+      sql`
+        SELECT COUNT(*)::int AS total
+        FROM public.notification_preferences
+        WHERE email_suppressed_at IS NOT NULL
+      `,
     ]);
-    const c = countRows[0] || { pending: 0, retrying: 0, sent: 0, failed: 0, bounced: 0, suppressed: 0 };
+    const c = countRows[0] || {
+      pending: 0,
+      retrying: 0,
+      sent: 0,
+      delivered: 0,
+      failed: 0,
+      bounced: 0,
+      complained: 0,
+      suppressed: 0,
+    };
     const recentQueue = queueRows.map((q) => ({
       id: Number(q.id),
       userId: q.user_id ? Number(q.user_id) : null,
       recipientEmail: String(q.recipient_email || ""),
       recipientName: String(q.recipient_name || ""),
-      templateId: String(q.template_id || ""),
-      category: (q.category === "optional" ? "optional" : "transactional") as "transactional" | "optional",
+      templateId: String(q.template_key || ""),
+      category: (String(q.channel_kind || "").startsWith("optional") ? "optional" : "transactional") as
+        | "transactional"
+        | "optional",
       subject: String(q.subject || ""),
       status: String(q.status || "pending"),
       attempts: Number(q.attempts || 0),
-      maxAttempts: Number(q.max_attempts || 3),
-      provider: String(q.provider || ""),
+      maxAttempts: Number(q.max_attempts || 5),
+      provider: String(q.provider_name || ""),
       lastError: q.last_error ? String(q.last_error) : null,
       nextAttemptAt: String(q.next_attempt_at || ""),
       sentAt: q.sent_at ? String(q.sent_at) : null,
@@ -559,14 +584,15 @@ export function registerAdminRoutes(router: EdgeRouter, sql: SqlClient) {
     const recentEvents = eventRows.map((ev) => ({
       id: Number(ev.id),
       recipientEmail: String(ev.recipient_email || ""),
-      templateId: String(ev.template_id || ""),
+      templateId: String(ev.template_key || ""),
       eventType: String(ev.event_type || ""),
-      provider: String(ev.provider || ""),
+      provider: String(ev.provider_name || ""),
       detail: ev.detail ? String(ev.detail) : null,
       createdAt: String(ev.created_at || ""),
     }));
     return {
       configuration: {
+        enabled: ctx.config.email.enabled,
         configured: ctx.config.email.configured,
         provider: ctx.config.email.provider,
         from: ctx.config.email.from,
@@ -581,11 +607,13 @@ export function registerAdminRoutes(router: EdgeRouter, sql: SqlClient) {
         pending: Number(c.pending || 0),
         retrying: Number(c.retrying || 0),
         sent: Number(c.sent || 0),
+        delivered: Number(c.delivered || 0),
         failed: Number(c.failed || 0),
         bounced: Number(c.bounced || 0),
+        complained: Number(c.complained || 0),
         suppressed: Number(c.suppressed || 0),
-        suppressedReaders: 0,
-        pausedCampaigns: campaigns.filter((cm) => String(cm.status) === "paused_quota").length,
+        suppressedReaders: Number(suppressedRows[0]?.total || 0),
+        pausedCampaigns: campaigns.filter((cm) => String(cm.status) === "paused").length,
       },
       quota,
       templates: EMAIL_TEMPLATE_CATALOG,
@@ -599,36 +627,64 @@ export function registerAdminRoutes(router: EdgeRouter, sql: SqlClient) {
   router.get("/api/v1/admin/email/templates/preview", async (ctx) => {
     requireAdminPermission(ctx, "notifications.read");
     const templateId = (ctx.query.get("templateId") || "welcome") as EmailTemplateId;
-    return renderEmailTemplate(templateId, {
-      name: "Preview Reader",
-      code: "123456",
-      orderNumber: "BLP-20270101-DEMO",
-      courierName: "GIG Logistics",
-      trackingReference: "GIG-2027-001",
-      appUrl: ctx.config.appOrigin,
-    });
+    return renderEmailTemplate(
+      templateId,
+      {
+        name: "Preview Reader",
+        code: "123456",
+        orderNumber: "BLP-20270101-DEMO",
+        courierName: "GIG Logistics",
+        trackingReference: "GIG-2027-001",
+        appUrl: ctx.config.appOrigin,
+      },
+      ctx.config.appOrigin,
+    );
   });
 
   router.post("/api/v1/admin/email/test", async (ctx) => {
     const admin = requireAdminPermission(ctx, "notifications.write");
+    if (!ctx.config.email.enabled || !ctx.config.email.configured) {
+      throw new HttpError(
+        503,
+        "Email delivery is currently disabled or sender domain is not yet verified.",
+      );
+    }
     const { templateId } = z
       .object({ templateId: z.string().trim().min(1) })
       .parse(ctx.body);
-    const rendered = renderEmailTemplate(templateId as EmailTemplateId, {
-      name: admin.name,
-      code: "482913",
-      orderNumber: "BLP-TEST-0001",
-      appUrl: ctx.config.appOrigin,
-    });
+    const [slot] = await sql`
+      SELECT * FROM public.reserve_email_quota_slot(
+        'transactional',
+        ${ctx.config.email.dailyLimit},
+        ${ctx.config.email.monthlyLimit},
+        ${ctx.config.email.transactionalReserve}
+      )
+    `;
+    if (!slot || !slot.allowed) {
+      throw new HttpError(429, String(slot?.reason || "Email sending quota reached."));
+    }
+    const rendered = renderEmailTemplate(
+      templateId as EmailTemplateId,
+      {
+        name: admin.name,
+        code: "123456",
+        orderNumber: "BLP-TEST-0001",
+        appUrl: ctx.config.appOrigin,
+      },
+      ctx.config.appOrigin,
+    );
     const res = await sendViaProvider(ctx.config, {
       to: admin.email,
       subject: `[Test] ${rendered.subject}`,
       html: rendered.html,
       text: rendered.text,
+      idempotencyKey: `admin-test:${admin.id}:${templateId}:${Date.now()}`,
     });
     if (!res.ok) {
+      await sql`SELECT public.release_email_quota_slot()`;
       throw new HttpError(502, res.error || "Test email delivery failed.");
     }
+    await logAdminAudit(sql, admin, `Sent test email (${templateId})`, "email_test", admin.id);
     return { ok: true, providerMessageId: res.providerMessageId };
   });
 
@@ -789,7 +845,7 @@ export function registerAdminRoutes(router: EdgeRouter, sql: SqlClient) {
       },
       freeTierPolicy: {
         autoUpgradeDisabled: true,
-        paystackEnabled: ctx.config.paystack.enabled,
+        paystackEnabled: ctx.config.paystack.configured,
         emailDeliveryEnabled: ctx.config.email.configured,
         thresholds: {
           supabaseDbWarningPercent: 70,

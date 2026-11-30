@@ -4,7 +4,12 @@ import { EdgeRouter, HttpError } from "../http.ts";
 import { getAppSettings } from "../settings.ts";
 import { getReaderAccessSummary } from "../access.ts";
 import { newToken, tokenHash } from "../crypto.ts";
-import { verifyUnsubscribeToken } from "../email.ts";
+import {
+  enqueueEmail,
+  renderEmailTemplate,
+  verifyResendWebhookRequest,
+  verifyUnsubscribeToken,
+} from "../email.ts";
 import {
   initializePaystackTransaction,
   settleDigitalPurchaseTransactionally,
@@ -337,7 +342,7 @@ export function registerPublicRoutes(router: EdgeRouter, sql: SqlClient) {
     const accessToken = newToken(24);
     const expiresAt = new Date(Date.now() + 30 * 86400000).toISOString();
 
-    const created = await sql.begin(async (tx: SqlClient) => {
+    const created = await sql.begin(async (tx) => {
       const [order] = await tx`
         INSERT INTO public.printed_orders (
           order_number, user_id, full_name, email, phone,
@@ -369,6 +374,32 @@ export function registerPublicRoutes(router: EdgeRouter, sql: SqlClient) {
         VALUES (${tokenHash(accessToken)}, ${Number(order.id)}, ${expiresAt}, ${nowIso})
       `;
       return order;
+    });
+
+    const formattedSubtotal = `₦${Math.round(subtotalKobo / 100).toLocaleString("en-NG")}`;
+    const orderTrackingUrl = `${ctx.config.appOrigin}/order-printed?order=${encodeURIComponent(orderNumber)}&token=${encodeURIComponent(accessToken)}`;
+    const rendered = renderEmailTemplate(
+      "printed_order_received",
+      {
+        name: data.fullName,
+        orderNumber,
+        quantity: String(data.quantity),
+        subtotal: formattedSubtotal,
+        address: `${data.streetAddress}, ${data.city}, ${data.state}, ${data.country}`,
+        actionUrl: orderTrackingUrl,
+      },
+      ctx.config.appOrigin,
+    );
+    await enqueueEmail(sql, {
+      userId: ctx.user?.id ?? null,
+      recipientEmail: data.email,
+      recipientName: data.fullName,
+      templateKey: "printed_order_received",
+      channelKind: "transactional",
+      subject: rendered.subject,
+      htmlBody: rendered.html,
+      textBody: rendered.text,
+      idempotencyKey: `printed-order-received:${Number(created.id)}`,
     });
 
     return {
@@ -658,43 +689,295 @@ export function registerPublicRoutes(router: EdgeRouter, sql: SqlClient) {
   });
 
   router.post("/api/v1/webhooks/email", async (ctx) => {
-    if (ctx.config.email.webhookSecret) {
-      const provided = ctx.req.headers.get("x-email-webhook-secret") || "";
-      if (provided !== ctx.config.email.webhookSecret) {
-        throw new HttpError(401, "Invalid email webhook secret.");
+    if (ctx.config.email.webhookSecret || ctx.config.isProduction) {
+      const valid = verifyResendWebhookRequest({
+        secret: ctx.config.email.webhookSecret,
+        rawBody: ctx.rawBody,
+        svixId: ctx.req.headers.get("svix-id") || "",
+        svixTimestamp: ctx.req.headers.get("svix-timestamp") || "",
+        svixSignature: ctx.req.headers.get("svix-signature") || "",
+        sharedSecretHeader: ctx.req.headers.get("x-email-webhook-secret") || "",
+      });
+      if (!valid) {
+        throw new HttpError(401, "Invalid email webhook signature.");
       }
     }
-    const data = z
-      .object({
-        eventType: z.enum(["delivered", "bounce", "hard_bounce", "soft_bounce", "complaint"]),
-        email: z.email().max(254).transform((v) => v.toLowerCase()),
-        detail: z.string().max(400).optional(),
-      })
-      .parse(ctx.body);
+
+    const raw = (ctx.body || {}) as Record<string, unknown>;
+    const resendType = typeof raw.type === "string" ? raw.type.trim().toLowerCase() : "";
+    const resendData = (raw.data && typeof raw.data === "object" ? raw.data : {}) as Record<string, unknown>;
+
+    type NormalizedEmailEvent = {
+      eventType: "sent" | "delivered" | "delivery_delayed" | "bounced" | "complained" | "failed";
+      suppress: boolean;
+      email: string;
+      providerMessageId: string;
+      providerEventId: string;
+      providerName: string;
+      detail: string;
+    };
+
+    let normalized: NormalizedEmailEvent;
+
+    if (resendType.startsWith("email.")) {
+      const toField = resendData.to;
+      const firstTo = Array.isArray(toField)
+        ? String(toField[0] || "")
+        : typeof toField === "string"
+        ? toField
+        : "";
+      const email = firstTo.trim().toLowerCase();
+      const providerMessageId = String(resendData.email_id || resendData.id || "").trim();
+      const providerEventId = (
+        ctx.req.headers.get("svix-id") ||
+        String(raw.id || `${resendType}:${providerMessageId}:${String(raw.created_at || "")}`)
+      ).trim();
+
+      let eventType: NormalizedEmailEvent["eventType"] = "sent";
+      let suppress = false;
+      if (resendType === "email.delivered") eventType = "delivered";
+      else if (resendType === "email.delivery_delayed") eventType = "delivery_delayed";
+      else if (resendType === "email.bounced") {
+        eventType = "bounced";
+        suppress = true;
+      } else if (resendType === "email.complained") {
+        eventType = "complained";
+        suppress = true;
+      } else if (resendType === "email.failed") {
+        eventType = "failed";
+      }
+
+      const bounceObj = (resendData.bounce && typeof resendData.bounce === "object"
+        ? resendData.bounce
+        : {}) as Record<string, unknown>;
+      const detail = String(
+        bounceObj.message ||
+          resendData.reason ||
+          resendData.error ||
+          resendType,
+      ).slice(0, 400);
+
+      normalized = {
+        eventType,
+        suppress,
+        email,
+        providerMessageId,
+        providerEventId,
+        providerName: "resend",
+        detail,
+      };
+    } else {
+      const parsed = z
+        .object({
+          eventType: z.enum([
+            "sent",
+            "delivered",
+            "delivery_delayed",
+            "bounce",
+            "bounced",
+            "hard_bounce",
+            "soft_bounce",
+            "complaint",
+            "complained",
+            "failed",
+          ]),
+          email: z.email().max(254).transform((v) => v.toLowerCase()),
+          providerMessageId: z.string().max(200).optional(),
+          providerEventId: z.string().max(200).optional(),
+          detail: z.string().max(400).optional(),
+        })
+        .parse(ctx.body);
+
+      const isBounce =
+        parsed.eventType === "bounce" ||
+        parsed.eventType === "bounced" ||
+        parsed.eventType === "hard_bounce" ||
+        parsed.eventType === "soft_bounce";
+      const isComplaint =
+        parsed.eventType === "complaint" || parsed.eventType === "complained";
+
+      const mappedType: NormalizedEmailEvent["eventType"] = isBounce
+        ? "bounced"
+        : isComplaint
+        ? "complained"
+        : parsed.eventType === "delivered"
+        ? "delivered"
+        : parsed.eventType === "delivery_delayed"
+        ? "delivery_delayed"
+        : parsed.eventType === "failed"
+        ? "failed"
+        : "sent";
+
+      normalized = {
+        eventType: mappedType,
+        suppress:
+          parsed.eventType === "bounce" ||
+          parsed.eventType === "bounced" ||
+          parsed.eventType === "hard_bounce" ||
+          isComplaint,
+        email: parsed.email,
+        providerMessageId: (parsed.providerMessageId || "").trim(),
+        providerEventId: (parsed.providerEventId || "").trim(),
+        providerName: ctx.config.email.provider || "resend",
+        detail: (parsed.detail || parsed.eventType).slice(0, 400),
+      };
+    }
 
     const nowIso = new Date().toISOString();
-    let suppressedUserId: number | null = null;
-    if (
-      data.eventType === "bounce" ||
-      data.eventType === "hard_bounce" ||
-      data.eventType === "complaint"
-    ) {
-      const users = await sql`SELECT id FROM public.users WHERE email = ${data.email} LIMIT 1`;
-      if (users[0]) {
-        suppressedUserId = Number(users[0].id);
-        await sql`
-          UPDATE public.notification_preferences
-          SET email_suppressed_reason = ${data.eventType},
+
+    const STATUS_RANK: Record<string, number> = {
+      pending: 0,
+      processing: 0,
+      retrying: 0,
+      delivery_delayed: 5,
+      sent: 10,
+      failed: 20,
+      delivered: 30,
+      bounced: 40,
+      complained: 50,
+    };
+
+    const result = await sql.begin(async (tx) => {
+      // Strictly match by provider_message_id ONLY — never fall back to recipient_email,
+      // which could corrupt an unrelated email record.
+      let queueRow: Record<string, unknown> | undefined;
+      if (normalized.providerMessageId) {
+        const rows = await tx`
+          SELECT id, status, recipient_email
+          FROM public.email_queue
+          WHERE provider_message_id = ${normalized.providerMessageId}
+          ORDER BY id DESC
+          LIMIT 1
+          FOR UPDATE
+        `;
+        queueRow = rows[0];
+      }
+
+      let updatedQueueId: number | null = null;
+      let duplicate = false;
+      const matched = Boolean(queueRow);
+
+      if (queueRow) {
+        const queueId = Number(queueRow.id);
+        if (normalized.providerEventId) {
+          const inserted = await tx`
+            INSERT INTO public.email_delivery_events (
+              email_queue_id, event_type, provider_name, provider_event_id, detail, created_at
+            ) VALUES (
+              ${queueId}, ${normalized.eventType}, ${normalized.providerName},
+              ${normalized.providerEventId}, ${normalized.detail}, ${nowIso}
+            )
+            ON CONFLICT (provider_name, provider_event_id) WHERE provider_event_id <> '' DO NOTHING
+            RETURNING id
+          `;
+          if (inserted.length === 0) {
+            duplicate = true;
+            return { matched: true, duplicate: true, updatedQueueId: null, suppressedUserId: null };
+          }
+        } else {
+          await tx`
+            INSERT INTO public.email_delivery_events (
+              email_queue_id, event_type, provider_name, provider_event_id, detail, created_at
+            ) VALUES (
+              ${queueId}, ${normalized.eventType}, ${normalized.providerName},
+              '', ${normalized.detail}, ${nowIso}
+            )
+          `;
+        }
+
+        const currentStatus = String(queueRow.status || "pending");
+        const currentRank = STATUS_RANK[currentStatus] ?? 0;
+        const incomingRank = STATUS_RANK[normalized.eventType] ?? 0;
+
+        // Monotonic state progression: out-of-order events (e.g. 'sent' or 'delivery_delayed'
+        // arriving after 'delivered'/'bounced'/'complained') never downgrade the email state.
+        if (normalized.eventType !== "delivery_delayed" && incomingRank > currentRank) {
+          updatedQueueId = queueId;
+          if (normalized.eventType === "delivered") {
+            await tx`
+              UPDATE public.email_queue
+              SET status = 'delivered',
+                  delivered_at = COALESCE(delivered_at, ${nowIso}),
+                  updated_at = ${nowIso}
+              WHERE id = ${queueId}
+            `;
+          } else if (normalized.eventType === "bounced") {
+            await tx`
+              UPDATE public.email_queue
+              SET status = 'bounced',
+                  bounced_at = COALESCE(bounced_at, ${nowIso}),
+                  last_error = ${normalized.detail},
+                  updated_at = ${nowIso}
+              WHERE id = ${queueId}
+            `;
+          } else if (normalized.eventType === "complained") {
+            await tx`
+              UPDATE public.email_queue
+              SET status = 'complained',
+                  complained_at = COALESCE(complained_at, ${nowIso}),
+                  last_error = ${normalized.detail},
+                  updated_at = ${nowIso}
+              WHERE id = ${queueId}
+            `;
+          } else if (normalized.eventType === "failed") {
+            await tx`
+              UPDATE public.email_queue
+              SET status = 'failed',
+                  last_error = ${normalized.detail},
+                  updated_at = ${nowIso}
+              WHERE id = ${queueId}
+            `;
+          } else if (normalized.eventType === "sent") {
+            await tx`
+              UPDATE public.email_queue
+              SET status = 'sent',
+                  sent_at = COALESCE(sent_at, ${nowIso}),
+                  updated_at = ${nowIso}
+              WHERE id = ${queueId}
+            `;
+          }
+        }
+      }
+
+      // Safely reconcile bounce/complaint suppression even if provider_message_id was unmatched,
+      // without touching any unrelated email_queue rows.
+      const suppressionEmail = normalized.email || String(queueRow?.recipient_email || "").trim().toLowerCase();
+      let suppressedUserId: number | null = null;
+      if (normalized.suppress && suppressionEmail) {
+        const users = await tx`SELECT id FROM public.users WHERE lower(email) = ${suppressionEmail} LIMIT 1`;
+        if (users[0]) {
+          suppressedUserId = Number(users[0].id);
+          await tx`
+            INSERT INTO public.notification_preferences (
+              user_id, email_suppressed_reason, email_suppressed_at,
+              email_daily_reminder_enabled, email_announcements_enabled, email_community_updates_enabled,
+              updated_at
+            ) VALUES (
+              ${suppressedUserId}, ${normalized.eventType}, ${nowIso},
+              false, false, false, ${nowIso}
+            )
+            ON CONFLICT (user_id) DO UPDATE SET
+              email_suppressed_reason = ${normalized.eventType},
               email_suppressed_at = ${nowIso},
               email_daily_reminder_enabled = false,
               email_announcements_enabled = false,
               email_community_updates_enabled = false,
               updated_at = ${nowIso}
-          WHERE user_id = ${suppressedUserId}
-        `;
+          `;
+        }
       }
-    }
-    return { ok: true, suppressedUserId };
+
+      return { matched, duplicate, updatedQueueId, suppressedUserId };
+    });
+
+    return {
+      ok: true,
+      eventType: normalized.eventType,
+      matched: result.matched,
+      duplicate: result.duplicate,
+      updatedQueueId: result.updatedQueueId,
+      suppressedUserId: result.suppressedUserId,
+    };
   });
 }
 

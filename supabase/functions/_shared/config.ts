@@ -24,6 +24,7 @@ export type EdgeEnvConfig = {
     webhookSecret: string;
   };
   email: {
+    enabled: boolean;
     configured: boolean;
     provider: "resend" | "postmark" | "webhook" | "capture" | "none";
     apiKey: string;
@@ -50,7 +51,7 @@ export type EdgeEnvConfig = {
 };
 
 function env(key: string): string {
-  return (Deno.env.get(key) || "").trim();
+  return (globalThis.Deno?.env.get(key) || "").trim();
 }
 
 function parseOriginList(raw: string, fallback: string): string[] {
@@ -124,18 +125,23 @@ export function getEdgeConfig(): EdgeEnvConfig {
             ? "webhook"
             : "none";
 
-  const dailyLimit = parseQuotaInt(env("EMAIL_DAILY_LIMIT"), 100, 1);
-  const monthlyLimit = parseQuotaInt(env("EMAIL_MONTHLY_LIMIT"), 3000, dailyLimit);
+  const emailEnabled = env("EMAIL_DELIVERY_ENABLED") === "true";
+  const emailDomainVerified = env("EMAIL_DOMAIN_VERIFIED") === "true";
+  const dailyLimit = Math.min(100, parseQuotaInt(env("EMAIL_DAILY_LIMIT"), 100, 1));
+  const monthlyLimit = Math.min(3000, parseQuotaInt(env("EMAIL_MONTHLY_LIMIT"), 3000, dailyLimit));
   const transactionalReserve = Math.min(
     dailyLimit,
     parseQuotaInt(env("EMAIL_TRANSACTIONAL_RESERVE"), Math.min(20, dailyLimit), 0),
   );
 
   const emailConfigured =
-    (emailProvider === "resend" && Boolean(emailApiKey)) ||
-    (emailProvider === "postmark" && Boolean(emailApiKey)) ||
-    (emailProvider === "webhook" && Boolean(emailWebhookUrl)) ||
-    emailProvider === "capture";
+    emailProvider === "capture" ||
+    (emailEnabled &&
+      ((emailProvider === "resend" &&
+        Boolean(emailApiKey) &&
+        (!isProduction || emailDomainVerified)) ||
+        (emailProvider === "postmark" && Boolean(emailApiKey)) ||
+        (emailProvider === "webhook" && Boolean(emailWebhookUrl))));
 
   const vapidPublicKey = env("VAPID_PUBLIC_KEY");
   const vapidPrivateKey = env("VAPID_PRIVATE_KEY");
@@ -163,6 +169,7 @@ export function getEdgeConfig(): EdgeEnvConfig {
       webhookSecret: paystackWebhookSecret,
     },
     email: {
+      enabled: emailEnabled || emailProvider === "capture",
       configured: emailConfigured,
       provider: emailProvider,
       apiKey: emailApiKey,
@@ -171,7 +178,7 @@ export function getEdgeConfig(): EdgeEnvConfig {
       from: env("EMAIL_FROM") || "noreply@cossyteens.com",
       fromName: env("EMAIL_FROM_NAME") || "The Balanced Life Devotional",
       replyTo: env("EMAIL_REPLY_TO") || "cossyteensconsult@gmail.com",
-      domainVerified: env("EMAIL_DOMAIN_VERIFIED") === "true",
+      domainVerified: emailDomainVerified,
       dailyLimit,
       monthlyLimit,
       transactionalReserve,

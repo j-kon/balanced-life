@@ -176,6 +176,7 @@ export function registerAuthRoutes(router: EdgeRouter, sql: SqlClient) {
       actorType: "reader",
       email,
       ip: ctx.ip,
+      requestId: ctx.requestId,
     });
   });
 
@@ -205,12 +206,13 @@ export function registerAuthRoutes(router: EdgeRouter, sql: SqlClient) {
     const nowIso = new Date().toISOString();
     const newHash = await hashPassword(data.password);
 
-    await sql.begin(async (tx) => {
+    const updatedUser = await sql.begin(async (tx) => {
       const rows = await tx`
         SELECT * FROM public.password_reset_codes
         WHERE actor_type = 'reader'
           AND email = ${data.email}
           AND status = 'verified'
+          AND used_at IS NULL
           AND proof_token_hash = ${tokenHash(data.resetProofToken)}
         ORDER BY id DESC LIMIT 1
         FOR UPDATE
@@ -219,10 +221,11 @@ export function registerAuthRoutes(router: EdgeRouter, sql: SqlClient) {
       if (!row || !row.user_id || String(row.expires_at) <= nowIso) {
         throw new HttpError(400, "Reset verification has expired. Please request a new code.");
       }
-      await tx`
+      const [u] = await tx`
         UPDATE public.users
         SET password_hash = ${newHash}, updated_at = ${nowIso}
         WHERE id = ${Number(row.user_id)}
+        RETURNING id, name, email
       `;
       // Revoke all previous reader sessions
       await tx`DELETE FROM public.sessions WHERE user_id = ${Number(row.user_id)}`;
@@ -231,7 +234,32 @@ export function registerAuthRoutes(router: EdgeRouter, sql: SqlClient) {
         SET status = 'used', used_at = ${nowIso}
         WHERE id = ${Number(row.id)}
       `;
+      return { user: u, resetId: Number(row.id) };
     });
+
+    if (updatedUser.user) {
+      const rendered = renderEmailTemplate(
+        "password_changed",
+        {
+          name: String(updatedUser.user.name || "Reader"),
+          changedAt: nowIso,
+          accountType: "Reader Account",
+          actionUrl: `${ctx.config.appOrigin}/login`,
+        },
+        ctx.config.appOrigin,
+      );
+      await enqueueEmail(sql, {
+        userId: Number(updatedUser.user.id),
+        recipientEmail: String(updatedUser.user.email),
+        recipientName: String(updatedUser.user.name || ""),
+        templateKey: "password_changed",
+        channelKind: "transactional",
+        subject: rendered.subject,
+        htmlBody: rendered.html,
+        textBody: rendered.text,
+        idempotencyKey: `password-changed:reader-reset:${updatedUser.resetId}`,
+      });
+    }
 
     clearReaderCookie(ctx);
     return {
@@ -276,6 +304,27 @@ export function registerAuthRoutes(router: EdgeRouter, sql: SqlClient) {
       UPDATE public.users SET password_hash = ${newHash}, updated_at = ${nowIso}
       WHERE id = ${user.id}
     `;
+    const rendered = renderEmailTemplate(
+      "password_changed",
+      {
+        name: user.name,
+        changedAt: nowIso,
+        accountType: "Reader Account",
+        actionUrl: `${ctx.config.appOrigin}/settings`,
+      },
+      ctx.config.appOrigin,
+    );
+    await enqueueEmail(sql, {
+      userId: user.id,
+      recipientEmail: user.email,
+      recipientName: user.name,
+      templateKey: "password_changed",
+      channelKind: "transactional",
+      subject: rendered.subject,
+      htmlBody: rendered.html,
+      textBody: rendered.text,
+      idempotencyKey: `password-changed:reader:${user.id}:${nowIso}`,
+    });
     return { ok: true, message: "Password updated." };
   });
 }
