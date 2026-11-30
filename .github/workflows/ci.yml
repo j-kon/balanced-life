@@ -143,6 +143,7 @@ jobs:
           psql "postgresql://postgres:ci_ephemeral_pg_password@127.0.0.1:5432/postgres" -v ON_ERROR_STOP=1 \
             -c "CREATE DATABASE balanced_email_test TEMPLATE balanced_source;"
           ./node_modules/.bin/tsx --test tests/email-postgres-integration.test.ts
+          ./node_modules/.bin/tsx --test tests/bank-transfer-postgres-integration.test.ts
 
       - name: Seed synthetic data and verify authenticated AES-256-GCM backup + isolated DR restore
         env:

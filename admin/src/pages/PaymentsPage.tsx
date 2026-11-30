@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { CheckCircle2, CreditCard, Landmark, Search } from "lucide-react";
 import { useAdminAuth } from "../context/AdminAuthContext";
 import { ConfirmDialog, Empty, ErrorBox, PaginationBar } from "../components/Common";
+import { BankTransferVerificationSection } from "../components/BankTransferVerificationSection";
 import { money } from "../api";
 import type { AdminOverviewData, AdminSaveFn } from "./AdminTypes";
 
@@ -188,6 +189,8 @@ export function PaymentsPage({
             : "Not configured (safe mode)"}
         </span>
       </div>
+
+      <BankTransferVerificationSection />
 
       {/* Financial Summary Cards */}
       <div className="metric-grid">

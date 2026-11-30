@@ -9,7 +9,7 @@ import {
   requireOwner,
   toPublicAdmin,
 } from "../auth.ts";
-import { computeEntitlementWindow } from "../access.ts";
+import { addCalendarMonths, computeEntitlementWindow } from "../access.ts";
 import { newToken } from "../crypto.ts";
 import {
   createUnsubscribeToken,
@@ -264,6 +264,12 @@ export function registerAdminExtendedRoutes(router: EdgeRouter, sql: SqlClient) 
     const result = await sql.begin(async (tx) => {
       const [purchase] = await tx`SELECT * FROM public.digital_purchases WHERE id = ${id} FOR UPDATE`;
       if (!purchase) throw new HttpError(404, "Digital purchase not found.");
+      if (data.action === "approve" && String(purchase.status) === "succeeded") {
+        const existingEnt = await tx`
+          SELECT * FROM public.digital_entitlements WHERE purchase_id = ${id} ORDER BY id DESC LIMIT 1
+        `;
+        return { purchase, entitlement: existingEnt[0] || null, replayed: true };
+      }
       const nextStatus =
         data.action === "approve"
           ? "succeeded"
@@ -286,20 +292,46 @@ export function registerAdminExtendedRoutes(router: EdgeRouter, sql: SqlClient) 
 
       let entitlement = null;
       if (data.action === "approve") {
-        const win = computeEntitlementWindow(new Date(), Number(purchase.duration_months) || 12);
-        [entitlement] = await tx`
-          INSERT INTO public.digital_entitlements (
-            user_id, purchase_id, edition_year, access_type, access_scope, status,
-            starts_at, expires_at, duration_months, renewal_count,
-            legacy_persistent, legacy_review_required,
-            granted_by_admin_id, grant_reason, granted_at, updated_at
-          ) VALUES (
-            ${Number(purchase.user_id)}, ${id}, 2027, 'paid', 'edition_2027', 'active',
-            ${win.startsAt}, ${win.expiresAt}, ${Number(purchase.duration_months) || 12}, 0,
-            false, false, ${admin.id}, ${data.adminNotes || "Admin reconciled bank transfer"}, ${nowIso}, ${nowIso}
-          )
-          RETURNING *
+        const userId = Number(purchase.user_id);
+        const durationMonths = Math.max(1, Number(purchase.duration_months) || 12);
+        const existingEnts = await tx`
+          SELECT * FROM public.digital_entitlements
+          WHERE user_id = ${userId} AND status <> 'revoked'
+          ORDER BY id DESC LIMIT 1
+          FOR UPDATE
         `;
+        const currentEnt = existingEnts[0];
+        if (currentEnt && String(currentEnt.expires_at) > nowIso) {
+          const nextExpires = addCalendarMonths(
+            new Date(String(currentEnt.expires_at)),
+            durationMonths,
+          ).toISOString();
+          [entitlement] = await tx`
+            UPDATE public.digital_entitlements
+            SET expires_at = ${nextExpires},
+                purchase_id = ${id},
+                status = 'active',
+                renewal_count = renewal_count + 1,
+                updated_at = ${nowIso}
+            WHERE id = ${Number(currentEnt.id)}
+            RETURNING *
+          `;
+        } else {
+          const win = computeEntitlementWindow(new Date(), durationMonths);
+          [entitlement] = await tx`
+            INSERT INTO public.digital_entitlements (
+              user_id, purchase_id, edition_year, access_type, access_scope, status,
+              starts_at, expires_at, duration_months, renewal_count,
+              legacy_persistent, legacy_review_required,
+              granted_by_admin_id, grant_reason, granted_at, updated_at
+            ) VALUES (
+              ${userId}, ${id}, 2027, 'paid', 'edition_2027', 'active',
+              ${win.startsAt}, ${win.expiresAt}, ${durationMonths}, 0,
+              false, false, ${admin.id}, ${data.adminNotes || "Admin reconciled bank transfer"}, ${nowIso}, ${nowIso}
+            )
+            RETURNING *
+          `;
+        }
       } else if (data.action === "refund" || data.action === "revoke") {
         await tx`
           UPDATE public.digital_entitlements
@@ -310,7 +342,7 @@ export function registerAdminExtendedRoutes(router: EdgeRouter, sql: SqlClient) 
           WHERE purchase_id = ${id}
         `;
       }
-      return { purchase: updated, entitlement };
+      return { purchase: updated, entitlement, replayed: false };
     });
 
     await logAdminAudit(sql, admin, `Reconciled digital purchase #${id} (${data.action})`, "digital_purchase", id);
@@ -363,6 +395,16 @@ export function registerAdminExtendedRoutes(router: EdgeRouter, sql: SqlClient) 
 
       const nextPayment = data.paymentStatus ?? String(existing.payment_status);
       const nextFulfillment = data.fulfillmentStatus ?? String(existing.fulfillment_status);
+      if (
+        String(existing.payment_method) === "bank_transfer" &&
+        data.paymentStatus === "paid" &&
+        String(existing.payment_status) !== "paid"
+      ) {
+        throw new HttpError(
+          400,
+          "Bank transfer payments must be approved via the Payment Verification workflow with explicit funds-received confirmation.",
+        );
+      }
       if (["ready_for_dispatch", "shipped", "delivered"].includes(nextFulfillment) && nextPayment !== "paid") {
         throw new HttpError(400, "Printed orders cannot be dispatched before payment is confirmed.");
       }

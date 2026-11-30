@@ -4489,3 +4489,143 @@ main[tabindex="-1"]:focus {
     outline-offset: 2px;
   }
 }
+
+/* --- Direct Bank Transfer Checkout, Timeline & Official Receipt --- */
+.bt-panel {
+  display: grid;
+  gap: 1.25rem;
+}
+.bt-notice {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.5rem;
+  font-size: 0.92rem;
+  color: var(--muted);
+  margin: 0.35rem 0 0;
+}
+.bt-disabled-note,
+.bt-alert {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.75rem;
+  padding: 1rem 1.15rem;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--surface-soft, rgba(87, 0, 8, 0.04));
+}
+.bt-alert.warning {
+  border-color: #d5a52b;
+  background: rgba(213, 165, 43, 0.1);
+}
+.bt-alert.error {
+  border-color: #b42318;
+  background: rgba(180, 35, 24, 0.08);
+}
+.bt-timeline {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 0.5rem;
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+.bt-step {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 0.35rem;
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+.bt-step-dot {
+  width: 28px;
+  height: 28px;
+  border-radius: 999px;
+  display: grid;
+  place-items: center;
+  border: 2px solid var(--border);
+  font-weight: 700;
+  font-size: 0.78rem;
+}
+.bt-step.done .bt-step-dot {
+  background: #570008;
+  border-color: #570008;
+  color: #faf5ed;
+}
+.bt-step.current .bt-step-dot {
+  border-color: #d5a52b;
+  color: #570008;
+  background: rgba(213, 165, 43, 0.18);
+}
+.bt-step.done .bt-step-label,
+.bt-step.current .bt-step-label {
+  color: var(--ink);
+  font-weight: 600;
+}
+.bt-bank-card,
+.bt-receipt-card {
+  display: grid;
+  gap: 0.75rem;
+  padding: 1.15rem;
+  border-radius: 14px;
+  border: 1px solid rgba(213, 165, 43, 0.45);
+  background: var(--surface-soft, #faf5ed);
+}
+.bt-kv {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+  padding-bottom: 0.6rem;
+  border-bottom: 1px solid var(--border);
+}
+.bt-kv:last-child {
+  border-bottom: 0;
+  padding-bottom: 0;
+}
+.bt-val-row {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+.bt-form {
+  display: grid;
+  gap: 1rem;
+}
+.bt-form-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 0.85rem;
+}
+.bt-history-list {
+  display: grid;
+  gap: 0.65rem;
+}
+.bt-history-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.85rem 1rem;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+}
+.bt-receipt-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+}
+@media (max-width: 640px) {
+  .bt-timeline {
+    grid-template-columns: 1fr;
+    gap: 0.45rem;
+  }
+  .bt-step {
+    flex-direction: row;
+    text-align: left;
+  }
+}

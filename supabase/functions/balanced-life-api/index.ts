@@ -22,6 +22,7 @@ import { registerAuthRoutes } from "../_shared/routes/auth.ts";
 import { registerReaderRoutes } from "../_shared/routes/reader.ts";
 import { registerAdminAuthRoutes } from "../_shared/routes/adminAuth.ts";
 import { registerAdminRoutes } from "../_shared/routes/admin.ts";
+import { registerBankTransferRoutes } from "../_shared/routes/bankTransfers.ts";
 import { sanitizeRequestId } from "../_shared/telemetry.ts";
 
 let initializedRouter: EdgeRouter | null = null;
@@ -83,6 +84,7 @@ function getRouter(): EdgeRouter {
   registerReaderRoutes(router, sql);
   registerAdminAuthRoutes(router, sql);
   registerAdminRoutes(router, sql);
+  registerBankTransferRoutes(router, sql);
   initializedRouter = router;
   return router;
 }

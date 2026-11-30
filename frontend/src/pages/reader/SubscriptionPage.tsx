@@ -4,6 +4,7 @@ import { ArrowRight, CheckCircle2, CreditCard, ShoppingBag } from "lucide-react"
 import { useApp } from "../../context/AppContext";
 import { useData } from "../../hooks/useData";
 import { Empty, ErrorBox, Loading } from "../../components/Common";
+import { BankTransferPanel } from "../../components/BankTransferCheckout";
 import { api, money } from "../../api";
 import type {
   SubscriptionDetails,
@@ -359,6 +360,8 @@ export function SubscriptionPage() {
               quotes and status updates here.
             </Empty>
           )}
+
+          <BankTransferPanel orderKind="digital_edition" />
 
           {legacy.data.payments.length > 0 && (
             <details className="panel">
