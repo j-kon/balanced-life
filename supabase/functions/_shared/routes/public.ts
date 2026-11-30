@@ -56,16 +56,14 @@ const printedOrderCreateSchema = z.object({
 
 export function registerPublicRoutes(router: EdgeRouter, sql: SqlClient) {
   // Basic liveness probe — no database query, zero sensitive infrastructure details.
-  router.get("/health", async () => {
-    return {
-      status: "ok",
-      service: "balanced-life-api",
-      timestamp: new Date().toISOString(),
-    };
+  const livenessHandler = () => ({
+    status: "ok",
+    service: "balanced-life-api",
+    timestamp: new Date().toISOString(),
   });
 
   // Readiness probe — verifies database connectivity without exposing host/schema/error details.
-  router.get("/ready", async () => {
+  const readinessHandler = async () => {
     try {
       await sql`SELECT 1`;
       return {
@@ -76,12 +74,12 @@ export function registerPublicRoutes(router: EdgeRouter, sql: SqlClient) {
     } catch {
       throw new HttpError(503, "Service temporarily unavailable.");
     }
-  });
+  };
 
-  router.get("/api/v1/health", async () => {
-    await sql`SELECT 1`;
-    return { status: "ok" };
-  });
+  router.get("/health", livenessHandler);
+  router.get("/api/v1/health", livenessHandler);
+  router.get("/ready", readinessHandler);
+  router.get("/api/v1/ready", readinessHandler);
 
   router.get("/api/v1/config", async (ctx) => {
     const [settings, themes, counts] = await Promise.all([

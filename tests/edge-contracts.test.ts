@@ -51,9 +51,9 @@ test("Edge Function contracts separate liveness (/health) from DB readiness (/re
     "utf8",
   );
 
-  // Liveness route must exist separately from readiness route
-  assert.match(publicRoutes, /router\.get\("\/health"/);
-  assert.match(publicRoutes, /router\.get\("\/ready"/);
+  // Liveness route must exist separately from readiness route on /api/v1/*
+  assert.match(publicRoutes, /router\.get\("\/api\/v1\/health"/);
+  assert.match(publicRoutes, /router\.get\("\/api\/v1\/ready"/);
   assert.match(apiIndex, /pathname === "\/api\/v1\/ready"/);
   assert.match(apiIndex, /X-Request-Id/);
 

@@ -65,9 +65,9 @@ function formatEntitlement(
       : null;
   const expiringSoon = Boolean(
     !legacyPersistent &&
-      daysRemaining !== null &&
-      expiresMs > nowMs &&
-      daysRemaining <= renewalReminderDays,
+    daysRemaining !== null &&
+    expiresMs > nowMs &&
+    daysRemaining <= renewalReminderDays,
   );
   const rawStatus = String(row.status || "active");
   let effectiveStatus = rawStatus;
@@ -161,13 +161,13 @@ function formatSubscription(
     renewalReminder:
       dueSoon || expired
         ? {
-            dueSoon,
-            expired,
-            daysRemaining,
-            message: expired
-              ? "Your previous membership has expired. Renew anytime to restore full reading access."
-              : `Your membership expires in ${daysRemaining} day${daysRemaining === 1 ? "" : "s"}.`,
-          }
+          dueSoon,
+          expired,
+          daysRemaining,
+          message: expired
+            ? "Your previous membership has expired. Renew anytime to restore full reading access."
+            : `Your membership expires in ${daysRemaining} day${daysRemaining === 1 ? "" : "s"}.`,
+        }
         : null,
   };
 }
@@ -213,19 +213,19 @@ export async function getReaderAccessSummary(
   const pendingRow = pendingPurchases[0] ?? null;
   const pendingPurchase = pendingRow
     ? {
-        id: Number(pendingRow.id),
-        reference: String(pendingRow.reference || ""),
-        paymentMethod: String(pendingRow.payment_method || "paystack") as
-          | "paystack"
-          | "bank_transfer",
-        status: String(pendingRow.status || "pending"),
-        amountKobo: Number(pendingRow.amount_kobo || 0),
-        currency: String(pendingRow.currency || "NGN"),
-        createdAt: String(pendingRow.created_at || ""),
-      }
+      id: Number(pendingRow.id),
+      reference: String(pendingRow.reference || ""),
+      paymentMethod: String(pendingRow.payment_method || "paystack") as
+        | "paystack"
+        | "bank_transfer",
+      status: String(pendingRow.status || "pending"),
+      amountKobo: Number(pendingRow.amount_kobo || 0),
+      currency: String(pendingRow.currency || "NGN"),
+      createdAt: String(pendingRow.created_at || ""),
+    }
     : null;
 
-  const activeEntRow = entitlements.find((e) => {
+  const activeEntRow = entitlements.find((e: Record<string, unknown>) => {
     if (e.status === "revoked" || e.status === "refunded") return false;
     if (Boolean(e.legacy_persistent)) return true;
     return String(e.starts_at) <= nowIso && String(e.expires_at) > nowIso;
@@ -281,7 +281,7 @@ export async function getReaderAccessSummary(
   }
 
   const scheduledEntRow = entitlements.find(
-    (e) =>
+    (e: Record<string, unknown>) =>
       e.status !== "revoked" &&
       e.status !== "refunded" &&
       String(e.starts_at) > nowIso &&
