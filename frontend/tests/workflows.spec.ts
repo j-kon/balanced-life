@@ -879,13 +879,13 @@ test.describe("End-to-End Production Workflows", () => {
     await page.setViewportSize({ width: 1440, height: 960 });
 
     // 1. Default System theme + live OS dark/light reaction before login
-    await page.goto("/");
-    expect(
-      await page.evaluate(() => document.documentElement.dataset.themePref),
-    ).toBe("system");
-    expect(
-      await page.evaluate(() => document.documentElement.dataset.theme),
-    ).toBe("light");
+    await page.goto("/", { waitUntil: "networkidle" });
+    await expect
+      .poll(() => page.evaluate(() => document.documentElement.dataset.themePref))
+      .toBe("system");
+    await expect
+      .poll(() => page.evaluate(() => document.documentElement.dataset.theme))
+      .toBe("light");
 
     await page.emulateMedia({ colorScheme: "dark" });
     await expect
