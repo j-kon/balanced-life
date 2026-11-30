@@ -126,12 +126,12 @@ export function registerPublicRoutes(router: EdgeRouter, sql: SqlClient) {
       sql`SELECT month, title, description FROM public.monthly_themes ORDER BY month ASC`,
       sql`SELECT date FROM public.devotionals WHERE published = true`,
     ]);
-    return themes.map((t) => ({
+    return themes.map((t: Record<string, unknown>) => ({
       month: Number(t.month),
       title: String(t.title),
       description: String(t.description),
       publishedReadings: rows.filter(
-        (r) => Number(String(r.date).slice(5, 7)) === Number(t.month),
+        (r: Record<string, unknown>) => Number(String(r.date).slice(5, 7)) === Number(t.month),
       ).length,
     }));
   });
@@ -163,12 +163,12 @@ export function registerPublicRoutes(router: EdgeRouter, sql: SqlClient) {
         sql`SELECT devotional_id FROM public.reading_progress WHERE user_id = ${ctx.user.id}`,
         sql`SELECT devotional_id FROM public.bookmarks WHERE user_id = ${ctx.user.id}`,
       ]);
-      completedIds = new Set(prog.map((r) => Number(r.devotional_id)));
-      savedIds = new Set(bm.map((r) => Number(r.devotional_id)));
+      completedIds = new Set(prog.map((r: Record<string, unknown>) => Number(r.devotional_id)));
+      savedIds = new Set(bm.map((r: Record<string, unknown>) => Number(r.devotional_id)));
     }
 
     return rows
-      .filter((e) => {
+      .filter((e: Record<string, unknown>) => {
         const mNum = Number(String(e.date).slice(5, 7));
         if (month && month !== "all" && !Number.isNaN(Number(month)) && mNum !== Number(month)) {
           return false;
@@ -180,7 +180,7 @@ export function registerPublicRoutes(router: EdgeRouter, sql: SqlClient) {
         }
         return true;
       })
-      .map((e) => ({
+      .map((e: Record<string, unknown>) => ({
         id: Number(e.id),
         date: String(e.date),
         title: String(e.title),
@@ -256,8 +256,8 @@ export function registerPublicRoutes(router: EdgeRouter, sql: SqlClient) {
     ]);
 
     const accessibleIds = publishedList
-      .filter((item) => Boolean(item.sample) || premiumAllowed)
-      .map((item) => Number(item.id));
+      .filter((item: Record<string, unknown>) => Boolean(item.sample) || premiumAllowed)
+      .map((item: Record<string, unknown>) => Number(item.id));
     const idx = accessibleIds.indexOf(id);
 
     return {
@@ -337,7 +337,7 @@ export function registerPublicRoutes(router: EdgeRouter, sql: SqlClient) {
     const accessToken = newToken(24);
     const expiresAt = new Date(Date.now() + 30 * 86400000).toISOString();
 
-    const created = await sql.begin(async (tx) => {
+    const created = await sql.begin(async (tx: SqlClient) => {
       const [order] = await tx`
         INSERT INTO public.printed_orders (
           order_number, user_id, full_name, email, phone,

@@ -94,10 +94,14 @@ export function PwaManager() {
   // 2. Service worker registration & safe update detection
   useEffect(() => {
     if (typeof window === "undefined" || !("serviceWorker" in navigator)) return;
+    const hadController = Boolean(navigator.serviceWorker.controller);
     let refreshing = false;
 
     const onControllerChange = () => {
-      if (refreshing) return;
+      // Only reload when replacing an existing controller (explicit app update).
+      // First-time clients.claim() transitions controller from null -> active and
+      // must never trigger a disruptive reload during initial navigation.
+      if (!hadController || refreshing) return;
       refreshing = true;
       window.location.reload();
     };
