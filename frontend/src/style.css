@@ -4201,3 +4201,245 @@ dialog.mobile-more-dialog::backdrop {
     justify-content: flex-end;
   }
 }
+
+/* ============================================================================
+ * Phase 1–5 Premium UI/UX Refinement Layer
+ * Preserves Burgundy (#570008), Cream (#FAF5ED), Gold (#D5A52B) & Charcoal
+ * across Light, Dark, and System themes with reduced-motion accessibility.
+ * ============================================================================ */
+:root {
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 24px;
+  --space-6: 36px;
+  --radius-sm: 10px;
+  --radius-md: 14px;
+  --radius-lg: 20px;
+  --radius-pill: 999px;
+  --dur-fast: 140ms;
+  --dur-normal: 220ms;
+  --ease-smooth: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* Prevent horizontal page overflow down to 320px */
+html,
+body {
+  overflow-x: clip;
+}
+
+.panel,
+.card,
+.entry-card,
+.reading,
+.page-heading,
+.notif-item {
+  min-width: 0;
+  overflow-wrap: break-word;
+}
+
+/* Tactile button & interactive feedback (compositor-only, reduced-motion safe) */
+.button {
+  transition:
+    background-color var(--dur-fast) ease,
+    border-color var(--dur-fast) ease,
+    color var(--dur-fast) ease,
+    box-shadow var(--dur-fast) ease;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .button {
+    transition:
+      background-color var(--dur-fast) ease,
+      border-color var(--dur-fast) ease,
+      color var(--dur-fast) ease,
+      box-shadow var(--dur-fast) ease,
+      transform var(--dur-fast) var(--ease-smooth);
+  }
+  .button:active:not(:disabled) {
+    transform: scale(0.985);
+  }
+  .reader-main,
+  .reading-wrap {
+    animation: blPageEnter var(--dur-normal) var(--ease-smooth) both;
+  }
+}
+
+@keyframes blPageEnter {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+/* Page-specific loading skeletons (static by default; opt-in pulse when motion allowed) */
+.sk-block {
+  border-radius: var(--radius-md);
+  background: var(--bg-surface-muted);
+  border: 1px solid var(--border);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .sk-block {
+    animation: blSkeletonPulse 1.6s ease-in-out infinite;
+  }
+}
+
+@keyframes blSkeletonPulse {
+  0%,
+  100% {
+    opacity: 0.55;
+  }
+  50% {
+    opacity: 0.92;
+  }
+}
+
+.skeleton-dashboard {
+  display: grid;
+  gap: var(--space-4);
+}
+.skeleton-dashboard .sk-hero {
+  height: 148px;
+}
+.skeleton-dashboard .sk-kpi-row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+  gap: var(--space-3);
+}
+.skeleton-dashboard .sk-kpi {
+  height: 82px;
+}
+.skeleton-dashboard .sk-card-lg {
+  height: 220px;
+}
+
+.skeleton-reading {
+  display: grid;
+  gap: var(--space-4);
+  max-width: 68ch;
+  margin: 0 auto;
+}
+.skeleton-reading .sk-eyebrow {
+  height: 18px;
+  width: 140px;
+}
+.skeleton-reading .sk-title {
+  height: 44px;
+  width: 78%;
+}
+.skeleton-reading .sk-verse {
+  height: 92px;
+}
+.skeleton-reading .sk-paragraph {
+  height: 112px;
+}
+.skeleton-reading .sk-paragraph.short {
+  height: 76px;
+  width: 86%;
+}
+
+.skeleton-list {
+  display: grid;
+  gap: var(--space-3);
+}
+.skeleton-list .sk-row {
+  height: 96px;
+}
+
+/* Phase 3: Devotional Reading Typography & Adjustable Text Size */
+.reading-controls-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  margin-bottom: var(--space-4);
+}
+
+.reading-size-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-surface-alt);
+  border: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+.reading-size-btn {
+  min-width: 34px;
+  height: 30px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 0.78rem;
+  font-weight: 600;
+  transition: background-color var(--dur-fast) ease, color var(--dur-fast) ease;
+}
+
+.reading-size-btn.active {
+  background: var(--wine);
+  color: var(--wine-contrast);
+}
+
+.reading-size-btn:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.reading {
+  max-width: 68ch;
+  margin-inline: auto;
+}
+
+.reading section p {
+  color: var(--text-reading);
+  line-height: 1.86;
+  letter-spacing: 0.005em;
+}
+
+.reading .verse {
+  border-left: 3px solid var(--gold);
+  border-radius: var(--radius-sm);
+}
+
+.reading[data-reading-size="sm"] section p {
+  font-size: 0.96rem;
+  line-height: 1.78;
+}
+.reading[data-reading-size="md"] section p {
+  font-size: 1.06rem;
+  line-height: 1.86;
+}
+.reading[data-reading-size="lg"] section p {
+  font-size: 1.18rem;
+  line-height: 1.9;
+}
+.reading[data-reading-size="xl"] section p {
+  font-size: 1.3rem;
+  line-height: 1.94;
+}
+
+/* Ultra-compact mobile (320px–390px) heading & spacing polish */
+@media (max-width: 480px) {
+  .page-heading h1 {
+    font-size: clamp(1.65rem, 7vw, 2.2rem);
+    line-height: 1.14;
+  }
+  .reading h1 {
+    font-size: clamp(1.65rem, 7.2vw, 2.25rem);
+    line-height: 1.16;
+  }
+  .container {
+    padding-inline: 16px;
+  }
+}

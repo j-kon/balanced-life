@@ -1,4 +1,4 @@
-const CACHE = "balanced-public-v5";
+const CACHE = "balanced-public-v6";
 const OFFLINE_URL = "/offline";
 const PUBLIC_ASSETS = [
   "/icon.svg",

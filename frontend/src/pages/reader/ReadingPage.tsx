@@ -50,6 +50,19 @@ export function SamplePage() {
   );
 }
 
+const READING_SIZE_KEY = "bl_reading_text_size";
+type ReadingTextSize = "sm" | "md" | "lg" | "xl";
+
+function loadReadingTextSize(): ReadingTextSize {
+  try {
+    const raw = window.localStorage.getItem(READING_SIZE_KEY);
+    if (raw === "sm" || raw === "md" || raw === "lg" || raw === "xl") return raw;
+  } catch {
+    // Ignore storage errors
+  }
+  return "md";
+}
+
 export function ReadingPage() {
   const { id } = useParams();
   const { user, config, toast } = useApp();
@@ -60,7 +73,17 @@ export function ReadingPage() {
   const [journal, setJournal] = useState("");
   const [actionStep, setActionStep] = useState("");
   const [markCompleted, setMarkCompleted] = useState(true);
+  const [textSize, setTextSize] = useState<ReadingTextSize>(() => loadReadingTextSize());
   const [busy, setBusy] = useState(false);
+
+  const changeTextSize = (next: ReadingTextSize) => {
+    setTextSize(next);
+    try {
+      window.localStorage.setItem(READING_SIZE_KEY, next);
+    } catch {
+      // Ignore storage errors
+    }
+  };
 
   useEffect(() => {
     if (!data) return;
@@ -134,22 +157,53 @@ export function ReadingPage() {
         </div>
       )}
       {!data && !error ? (
-        <Loading />
+        <Loading variant="reading" />
       ) : (
         data && (
           <>
-            <div
-              className="reading-steps-strip"
-              aria-label="5-step daily growth guide"
-            >
-              {DAILY_GROWTH_STEPS.map((s) => (
-                <span key={s.step} className="reading-step-pill">
-                  <strong>{s.step}.</strong> {s.title}
-                </span>
-              ))}
+            <div className="reading-controls-row">
+              <div
+                className="reading-steps-strip"
+                aria-label="5-step daily growth guide"
+              >
+                {DAILY_GROWTH_STEPS.map((s) => (
+                  <span key={s.step} className="reading-step-pill">
+                    <strong>{s.step}.</strong> {s.title}
+                  </span>
+                ))}
+              </div>
+              <div
+                className="reading-size-control"
+                role="group"
+                aria-label="Adjust reading text size"
+              >
+                {(
+                  [
+                    ["sm", "A−", "Small text"],
+                    ["md", "A", "Default text"],
+                    ["lg", "A+", "Large text"],
+                    ["xl", "A++", "Extra large text"],
+                  ] as const
+                ).map(([sizeKey, label, ariaLabel]) => (
+                  <button
+                    key={sizeKey}
+                    type="button"
+                    aria-label={ariaLabel}
+                    aria-pressed={textSize === sizeKey}
+                    className={
+                      textSize === sizeKey
+                        ? "reading-size-btn active"
+                        : "reading-size-btn"
+                    }
+                    onClick={() => changeTextSize(sizeKey)}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
             </div>
 
-            <article className="reading">
+            <article className="reading" data-reading-size={textSize}>
               <div className="reading-meta">
                 <span>{dateLabel(data.date)}</span>
                 <span>{data.theme}</span>
