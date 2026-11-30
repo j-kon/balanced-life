@@ -9,6 +9,7 @@ const FORWARDED_REQUEST_HEADERS = [
   "sec-fetch-site",
   "user-agent",
   "x-requested-with",
+  "x-request-id",
 ];
 
 type PagesEnv = {
@@ -42,6 +43,10 @@ export const onRequest = async (context: {
     const val = request.headers.get(name);
     if (val !== null) headers.set(name, val);
   }
+  const requestId =
+    (request.headers.get("x-request-id") || "").trim().slice(0, 64) ||
+    crypto.randomUUID();
+  headers.set("x-request-id", requestId);
   headers.set("x-balanced-proxy-secret", proxySecret);
   headers.set("x-balanced-proxy-app", "admin");
 
@@ -64,6 +69,9 @@ export const onRequest = async (context: {
   const respHeaders = new Headers(upstream.headers);
   respHeaders.set("Cache-Control", "no-store");
   respHeaders.set("X-Content-Type-Options", "nosniff");
+  if (!respHeaders.get("X-Request-Id")) {
+    respHeaders.set("X-Request-Id", requestId);
+  }
 
   return new Response(upstream.body, {
     status: upstream.status,

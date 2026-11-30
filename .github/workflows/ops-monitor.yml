@@ -1,0 +1,37 @@
+name: Production Uptime & Health Monitor
+
+on:
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+    inputs:
+      simulate_failure:
+        description: "Simulate an outage to test alert delivery without affecting production"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  monitor:
+    name: Probe Reader, Admin, Liveness & Readiness
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24 LTS
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Run uptime, liveness and readiness monitor
+        env:
+          ALERT_WEBHOOK_URL: ${{ secrets.ALERT_WEBHOOK_URL }}
+        run: |
+          if [ "${{ inputs.simulate_failure }}" = "true" ]; then
+            node scripts/ops/monitor-health.mjs --simulate-failure
+          else
+            node scripts/ops/monitor-health.mjs
+          fi

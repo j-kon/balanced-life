@@ -1,4 +1,5 @@
 import { Component, type ErrorInfo, type ReactNode } from "react";
+import { reportClientError } from "../lib/telemetry";
 
 type Props = {
   children: ReactNode;
@@ -23,8 +24,11 @@ export class AppErrorBoundary extends Component<Props, State> {
     };
   }
 
-  componentDidCatch(error: Error, info: ErrorInfo) {
-    console.error("Balanced Life render boundary caught error:", error, info);
+  componentDidCatch(error: Error, _info: ErrorInfo) {
+    reportClientError({
+      source: "render_boundary",
+      message: error?.message || "Unexpected reader render error",
+    });
   }
 
   render() {
