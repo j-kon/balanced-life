@@ -44,6 +44,9 @@ jobs:
       - name: Run Edge Function contract & telemetry redaction tests
         run: ./node_modules/.bin/tsx --test tests/edge-contracts.test.ts
 
+      - name: Run Resend email, templates, webhook & password recovery tests
+        run: ./node_modules/.bin/tsx --test tests/email-resend-recovery.test.ts
+
       - name: Audit production dependencies
         run: npm audit --omit=dev
 

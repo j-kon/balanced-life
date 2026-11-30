@@ -3,7 +3,10 @@ import { getEdgeConfig } from "../_shared/config.ts";
 import { getSql } from "../_shared/db.ts";
 import { safeEqualStrings } from "../_shared/crypto.ts";
 import { jsonResponse } from "../_shared/http.ts";
-import { runEmailWorkerBatch } from "../_shared/workers.ts";
+import {
+  evaluateScheduledEmailReminders,
+  runEmailWorkerBatch,
+} from "../_shared/workers.ts";
 import { runFullNotificationWorkerCycle } from "../_shared/notifications.ts";
 import { logStructuredError, sanitizeRequestId } from "../_shared/telemetry.ts";
 
@@ -87,10 +90,22 @@ Deno.serve(async (req: Request): Promise<Response> => {
         ? await runFullNotificationWorkerCycle(sql, config, { limit: 25 })
         : null;
 
-    const emailQueue =
-      (mode === "email" || mode === "all") && config.email.configured
-        ? await runEmailWorkerBatch(sql, config, 25)
-        : { skipped: true, reason: mode === "notifications" ? "notification_only_mode" : "email_disabled" };
+    const emailEnabledForMode =
+      (mode === "email" || mode === "all") && config.email.enabled && config.email.configured;
+
+    const emailReminders = emailEnabledForMode
+      ? await evaluateScheduledEmailReminders(sql, config)
+      : {
+          skipped: true,
+          reason: mode === "notifications" ? "notification_only_mode" : "email_disabled",
+        };
+
+    const emailQueue = emailEnabledForMode
+      ? await runEmailWorkerBatch(sql, config, 25)
+      : {
+          skipped: true,
+          reason: mode === "notifications" ? "notification_only_mode" : "email_disabled",
+        };
 
     return jsonResponse(
       {
@@ -99,6 +114,7 @@ Deno.serve(async (req: Request): Promise<Response> => {
         requestId,
         timestamp: new Date().toISOString(),
         notifications,
+        emailReminders,
         emailQueue,
       },
       200,
