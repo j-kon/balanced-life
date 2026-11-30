@@ -395,7 +395,7 @@ test.describe("End-to-End Production Workflows", () => {
 
     await page.goto("/install");
     await expect(
-      page.getByRole("heading", { name: /Install .* on Your Phone/i }),
+      page.getByRole("heading", { name: /Install .*Balanced Life/i }),
     ).toBeVisible();
 
     await page.goto("/forgot-password");

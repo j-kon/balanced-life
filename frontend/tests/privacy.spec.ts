@@ -32,7 +32,10 @@ test.describe("Filesystem & PWA Privacy Boundaries", () => {
     const swSource = await swRes.text();
     expect(swSource).toContain("/manifest.webmanifest");
     expect(swSource).toContain("/icon.svg");
-    expect(swSource).not.toContain("/api/");
+    // Service worker must explicitly bypass /api/ requests and never cache API payloads
+    expect(swSource).toContain('url.pathname.startsWith("/api/")');
+    const assetsBlock = swSource.match(/PUBLIC_ASSETS\s*=\s*\[([\s\S]*?)\]/)?.[1] || "";
+    expect(assetsBlock).not.toContain("/api/");
   });
 });
 
