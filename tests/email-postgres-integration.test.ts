@@ -555,7 +555,8 @@ if (!PG_URL) {
         (${Number(paidReader.id)}, true, '06:30', 'UTC', ${nowIso})
     `;
 
-    // Grant active 2027 digital entitlement ONLY to paidReader
+    // Grant active digital entitlement ONLY to paidReader (already started, valid through 2028)
+    const activeStartIso = new Date(Date.now() - 86_400_000).toISOString();
     await sql`
       INSERT INTO public.digital_entitlements (
         user_id, edition_year, access_type, access_scope, status,
@@ -563,7 +564,7 @@ if (!PG_URL) {
         legacy_persistent, legacy_review_required, grant_reason, granted_at, updated_at
       ) VALUES (
         ${Number(paidReader.id)}, 2027, 'paid', 'edition_2027', 'active',
-        '2027-01-01T00:00:00.000Z', '2028-01-01T00:00:00.000Z', 12, 0,
+        ${activeStartIso}, '2028-01-01T00:00:00.000Z', 12, 0,
         false, false, 'Integration test', ${nowIso}, ${nowIso}
       )
     `;
