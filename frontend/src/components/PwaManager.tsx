@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { Link, useLocation } from "react-router-dom";
 import { Download, RefreshCw, Smartphone, Wifi, WifiOff, X } from "lucide-react";
+import { useApp } from "../context/AppContext";
 import { detectPwaPlatform, isStandaloneDisplayMode } from "../utils/pwa";
 
 export interface BeforeInstallPromptEvent extends Event {
@@ -57,6 +58,7 @@ function markDismissed() {
 }
 
 export function PwaManager() {
+  const { user } = useApp();
   const { pathname } = useLocation();
   const [standalone, setStandalone] = useState<boolean>(() => isStandaloneDisplayMode());
   const [canInstall, setCanInstall] = useState<boolean>(() => Boolean(deferredInstallEvent));
@@ -156,8 +158,14 @@ export function PwaManager() {
 
   const platform = detectPwaPlatform();
   const isAuthPage = AUTH_PATHS.some((p) => pathname.startsWith(p));
+  const awaitingOnboarding = Boolean(user && !user.onboardingCompletedAt);
   const showInstallBanner =
-    !standalone && !dismissed && !isAuthPage && pathname !== "/install" && (canInstall || platform === "ios");
+    !standalone &&
+    !dismissed &&
+    !awaitingOnboarding &&
+    !isAuthPage &&
+    pathname !== "/install" &&
+    (canInstall || platform === "ios");
 
   return (
     <>

@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { type ReactNode } from "react";
 import { Link } from "react-router-dom";
 import {
   ArrowUpRight,
@@ -6,31 +6,67 @@ import {
   Bookmark,
   Calendar,
   CheckCircle2,
-  Download,
   Heart,
   Lock,
   Monitor,
   Moon,
   PenLine,
-  Share2,
-  Smartphone,
   Sparkles,
   Sun,
   TrendingUp,
-  X,
 } from "lucide-react";
 import { useApp } from "../context/AppContext";
 import { useTheme, type ThemePreference } from "../context/ThemeContext";
 import { dateLabel, daysUntil2027 } from "../api";
 import type { Entry } from "../types";
 
-export const Loading = () => (
-  <div className="skeletons" aria-label="Loading" role="status">
-    <div />
-    <div />
-    <div />
-  </div>
-);
+export const Loading = ({
+  variant = "cards",
+}: {
+  variant?: "cards" | "dashboard" | "reading" | "list";
+}) => {
+  if (variant === "dashboard") {
+    return (
+      <div className="skeleton-dashboard" aria-label="Loading dashboard" role="status">
+        <div className="sk-block sk-hero" />
+        <div className="sk-kpi-row">
+          <div className="sk-block sk-kpi" />
+          <div className="sk-block sk-kpi" />
+          <div className="sk-block sk-kpi" />
+          <div className="sk-block sk-kpi" />
+        </div>
+        <div className="sk-block sk-card-lg" />
+      </div>
+    );
+  }
+  if (variant === "reading") {
+    return (
+      <div className="skeleton-reading" aria-label="Loading devotional" role="status">
+        <div className="sk-block sk-eyebrow" />
+        <div className="sk-block sk-title" />
+        <div className="sk-block sk-verse" />
+        <div className="sk-block sk-paragraph" />
+        <div className="sk-block sk-paragraph short" />
+      </div>
+    );
+  }
+  if (variant === "list") {
+    return (
+      <div className="skeleton-list" aria-label="Loading items" role="status">
+        <div className="sk-block sk-row" />
+        <div className="sk-block sk-row" />
+        <div className="sk-block sk-row" />
+      </div>
+    );
+  }
+  return (
+    <div className="skeletons" aria-label="Loading" role="status">
+      <div />
+      <div />
+      <div />
+    </div>
+  );
+};
 
 export const ErrorBox = ({ message }: { message: string }) =>
   message ? (
@@ -279,149 +315,6 @@ export function FiveStepFramework({ compact = false }: { compact?: boolean }) {
   );
 }
 
-interface BeforeInstallPromptEvent extends Event {
-  prompt: () => Promise<void>;
-  userChoice: Promise<{ outcome: "accepted" | "dismissed" }>;
-}
-
 export function PwaInstallBanner() {
-  const { user } = useApp();
-  const [deferredPrompt, setDeferredPrompt] =
-    useState<BeforeInstallPromptEvent | null>(null);
-  const [isStandalone, setIsStandalone] = useState(false);
-  const [isIos, setIsIos] = useState(false);
-  const [showGuide, setShowGuide] = useState(false);
-  const [dismissed, setDismissed] = useState(() => {
-    try {
-      return localStorage.getItem("bld_pwa_dismissed") === "1";
-    } catch {
-      return false;
-    }
-  });
-
-  useEffect(() => {
-    const standalone =
-      window.matchMedia?.("(display-mode: standalone)")?.matches ||
-      (window.navigator as { standalone?: boolean }).standalone === true;
-    setIsStandalone(Boolean(standalone));
-
-    const ua = window.navigator.userAgent || "";
-    const iosDevice = /iPad|iPhone|iPod/.test(ua);
-    setIsIos(iosDevice);
-
-    const onBeforeInstallPrompt = (e: Event) => {
-      e.preventDefault();
-      setDeferredPrompt(e as BeforeInstallPromptEvent);
-    };
-    const onAppInstalled = () => {
-      setIsStandalone(true);
-      setDeferredPrompt(null);
-    };
-
-    window.addEventListener("beforeinstallprompt", onBeforeInstallPrompt);
-    window.addEventListener("appinstalled", onAppInstalled);
-    return () => {
-      window.removeEventListener("beforeinstallprompt", onBeforeInstallPrompt);
-      window.removeEventListener("appinstalled", onAppInstalled);
-    };
-  }, []);
-
-  // Wait until newly registered reader completes or dismisses initial onboarding before showing PWA install prompts
-  if ((user && !user.onboardingCompletedAt) || isStandalone || dismissed) {
-    return null;
-  }
-
-  const dismiss = () => {
-    setDismissed(true);
-    try {
-      localStorage.setItem("bld_pwa_dismissed", "1");
-    } catch {
-      // ignore storage errors
-    }
-  };
-
-  return (
-    <div className="pwa-banner" role="region" aria-label="Install mobile app">
-      <div className="pwa-banner-main">
-        <Smartphone size={20} className="pwa-icon" />
-        <div>
-          <strong>Install The Balanced Life Devotional on your phone</strong>
-          <p>
-            Add this devotional to your home screen for one-tap daily reading,
-            reflection, and growth tracking.
-          </p>
-        </div>
-        <div className="pwa-banner-actions">
-          {deferredPrompt ? (
-            <button
-              type="button"
-              className="button small"
-              onClick={async () => {
-                await deferredPrompt.prompt();
-                const choice = await deferredPrompt.userChoice;
-                if (choice.outcome === "accepted") {
-                  setDeferredPrompt(null);
-                }
-              }}
-            >
-              <Download size={15} /> Install app
-            </button>
-          ) : (
-            <button
-              type="button"
-              className="button outline small"
-              onClick={() => setShowGuide(!showGuide)}
-            >
-              <Share2 size={15} />{" "}
-              {showGuide
-                ? "Hide guide"
-                : isIos
-                  ? "iPhone install steps"
-                  : "How to install"}
-            </button>
-          )}
-          <button
-            type="button"
-            className="icon-button"
-            aria-label="Dismiss install banner"
-            onClick={dismiss}
-          >
-            <X size={16} />
-          </button>
-        </div>
-      </div>
-      {showGuide && (
-        <div className="pwa-guide">
-          <div>
-            <strong>iPhone & iPad (Safari):</strong>
-            <ol>
-              <li>
-                Tap the <strong>Share</strong> button at the bottom of Safari.
-              </li>
-              <li>
-                Scroll down and tap <strong>Add to Home Screen</strong>.
-              </li>
-              <li>
-                Tap <strong>Add</strong> in the top corner to launch the
-                devotional as a full-screen app.
-              </li>
-            </ol>
-          </div>
-          <div>
-            <strong>Android (Chrome):</strong>
-            <ol>
-              <li>
-                Tap the browser menu (<strong>⋮</strong>) in the top-right
-                corner.
-              </li>
-              <li>
-                Select <strong>Install app</strong> or{" "}
-                <strong>Add to Home screen</strong>.
-              </li>
-            </ol>
-          </div>
-        </div>
-      )}
-    </div>
-  );
+  return null;
 }

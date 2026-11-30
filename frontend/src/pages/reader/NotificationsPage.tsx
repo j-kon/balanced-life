@@ -163,7 +163,7 @@ export function NotificationsCenterPage() {
 
       <ErrorBox message={error} />
       {!data && !error ? (
-        <Loading />
+        <Loading variant="list" />
       ) : events.length === 0 ? (
         <div className="empty-stage">
           <Empty

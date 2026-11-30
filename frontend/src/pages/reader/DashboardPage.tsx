@@ -278,6 +278,9 @@ export function DashboardPage() {
   const [verifyBusy, setVerifyBusy] = useState(false);
 
   const firstName = user?.name.split(" ")[0] || "Reader";
+  const hour = new Date().getHours();
+  const timeGreeting =
+    hour < 12 ? "Good morning" : hour < 17 ? "Good afternoon" : "Good evening";
   const priceKobo = config.settings.digitalEditionPriceKobo || 350000;
   const printedPriceKobo = config.settings.hardcoverPriceKobo || 500000;
   const unreadNotifications =
@@ -328,7 +331,7 @@ export function DashboardPage() {
     if (accessStatus === "active" || accessStatus === "expiring_soon") {
       return (
         <>
-          <h1>Welcome back, {firstName}.</h1>
+          <h1>{timeGreeting}, {firstName}.</h1>
           <p>
             Connect with Jesus · Learn · Reflect · Apply · Track Your Growth
           </p>
@@ -414,7 +417,7 @@ export function DashboardPage() {
 
       <ErrorBox message={error} />
       {!data && !error ? (
-        <Loading />
+        <Loading variant="dashboard" />
       ) : (
         data && (
           <>

@@ -3600,3 +3600,69 @@ dialog.admin-confirm-dialog::backdrop {
     grid-template-columns: 1fr;
   }
 }
+
+/* ============================================================================
+ * Phase 6: Admin Portal Design Tokens, Sticky Responsive Tables & Mobile Guard
+ * ============================================================================ */
+:root {
+  --radius-sm: 10px;
+  --radius-md: 14px;
+  --radius-lg: 18px;
+  --shadow-card: 0 8px 24px rgba(48, 43, 41, 0.06);
+  --dur-fast: 140ms;
+}
+
+html,
+body {
+  overflow-x: clip;
+}
+
+.admin-main,
+.admin-section,
+.panel,
+.card {
+  min-width: 0;
+  overflow-wrap: break-word;
+}
+
+/* Responsive tables with sticky headers and keyboard-friendly horizontal scroll */
+.table-wrap,
+.table-wrapper {
+  overflow-x: auto;
+  max-inline-size: 100%;
+  -webkit-overflow-scrolling: touch;
+  border-radius: var(--radius-sm);
+}
+
+.table-wrap table,
+.table-wrapper table {
+  border-collapse: separate;
+  border-spacing: 0;
+  width: 100%;
+}
+
+.table-wrap thead th,
+.table-wrapper thead th {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 1;
+  background: var(--cream);
+  white-space: nowrap;
+}
+
+.table-wrap tbody tr:hover,
+.table-wrapper tbody tr:hover {
+  background: rgba(87, 0, 8, 0.03);
+}
+
+@media (max-width: 480px) {
+  .container {
+    padding-inline: 16px;
+  }
+  .admin-auth-card {
+    padding: 22px 18px;
+  }
+  h1 {
+    font-size: clamp(1.6rem, 6.8vw, 2.2rem);
+  }
+}
