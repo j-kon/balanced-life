@@ -559,24 +559,10 @@ export function registerReaderRoutes(router: EdgeRouter, sql: SqlClient) {
     const reference = `BLD_${user.id}_${newToken(6)}`;
 
     if (data.paymentMethod === "bank_transfer") {
-      if (!settings.bankTransferEnabled) {
-        throw new HttpError(400, "Bank transfer is currently disabled.");
-      }
-      const [purchase] = await sql`
-        INSERT INTO public.digital_purchases (
-          user_id, product_code, product_name, amount_kobo, currency,
-          payment_method, reference, transfer_reference, payer_note,
-          status, duration_months, is_renewal, created_at, updated_at
-        ) VALUES (
-          ${user.id}, 'digital_2027', 'The Balanced Life Devotional — 2027 Digital Edition',
-          ${settings.digitalEditionPriceKobo}, ${data.currency},
-          'bank_transfer', ${reference}, ${data.transferReference}, ${data.payerNote},
-          ${data.transferReference ? "verifying_transfer" : "pending"},
-          ${settings.digitalAccessDurationMonths}, false, ${nowIso}, ${nowIso}
-        )
-        RETURNING *
-      `;
-      return { purchase, reference };
+      throw new HttpError(
+        410,
+        "Legacy bank transfer checkout has been retired. Use POST /api/v1/bank-transfers/initiate for verified direct bank transfers.",
+      );
     }
 
     const init = await initializePaystackTransaction(ctx.config, {
@@ -610,24 +596,11 @@ export function registerReaderRoutes(router: EdgeRouter, sql: SqlClient) {
   });
 
   router.post("/api/v1/digital-purchases/:id/transfer-proof", async (ctx) => {
-    const user = requireUser(ctx);
-    const id = z.coerce.number().int().positive().parse(ctx.params.id);
-    const data = z.object({
-      transferReference: z.string().trim().min(3).max(120),
-      payerNote: z.string().trim().max(1000).default(""),
-    }).parse(ctx.body);
-    const nowIso = new Date().toISOString();
-    const [updated] = await sql`
-      UPDATE public.digital_purchases
-      SET transfer_reference = ${data.transferReference},
-          payer_note = ${data.payerNote},
-          status = 'verifying_transfer',
-          updated_at = ${nowIso}
-      WHERE id = ${id} AND user_id = ${user.id} AND payment_method = 'bank_transfer'
-      RETURNING *
-    `;
-    if (!updated) throw new HttpError(404, "Bank transfer purchase not found.");
-    return { purchase: updated };
+    requireUser(ctx);
+    throw new HttpError(
+      410,
+      "Legacy transfer-proof submission has been retired. Use POST /api/v1/bank-transfers/:id/submit.",
+    );
   });
 
   router.get("/api/v1/me/digital-edition", async (ctx) => {
@@ -705,24 +678,10 @@ export function registerReaderRoutes(router: EdgeRouter, sql: SqlClient) {
     const reference = `BLD_${user.id}_${newToken(6)}`;
 
     if (data.paymentMethod === "bank_transfer") {
-      if (!settings.bankTransferEnabled) {
-        throw new HttpError(400, "Bank transfer is currently disabled.");
-      }
-      const [purchase] = await sql`
-        INSERT INTO public.digital_purchases (
-          user_id, product_code, product_name, amount_kobo, currency,
-          payment_method, reference, transfer_reference, payer_note,
-          status, duration_months, is_renewal, created_at, updated_at
-        ) VALUES (
-          ${user.id}, 'digital_2027', 'The Balanced Life Devotional — 2027 Digital Edition',
-          ${settings.digitalEditionPriceKobo}, ${data.currency},
-          'bank_transfer', ${reference}, ${data.transferReference}, ${data.payerNote},
-          ${data.transferReference ? "verifying_transfer" : "pending"},
-          ${settings.digitalAccessDurationMonths}, false, ${nowIso}, ${nowIso}
-        )
-        RETURNING *
-      `;
-      return { purchase, reference };
+      throw new HttpError(
+        410,
+        "Legacy bank transfer checkout has been retired. Use POST /api/v1/bank-transfers/initiate for verified direct bank transfers.",
+      );
     }
 
     const init = await initializePaystackTransaction(ctx.config, {

@@ -35,6 +35,9 @@ const ThemesPage = lazy(() =>
 const BookstorePage = lazy(() =>
   import("./pages/public/CommercePages").then((m) => ({ default: m.BookstorePage })),
 );
+const BulkOrdersPage = lazy(() =>
+  import("./pages/public/CommercePages").then((m) => ({ default: m.BulkOrdersPage })),
+);
 const ContactPage = lazy(() =>
   import("./pages/public/CommercePages").then((m) => ({ default: m.ContactPage })),
 );
@@ -270,6 +273,14 @@ export default function App() {
             <Route
               path="/bulk-orders"
               element={<Navigate to="/contact" replace />}
+            />
+            <Route
+              path="/bulk-quotation"
+              element={
+                <ContextualAppOrPublicPage>
+                  <BulkOrdersPage />
+                </ContextualAppOrPublicPage>
+              }
             />
             <Route
               path="/contact"

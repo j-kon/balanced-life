@@ -438,26 +438,8 @@ export function DigitalOrdersPage({
                       >
                         Manage
                       </button>
-                      {canWriteOrders && dp.id > 0 && dp.status !== "succeeded" && (
-                        <button
-                          type="button"
-                          className="button small"
-                          disabled={busy}
-                          onClick={() =>
-                            save(
-                              `/admin/digital-purchases/${dp.id}/reconcile`,
-                              {
-                                action: "approve",
-                                adminNotes:
-                                  reconcileNotes[dp.id] ?? dp.adminNotes,
-                              },
-                              "POST",
-                              `Activated 12-month 2027 Online Access for ${dp.userName}.`,
-                            )
-                          }
-                        >
-                          Verify &amp; Activate
-                        </button>
+                      {canWriteOrders && dp.id > 0 && dp.status !== "succeeded" && dp.paymentMethod === "bank_transfer" && (
+                        <span className="pill">Verify in Payments Ledger</span>
                       )}
                     </div>
                   </td>
@@ -554,27 +536,9 @@ export function DigitalOrdersPage({
           {canWriteOrders && (
             <div className="actions">
               {selectedRecord.id > 0 && selectedRecord.status !== "succeeded" && (
-                <button
-                  type="button"
-                  className="button small"
-                  disabled={busy}
-                  onClick={async () => {
-                    const ok = await save(
-                      `/admin/digital-purchases/${selectedRecord.id}/reconcile`,
-                      {
-                        action: "approve",
-                        adminNotes:
-                          reconcileNotes[selectedRecord.id] ??
-                          selectedRecord.adminNotes,
-                      },
-                      "POST",
-                      `Activated 12-month Online Access for ${selectedRecord.userName}.`,
-                    );
-                    if (ok) setSelectedRecord(null);
-                  }}
-                >
-                  Verify &amp; Activate 12-Month Access
-                </button>
+                <span className="muted" style={{ fontSize: "0.85rem" }}>
+                  Bank transfer approvals must be completed in Payments → Direct Bank Transfer Verification Ledger with confirmed bank transaction ID and MFA.
+                </span>
               )}
               {selectedRecord.id > 0 &&
                 (selectedRecord.status === "pending" ||
