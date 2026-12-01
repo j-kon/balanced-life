@@ -266,8 +266,8 @@ test.describe("Direct Bank Transfer & Payment Verification E2E", () => {
       });
     });
 
-    // 1. Customer Digital Edition Checkout on /online-access
-    await page.goto("/online-access");
+    // 1. Customer Digital Edition Checkout on /digital-edition
+    await page.goto("/digital-edition");
     await expect(page.getByRole("heading", { name: /Pay via Direct Bank Transfer/i })).toBeVisible();
     await page.getByRole("button", { name: /Generate Payment Reference|Start Bank Transfer|Pay via Bank Transfer/i }).click();
 
@@ -284,8 +284,8 @@ test.describe("Direct Bank Transfer & Payment Verification E2E", () => {
 
     await expect(page.getByText(/submitted/i).first()).toBeVisible();
 
-    // 2. Guest Bulk Order Approved Quotation lookup with secure token on /bulk-orders
-    await page.goto("/bulk-orders?bulkOrderId=77&token=BLK_VALID_E2E_TOKEN");
+    // 2. Guest Bulk Order Approved Quotation lookup with secure token on /bulk-quotation
+    await page.goto("/bulk-quotation?bulkOrderId=77&token=BLK_VALID_E2E_TOKEN");
     await expect(page.getByText(/Grace Youth Fellowship/i)).toBeVisible();
     await expect(page.getByRole("heading", { name: /Pay via Direct Bank Transfer/i })).toBeVisible();
 
