@@ -273,10 +273,10 @@ if (!PG_URL) {
     });
     assert.equal(nonOwnerPatch.status, 403);
 
-    // Enable bank_transfer_enabled setting + NGN account as MFA Owner for remaining tests
+    // Enable bankTransferEnabled setting + NGN account as MFA Owner for remaining tests
     await sql`
-      INSERT INTO public.site_settings (key, value, updated_at)
-      VALUES ('bank_transfer_enabled', 'true', ${new Date().toISOString()})
+      INSERT INTO public.settings (key, value)
+      VALUES ('bankTransferEnabled', 'true')
       ON CONFLICT (key) DO UPDATE SET value = 'true'
     `;
     const ownerEnable = await invoke("PATCH", `/api/v1/admin/bank-accounts/${ngnAccountId}`, {
