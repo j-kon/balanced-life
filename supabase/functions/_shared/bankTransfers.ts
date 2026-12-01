@@ -256,11 +256,13 @@ export async function initiateBankTransfer(
 
       const [purchase] = await tx`
         INSERT INTO public.digital_purchases (
-          user_id, edition_year, amount_kobo, currency, duration_months,
-          provider, payment_method, reference, status, created_at, updated_at
+          user_id, product_code, product_name, amount_kobo, currency,
+          payment_method, reference, status, duration_months, created_at, updated_at
         ) VALUES (
-          ${params.userId}, 2027, ${expectedAmountKobo}, ${currency}, ${durationMonths},
-          'bank_transfer', 'bank_transfer', ${paymentReference}, 'pending', ${nowIso}, ${nowIso}
+          ${params.userId}, 'digital_2027',
+          'The Balanced Life Devotional — 2027 Digital Edition',
+          ${expectedAmountKobo}, ${currency},
+          'bank_transfer', ${paymentReference}, 'pending', ${durationMonths}, ${nowIso}, ${nowIso}
         )
         RETURNING id
       `;
@@ -756,6 +758,19 @@ export async function verifyAndActivateBankTransfer(
             ${params.adminNotes || `Verified bank transfer ${receiptNumber}`},
             ${nowIso}, ${nowIso}
           )
+          ON CONFLICT (user_id, edition_year) DO UPDATE SET
+            purchase_id = EXCLUDED.purchase_id,
+            access_type = 'paid',
+            status = 'active',
+            starts_at = EXCLUDED.starts_at,
+            expires_at = EXCLUDED.expires_at,
+            duration_months = EXCLUDED.duration_months,
+            granted_by_admin_id = EXCLUDED.granted_by_admin_id,
+            grant_reason = EXCLUDED.grant_reason,
+            granted_at = EXCLUDED.granted_at,
+            revoked_at = NULL,
+            revoke_reason = '',
+            updated_at = EXCLUDED.updated_at
           RETURNING *
         `;
         entitlement = (ent as Record<string, unknown>) || null;
@@ -843,10 +858,10 @@ export async function verifyAndActivateBankTransfer(
           : `Your bank transfer (${receiptNumber}) has been verified and your order is moving into fulfillment.`;
       await tx`
         INSERT INTO public.notification_events (
-          user_id, type, title, body, action_url, dedupe_key, push_status, created_at
+          user_id, category, title, body, action_url, dedupe_key, push_status, created_at
         ) VALUES (
           ${Number(updatedPayment.user_id)},
-          'purchase_confirmation',
+          ${orderKind === "digital_edition" ? "digital_purchase" : "printed_order"},
           ${notifTitle},
           ${notifBody},
           ${orderKind === "digital_edition" ? "/dashboard" : "/subscription"},
