@@ -108,6 +108,14 @@ test.describe("Direct Bank Transfer & Payment Verification E2E", () => {
       });
     });
 
+    await page.route("**/api/v1/me/subscription", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ subscription: null, payments: [], printedOrders: [] }),
+      });
+    });
+
     await page.route("**/api/v1/me/bulk-orders", async (route) => {
       await route.fulfill({
         status: 200,
