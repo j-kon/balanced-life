@@ -324,6 +324,55 @@ test.describe("Direct Bank Transfer & Payment Verification E2E", () => {
       });
     });
 
+    await adminPage.route("**/api/v1/admin/overview", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          metrics: {
+            readers: 1,
+            activeMemberships: 0,
+            paidMemberships: 0,
+            complimentaryMemberships: 0,
+            expiredMemberships: 0,
+            digitalEditionsSold: 0,
+            pendingDigitalPurchases: 0,
+            published: 0,
+            drafts: 0,
+            approvedReadings: 0,
+            needsRevisionReadings: 0,
+            completions: 0,
+            bookmarks: 0,
+            subscriptionRevenueKobo: 0,
+            digitalRevenueKobo: 0,
+            verifiedRevenueKobo: 0,
+            openInquiries: 0,
+            bulkOrderInquiries: 0,
+            openBulkOrders: 0,
+          },
+          users: [],
+          devotionals: [],
+          themes: [],
+          plans: [],
+          payments: [],
+          digitalPurchases: [],
+          onlineAccessRecords: [],
+          printedOrders: [],
+          bulkOrders: [],
+          inquiries: [],
+          auditLogs: [],
+          settings: {
+            siteTitle: "The Balanced Life Devotional",
+            organizationName: "Cossy Teens Consult Enterprises",
+            bankTransferEnabled: true,
+          },
+          paymentProvider: { configured: false, mode: "unconfigured" },
+          emailProvider: { configured: false },
+          adminSession: { idleTimeoutMinutes: 60 },
+        }),
+      });
+    });
+
     await adminPage.route("**/api/v1/admin/payments", async (route) => {
       await route.fulfill({
         status: 200,
