@@ -271,9 +271,9 @@ test.describe("Direct Bank Transfer & Payment Verification E2E", () => {
     await expect(page.getByRole("heading", { name: /Pay via Direct Bank Transfer/i })).toBeVisible();
     await page.getByRole("button", { name: /Generate Payment Reference|Start Bank Transfer|Pay via Bank Transfer/i }).click();
 
-    await expect(page.getByText("1996043204")).toBeVisible();
-    await expect(page.getByText("Cossy Teens Consult Enterprises")).toBeVisible();
-    await expect(page.getByText(/BLT-DIG-20261201-E2E101/)).toBeVisible();
+    await expect(page.getByText("1996043204").first()).toBeVisible();
+    await expect(page.getByText("Cossy Teens Consult Enterprises", { exact: true }).first()).toBeVisible();
+    await expect(page.getByText(/BLT-DIG-20261201-E2E101/).first()).toBeVisible();
 
     // Fill "I have made the transfer" form
     await page.getByLabel(/Sender.*Name/i).fill("Adaeze E2E Reader");
@@ -286,8 +286,8 @@ test.describe("Direct Bank Transfer & Payment Verification E2E", () => {
 
     // 2. Guest Bulk Order Approved Quotation lookup with secure token on /bulk-quotation
     await page.goto("/bulk-quotation?bulkOrderId=77&token=BLK_VALID_E2E_TOKEN");
-    await expect(page.getByText(/Grace Youth Fellowship/i)).toBeVisible();
-    await expect(page.getByRole("heading", { name: /Pay via Direct Bank Transfer/i })).toBeVisible();
+    await expect(page.getByText(/Grace Youth Fellowship/i).first()).toBeVisible();
+    await expect(page.getByRole("heading", { name: /Pay via Direct Bank Transfer/i }).first()).toBeVisible();
 
     // 3. Admin Verification & CSV Reconciliation on Admin Portal (http://127.0.0.1:5174/payments)
     const adminContext = await browser.newContext();
@@ -429,8 +429,8 @@ test.describe("Direct Bank Transfer & Payment Verification E2E", () => {
     });
 
     await adminPage.goto(`${ADMIN_URL}/payments`);
-    await expect(adminPage.getByText("BLT-DIG-20261201-E2E101")).toBeVisible();
-    await adminPage.getByRole("button", { name: /^Verify$/i }).click();
+    await expect(adminPage.getByText("BLT-DIG-20261201-E2E101").first()).toBeVisible();
+    await adminPage.getByRole("button", { name: /^Verify$/i }).first().click();
 
     // Strict verification dialog requires confirmed bank tx ID, verified amount, and funds-received confirmation
     const dialog = adminPage.getByRole("dialog", { name: /Confirm funds received/i });
@@ -448,14 +448,14 @@ test.describe("Direct Bank Transfer & Payment Verification E2E", () => {
       .getByPlaceholder(/Date,Credit,Reference/i)
       .fill("Date,Credit,Reference,Narration,Sender\n2026-12-01,3500,NIP-STMT-E2E-501,Transfer BLT-DIG-20261201-E2E101,Adaeze");
     await adminPage.getByRole("button", { name: /Preview Matches/i }).click();
-    await expect(adminPage.getByText(/strong match/i)).toBeVisible();
+    await expect(adminPage.getByText(/strong match/i).first()).toBeVisible();
 
     // 4. Customer downloads Official Payment Receipt on /subscription
     await page.goto("/subscription");
-    await expect(page.getByText(/BLT-DIG-20261201-E2E101/)).toBeVisible();
+    await expect(page.getByText(/BLT-DIG-20261201-E2E101/).first()).toBeVisible();
     await page.getByRole("button", { name: /Receipt/i }).first().click();
-    await expect(page.getByText(/BLR-20261201-000101/)).toBeVisible();
-    await expect(page.getByText(/BANK-NIP-E2E-001/)).toBeVisible();
+    await expect(page.getByText(/BLR-20261201-000101/).first()).toBeVisible();
+    await expect(page.getByText(/BANK-NIP-E2E-001/).first()).toBeVisible();
 
     await adminContext.close();
     await readerContext.close();
