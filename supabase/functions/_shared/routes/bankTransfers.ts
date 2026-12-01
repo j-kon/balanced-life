@@ -14,9 +14,12 @@ import {
   formatBankTransferPayment,
   importAndReconcileBankStatementCsv,
   initiateBankTransfer,
+  issueBulkOrderAccessToken,
+  pruneExpiredBankTransferReceipts,
   reviewBankTransferAction,
   submitBankTransferProof,
   verifyAndActivateBankTransfer,
+  verifyBulkOrderAccess,
 } from "../bankTransfers.ts";
 
 export function registerBankTransferRoutes(router: EdgeRouter, sql: SqlClient) {
@@ -27,7 +30,7 @@ export function registerBankTransferRoutes(router: EdgeRouter, sql: SqlClient) {
       getAppSettings(sql),
       sql`
         SELECT * FROM public.bank_accounts
-        WHERE enabled = true
+        WHERE enabled = true AND currency = 'NGN'
         ORDER BY is_default DESC, id ASC
       `,
     ]);
@@ -38,7 +41,7 @@ export function registerBankTransferRoutes(router: EdgeRouter, sql: SqlClient) {
       printedPriceKobo: settings.hardcoverPriceKobo || 500000,
       accounts: accounts.map(formatBankAccount),
       verificationNotice:
-        "Bank transfer verification is not instant. Access or order fulfillment is activated once our finance team confirms funds in our bank account.",
+        "Bank transfer verification is not instant. Access or order fulfillment is activated once our finance team confirms cleared funds in our bank account.",
     };
   });
 
@@ -49,6 +52,7 @@ export function registerBankTransferRoutes(router: EdgeRouter, sql: SqlClient) {
         printedOrderId: z.coerce.number().int().positive().optional(),
         printedOrderToken: z.string().trim().max(200).optional(),
         bulkOrderId: z.coerce.number().int().positive().optional(),
+        bulkOrderToken: z.string().trim().max(200).optional(),
         customerName: z.string().trim().max(120).optional(),
         customerEmail: z.email().max(254).optional(),
         currency: z.enum(["NGN", "USD", "GBP"]).default("NGN"),
@@ -63,6 +67,7 @@ export function registerBankTransferRoutes(router: EdgeRouter, sql: SqlClient) {
       printedOrderId: data.printedOrderId,
       printedOrderToken: data.printedOrderToken,
       bulkOrderId: data.bulkOrderId,
+      bulkOrderToken: data.bulkOrderToken,
       currency: data.currency,
     });
   });
@@ -78,6 +83,7 @@ export function registerBankTransferRoutes(router: EdgeRouter, sql: SqlClient) {
         transferDate: z.string().trim().min(4).max(64),
         customerNote: z.string().trim().max(1000).optional(),
         printedOrderToken: z.string().trim().max(200).optional(),
+        bulkOrderToken: z.string().trim().max(200).optional(),
         receipt: z
           .object({
             fileName: z.string().trim().min(1).max(140),
@@ -93,6 +99,7 @@ export function registerBankTransferRoutes(router: EdgeRouter, sql: SqlClient) {
       paymentId,
       userId: ctx.user?.id ?? null,
       printedOrderToken: data.printedOrderToken,
+      bulkOrderToken: data.bulkOrderToken,
       ip: ctx.ip,
       senderName: data.senderName,
       senderBank: data.senderBank,
@@ -102,6 +109,135 @@ export function registerBankTransferRoutes(router: EdgeRouter, sql: SqlClient) {
       customerNote: data.customerNote,
       receipt: data.receipt ?? null,
     });
+  });
+
+  // Guest-capable order-scoped bank transfer status lookup (strictly requires ownership or expiring token)
+  router.get("/api/v1/bank-transfers/order-status", async (ctx) => {
+    const orderKind = (ctx.query.get("orderKind") || "").trim();
+    const orderId = z.coerce.number().int().positive().parse(ctx.query.get("orderId"));
+    const token = (ctx.query.get("token") || "").trim();
+    const nowIso = new Date().toISOString();
+
+    if (orderKind === "printed_order") {
+      const [order] = await sql`SELECT * FROM public.printed_orders WHERE id = ${orderId} LIMIT 1`;
+      if (!order) throw new HttpError(404, "Printed order not found.");
+      const isOwner = Boolean(ctx.user && order.user_id && Number(order.user_id) === ctx.user.id);
+      const validToken = token
+        ? (
+            await sql`
+              SELECT 1 FROM public.printed_order_access_tokens
+              WHERE token_hash = ${tokenHash(token)}
+                AND order_id = ${orderId}
+                AND expires_at > ${nowIso}
+              LIMIT 1
+            `
+          ).length > 0
+        : false;
+      if (!isOwner && !validToken) {
+        throw new HttpError(403, "Order ownership or a valid order access token is required.");
+      }
+      const rows = await sql`
+        SELECT p.*, ba.bank_name, ba.account_name, ba.account_number, ba.currency AS ba_currency,
+               ba.is_default, ba.enabled AS ba_enabled, ba.instructions
+        FROM public.bank_transfer_payments p
+        INNER JOIN public.bank_accounts ba ON ba.id = p.bank_account_id
+        WHERE p.printed_order_id = ${orderId}
+        ORDER BY p.id DESC
+        LIMIT 10
+      `;
+      return {
+        items: rows.map((r) =>
+          formatBankTransferPayment(r, {
+            id: r.bank_account_id,
+            bank_name: r.bank_name,
+            account_name: r.account_name,
+            account_number: r.account_number,
+            currency: r.ba_currency,
+            is_default: r.is_default,
+            enabled: r.ba_enabled,
+            instructions: r.instructions,
+            updated_at: r.updated_at,
+          }),
+        ),
+      };
+    }
+
+    if (orderKind === "bulk_order") {
+      const [bulk] = await sql`SELECT * FROM public.bulk_orders WHERE id = ${orderId} LIMIT 1`;
+      if (!bulk) throw new HttpError(404, "Bulk order not found.");
+      const authorized = await verifyBulkOrderAccess(sql, bulk, ctx.user?.id ?? null, token);
+      if (!authorized) {
+        throw new HttpError(403, "Bulk order ownership or a valid expiring bulk order access token is required.");
+      }
+      const rows = await sql`
+        SELECT p.*, ba.bank_name, ba.account_name, ba.account_number, ba.currency AS ba_currency,
+               ba.is_default, ba.enabled AS ba_enabled, ba.instructions
+        FROM public.bank_transfer_payments p
+        INNER JOIN public.bank_accounts ba ON ba.id = p.bank_account_id
+        WHERE p.bulk_order_id = ${orderId}
+        ORDER BY p.id DESC
+        LIMIT 10
+      `;
+      return {
+        bulkOrder: {
+          id: Number(bulk.id),
+          organizationName: String(bulk.organization_name || ""),
+          contactName: String(bulk.contact_name || ""),
+          quantity: Number(bulk.quantity || 0),
+          status: String(bulk.status || "new"),
+          quotedTotalKobo: bulk.quoted_total_kobo !== null ? Number(bulk.quoted_total_kobo) : null,
+          agreedTotalKobo: bulk.agreed_total_kobo !== null ? Number(bulk.agreed_total_kobo) : null,
+          quotationSummary: String(bulk.quotation_summary || ""),
+        },
+        items: rows.map((r) =>
+          formatBankTransferPayment(r, {
+            id: r.bank_account_id,
+            bank_name: r.bank_name,
+            account_name: r.account_name,
+            account_number: r.account_number,
+            currency: r.ba_currency,
+            is_default: r.is_default,
+            enabled: r.ba_enabled,
+            instructions: r.instructions,
+            updated_at: r.updated_at,
+          }),
+        ),
+      };
+    }
+
+    throw new HttpError(400, "orderKind must be 'printed_order' or 'bulk_order'.");
+  });
+
+  router.get("/api/v1/me/bulk-orders", async (ctx) => {
+    const user = requireUser(ctx);
+    const rows = await sql`
+      SELECT id, contact_name, organization_name, organization_type, quantity,
+             preferred_format, delivery_location, status, unit_price_kobo,
+             quoted_total_kobo, agreed_total_kobo, quotation_summary,
+             fulfillment_status, created_at, updated_at
+      FROM public.bulk_orders
+      WHERE user_id = ${user.id}
+      ORDER BY id DESC
+      LIMIT 25
+    `;
+    return {
+      items: rows.map((r) => ({
+        id: Number(r.id),
+        contactName: String(r.contact_name || ""),
+        organizationName: String(r.organization_name || ""),
+        organizationType: String(r.organization_type || "other"),
+        quantity: Number(r.quantity || 0),
+        preferredFormat: String(r.preferred_format || "printed"),
+        deliveryLocation: String(r.delivery_location || ""),
+        status: String(r.status || "new"),
+        unitPriceKobo: Number(r.unit_price_kobo || 0),
+        quotedTotalKobo: r.quoted_total_kobo !== null ? Number(r.quoted_total_kobo) : null,
+        agreedTotalKobo: r.agreed_total_kobo !== null ? Number(r.agreed_total_kobo) : null,
+        quotationSummary: String(r.quotation_summary || ""),
+        fulfillmentStatus: String(r.fulfillment_status || "pending"),
+        createdAt: String(r.created_at || ""),
+      })),
+    };
   });
 
   router.get("/api/v1/me/bank-transfers", async (ctx) => {
@@ -146,21 +282,34 @@ export function registerBankTransferRoutes(router: EdgeRouter, sql: SqlClient) {
     if (!payment) throw new HttpError(404, "Payment record not found.");
 
     const isAdmin = Boolean(ctx.admin && ctx.admin.mfaVerified);
-    const isOwner = Boolean(ctx.user && Number(payment.user_id) === ctx.user.id);
-    let validPrintedToken = false;
-    if (!isAdmin && !isOwner && payment.printed_order_id && token) {
-      validPrintedToken =
-        (
-          await sql`
-            SELECT 1 FROM public.printed_order_access_tokens
-            WHERE token_hash = ${tokenHash(token)}
-              AND order_id = ${Number(payment.printed_order_id)}
-              AND expires_at > ${new Date().toISOString()}
-            LIMIT 1
-          `
-        ).length > 0;
+    const isOwner = Boolean(ctx.user && payment.user_id && Number(payment.user_id) === ctx.user.id);
+    let validOrderToken = false;
+    if (!isAdmin && !isOwner && token) {
+      if (payment.printed_order_id) {
+        validOrderToken =
+          (
+            await sql`
+              SELECT 1 FROM public.printed_order_access_tokens
+              WHERE token_hash = ${tokenHash(token)}
+                AND order_id = ${Number(payment.printed_order_id)}
+                AND expires_at > ${new Date().toISOString()}
+              LIMIT 1
+            `
+          ).length > 0;
+      } else if (payment.bulk_order_id) {
+        validOrderToken =
+          (
+            await sql`
+              SELECT 1 FROM public.bulk_order_access_tokens
+              WHERE token_hash = ${tokenHash(token)}
+                AND bulk_order_id = ${Number(payment.bulk_order_id)}
+                AND expires_at > ${new Date().toISOString()}
+              LIMIT 1
+            `
+          ).length > 0;
+      }
     }
-    if (!isAdmin && !isOwner && !validPrintedToken) {
+    if (!isAdmin && !isOwner && !validOrderToken) {
       throw new HttpError(403, "Unauthorized to view this payment receipt.");
     }
     if (!["verified", "access_activated"].includes(String(payment.status))) {
@@ -180,7 +329,7 @@ export function registerBankTransferRoutes(router: EdgeRouter, sql: SqlClient) {
         accountName: String(payment.account_name || ""),
         senderName: String(payment.sender_name || ""),
         senderBank: String(payment.sender_bank || ""),
-        transactionReference: String(payment.transaction_reference || ""),
+        transactionReference: String(payment.confirmed_bank_tx_ref || payment.transaction_reference || ""),
         verifiedAt: String(payment.verified_at || ""),
         activatedAt: String(payment.activated_at || ""),
         publisher: "Cossy Teens Consult Enterprises · Abuja, Nigeria",
@@ -254,7 +403,19 @@ export function registerBankTransferRoutes(router: EdgeRouter, sql: SqlClient) {
     return { account: formatBankAccount(updated) };
   });
 
-  // --- Admin Payment Verification Queue, Receipt Preview & Actions ---
+  // --- Admin Bulk Order Access Token Issuance ---
+
+  router.post("/api/v1/admin/bulk-orders/:id/access-token", async (ctx) => {
+    const admin = requireAdminPermission(ctx, "bulk_orders.write");
+    const bulkOrderId = z.coerce.number().int().positive().parse(ctx.params.id);
+    const [bulk] = await sql`SELECT id FROM public.bulk_orders WHERE id = ${bulkOrderId} LIMIT 1`;
+    if (!bulk) throw new HttpError(404, "Bulk order not found.");
+    const issued = await issueBulkOrderAccessToken(sql, bulkOrderId);
+    await logAdminAudit(sql, admin, `Issued expiring access token for bulk order #${bulkOrderId}`, "bulk_order", bulkOrderId);
+    return issued;
+  });
+
+  // --- Admin Payment Verification Queue, Receipt Preview, Retention & Actions ---
 
   router.get("/api/v1/admin/bank-transfers", async (ctx) => {
     requireAdminPermission(ctx, "payments.read");
@@ -280,7 +441,6 @@ export function registerBankTransferRoutes(router: EdgeRouter, sql: SqlClient) {
           LIMIT 200
         `;
 
-    // Flag duplicate transaction references and duplicate receipt hashes across the queue
     const txRefCounts = new Map<string, number>();
     const receiptHashCounts = new Map<string, number>();
     for (const r of rows) {
@@ -293,7 +453,7 @@ export function registerBankTransferRoutes(router: EdgeRouter, sql: SqlClient) {
     const filtered = rows
       .filter((r) => {
         if (!search) return true;
-        const hay = `${r.payment_reference} ${r.customer_name} ${r.customer_email} ${r.sender_name} ${r.transaction_reference} ${r.receipt_number || ""}`.toLowerCase();
+        const hay = `${r.payment_reference} ${r.customer_name} ${r.customer_email} ${r.sender_name} ${r.transaction_reference} ${r.confirmed_bank_tx_ref || ""} ${r.receipt_number || ""}`.toLowerCase();
         return hay.includes(search);
       })
       .map((r) => ({
@@ -316,24 +476,35 @@ export function registerBankTransferRoutes(router: EdgeRouter, sql: SqlClient) {
         ),
       }));
 
-    const [counts] = await sql`
-      SELECT
-        COUNT(*) FILTER (WHERE status IN ('submitted', 'under_verification', 'partial_payment', 'overpayment_review'))::int AS pending_review,
-        COUNT(*) FILTER (WHERE status = 'clarification_requested')::int AS awaiting_clarification,
-        COUNT(*) FILTER (WHERE status IN ('verified', 'access_activated'))::int AS verified_total,
-        COUNT(*) FILTER (WHERE status = 'rejected')::int AS rejected_total,
-        COUNT(*) FILTER (WHERE status = 'refunded')::int AS refunded_total
-      FROM public.bank_transfer_payments
-    `;
+    const [counts, storage] = await Promise.all([
+      sql`
+        SELECT
+          COUNT(*) FILTER (WHERE status IN ('submitted', 'under_verification', 'partial_payment', 'overpayment_review'))::int AS pending_review,
+          COUNT(*) FILTER (WHERE status = 'clarification_requested')::int AS awaiting_clarification,
+          COUNT(*) FILTER (WHERE status IN ('verified', 'access_activated'))::int AS verified_total,
+          COUNT(*) FILTER (WHERE status = 'rejected')::int AS rejected_total,
+          COUNT(*) FILTER (WHERE status = 'refunded')::int AS refunded_total
+        FROM public.bank_transfer_payments
+      `,
+      sql`
+        SELECT COUNT(*)::int AS receipt_count, COALESCE(SUM(size_bytes), 0)::bigint AS total_bytes
+        FROM public.bank_transfer_receipts
+      `,
+    ]);
 
     return {
       items: filtered,
       counts: {
-        pendingReview: Number(counts?.pending_review || 0),
-        awaitingClarification: Number(counts?.awaiting_clarification || 0),
-        verifiedTotal: Number(counts?.verified_total || 0),
-        rejectedTotal: Number(counts?.rejected_total || 0),
-        refundedTotal: Number(counts?.refunded_total || 0),
+        pendingReview: Number(counts[0]?.pending_review || 0),
+        awaitingClarification: Number(counts[0]?.awaiting_clarification || 0),
+        verifiedTotal: Number(counts[0]?.verified_total || 0),
+        rejectedTotal: Number(counts[0]?.rejected_total || 0),
+        refundedTotal: Number(counts[0]?.refunded_total || 0),
+      },
+      storage: {
+        receiptCount: Number(storage[0]?.receipt_count || 0),
+        totalBytes: Number(storage[0]?.total_bytes || 0),
+        limitBytes: 150 * 1024 * 1024,
       },
     };
   });
@@ -358,7 +529,7 @@ export function registerBankTransferRoutes(router: EdgeRouter, sql: SqlClient) {
       WHERE payment_id = ${paymentId}
       LIMIT 1
     `;
-    if (!receipt) throw new HttpError(404, "No uploaded receipt found for this payment.");
+    if (!receipt) throw new HttpError(404, "No uploaded receipt found for this payment (or receipt was pruned per retention policy).");
     return {
       fileName: String(receipt.file_name),
       mimeType: String(receipt.mime_type),
@@ -369,13 +540,36 @@ export function registerBankTransferRoutes(router: EdgeRouter, sql: SqlClient) {
     };
   });
 
+  router.post("/api/v1/admin/bank-transfers/prune-receipts", async (ctx) => {
+    const owner = requireOwner(ctx);
+    const data = z
+      .object({
+        retentionDays: z.coerce.number().int().min(7).max(3650).default(90),
+      })
+      .parse(ctx.body || {});
+    const res = await pruneExpiredBankTransferReceipts(sql, data.retentionDays);
+    await logAdminAudit(
+      sql,
+      owner,
+      `Pruned ${res.prunedCount} bank transfer receipts older than ${data.retentionDays}d (${res.freedBytes} bytes)`,
+      "bank_transfer_receipts",
+      "retention",
+    );
+    return res;
+  });
+
   router.post("/api/v1/admin/bank-transfers/:id/verify", async (ctx) => {
     const admin = requireAdminPermission(ctx, "payments.write");
     const paymentId = z.coerce.number().int().positive().parse(ctx.params.id);
     const data = z
       .object({
         fundsReceivedConfirmed: z.boolean(),
+        receivingBankAccountId: z.coerce.number().int().positive().optional(),
+        confirmedBankTxRef: z.string().trim().max(120).optional(),
         verifiedAmountKobo: z.coerce.number().int().positive().optional(),
+        verifiedCurrency: z.string().trim().min(3).max(8).optional(),
+        overpaymentApproved: z.boolean().optional(),
+        overpaymentHandlingNote: z.string().trim().max(1000).optional(),
         adminNotes: z.string().trim().max(2000).optional(),
         statementLineId: z.coerce.number().int().positive().optional(),
       })
@@ -385,7 +579,12 @@ export function registerBankTransferRoutes(router: EdgeRouter, sql: SqlClient) {
       paymentId,
       admin,
       fundsReceivedConfirmed: data.fundsReceivedConfirmed,
+      receivingBankAccountId: data.receivingBankAccountId,
+      confirmedBankTxRef: data.confirmedBankTxRef,
       verifiedAmountKobo: data.verifiedAmountKobo,
+      verifiedCurrency: data.verifiedCurrency,
+      overpaymentApproved: data.overpaymentApproved,
+      overpaymentHandlingNote: data.overpaymentHandlingNote,
       adminNotes: data.adminNotes,
       statementLineId: data.statementLineId,
     });
@@ -407,6 +606,8 @@ export function registerBankTransferRoutes(router: EdgeRouter, sql: SqlClient) {
         action: z.enum(["under_verification", "request_clarification", "reject", "refund"]),
         message: z.string().trim().max(1500).optional(),
         adminNotes: z.string().trim().max(2000).optional(),
+        refundTransferConfirmed: z.boolean().optional(),
+        refundReference: z.string().trim().max(120).optional(),
       })
       .parse(ctx.body);
 
@@ -416,6 +617,8 @@ export function registerBankTransferRoutes(router: EdgeRouter, sql: SqlClient) {
       action: data.action,
       message: data.message,
       adminNotes: data.adminNotes,
+      refundTransferConfirmed: data.refundTransferConfirmed,
+      refundReference: data.refundReference,
     });
     await logAdminAudit(
       sql,
@@ -440,8 +643,9 @@ export function registerBankTransferRoutes(router: EdgeRouter, sql: SqlClient) {
         LIMIT 30
       `,
       sql`
-        SELECT l.*, p.payment_reference AS suggested_payment_reference
+        SELECT l.*, i.bank_account_id, p.payment_reference AS suggested_payment_reference
         FROM public.bank_statement_lines l
+        INNER JOIN public.bank_statement_imports i ON i.id = l.import_id
         LEFT JOIN public.bank_transfer_payments p ON p.id = l.suggested_payment_id
         ORDER BY l.id DESC
         LIMIT 200
@@ -496,6 +700,8 @@ export function registerBankTransferRoutes(router: EdgeRouter, sql: SqlClient) {
       .object({
         paymentId: z.coerce.number().int().positive(),
         fundsReceivedConfirmed: z.boolean(),
+        overpaymentApproved: z.boolean().optional(),
+        overpaymentHandlingNote: z.string().trim().max(1000).optional(),
         adminNotes: z.string().trim().max(2000).optional(),
       })
       .parse(ctx.body);
@@ -504,6 +710,8 @@ export function registerBankTransferRoutes(router: EdgeRouter, sql: SqlClient) {
       paymentId: data.paymentId,
       admin,
       fundsReceivedConfirmed: data.fundsReceivedConfirmed,
+      overpaymentApproved: data.overpaymentApproved,
+      overpaymentHandlingNote: data.overpaymentHandlingNote,
       adminNotes: data.adminNotes,
       statementLineId: lineId,
     });

@@ -30,6 +30,7 @@ type AdminBankTransferItem = {
   id: number;
   paymentReference: string;
   orderKind: string;
+  bankAccountId: number;
   customerName: string;
   customerEmail: string;
   expectedAmountKobo: number;
@@ -101,7 +102,24 @@ export function BankTransferVerificationSection({
   // Approval confirmation modal state
   const [selectedForVerify, setSelectedForVerify] = useState<AdminBankTransferItem | null>(null);
   const [fundsConfirmed, setFundsConfirmed] = useState(false);
+  const [confirmedBankTxRef, setConfirmedBankTxRef] = useState("");
+  const [verifiedAmountNaira, setVerifiedAmountNaira] = useState("");
+  const [verifiedCurrency, setVerifiedCurrency] = useState("NGN");
+  const [receivingBankAccountId, setReceivingBankAccountId] = useState<number>(0);
+  const [overpaymentApproved, setOverpaymentApproved] = useState(false);
+  const [overpaymentHandlingNote, setOverpaymentHandlingNote] = useState("");
   const [verifyNotes, setVerifyNotes] = useState("");
+
+  // Refund confirmation modal state
+  const [selectedForRefund, setSelectedForRefund] = useState<AdminBankTransferItem | null>(null);
+  const [refundTransferConfirmed, setRefundTransferConfirmed] = useState(false);
+  const [refundReference, setRefundReference] = useState("");
+  const [refundReason, setRefundReason] = useState("");
+  const [storageInfo, setStorageInfo] = useState<{
+    receiptCount: number;
+    totalBytes: number;
+    limitBytes: number;
+  } | null>(null);
 
   // Receipt preview & audit modal state
   const [receiptPreview, setReceiptPreview] = useState<{
@@ -132,12 +150,14 @@ export function BankTransferVerificationSection({
         adminApi<{
           items: AdminBankTransferItem[];
           counts: typeof counts;
+          storage?: { receiptCount: number; totalBytes: number; limitBytes: number };
         }>(`/admin/bank-transfers${qs.toString() ? `?${qs.toString()}` : ""}`),
         adminApi<{ accounts: AdminBankAccount[] }>("/admin/bank-accounts"),
         adminApi<{ lines: StatementLine[] }>("/admin/bank-statements"),
       ]);
       setItems(queueRes.items || []);
       setCounts(queueRes.counts || counts);
+      if (queueRes.storage) setStorageInfo(queueRes.storage);
       setAccounts(accRes.accounts || []);
       if (accRes.accounts?.[0] && !csvAccountId) {
         setCsvAccountId(accRes.accounts[0].id);
@@ -154,20 +174,91 @@ export function BankTransferVerificationSection({
 
   const handleVerifySubmit = async () => {
     if (!selectedForVerify || !fundsConfirmed) return;
+    const parsedNaira = Number(verifiedAmountNaira);
+    if (!Number.isFinite(parsedNaira) || parsedNaira <= 0) {
+      setError("Enter the exact verified amount (in Naira) received in the bank account.");
+      return;
+    }
+    if (confirmedBankTxRef.trim().length < 4) {
+      setError("Enter the confirmed bank transaction identifier from the bank statement or alert.");
+      return;
+    }
+    const verifiedAmountKobo = Math.round(parsedNaira * 100);
+    const isOverpayment = verifiedAmountKobo > selectedForVerify.expectedAmountKobo;
+    if (isOverpayment && (!overpaymentApproved || overpaymentHandlingNote.trim().length < 5)) {
+      setError("Overpayments require explicit acknowledgement and a handling note.");
+      return;
+    }
     setBusy(true);
     setError("");
     setNotice("");
     try {
       await adminApi(`/admin/bank-transfers/${selectedForVerify.id}/verify`, {
         fundsReceivedConfirmed: true,
+        receivingBankAccountId: receivingBankAccountId || selectedForVerify.bankAccountId,
+        confirmedBankTxRef: confirmedBankTxRef.trim(),
+        verifiedAmountKobo,
+        verifiedCurrency,
+        overpaymentApproved: isOverpayment ? overpaymentApproved : undefined,
+        overpaymentHandlingNote: isOverpayment ? overpaymentHandlingNote.trim() : undefined,
         adminNotes: verifyNotes,
       });
       setNotice(`Payment ${selectedForVerify.paymentReference} verified and activated.`);
       setSelectedForVerify(null);
       setFundsConfirmed(false);
+      setConfirmedBankTxRef("");
+      setVerifiedAmountNaira("");
+      setOverpaymentApproved(false);
+      setOverpaymentHandlingNote("");
       setVerifyNotes("");
       await loadAll();
       onMutated?.();
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRefundSubmit = async () => {
+    if (!selectedForRefund || !refundTransferConfirmed || refundReference.trim().length < 3) return;
+    setBusy(true);
+    setError("");
+    setNotice("");
+    try {
+      await adminApi(`/admin/bank-transfers/${selectedForRefund.id}/review`, {
+        action: "refund",
+        message: refundReason.trim() || "Administrator refund",
+        refundTransferConfirmed: true,
+        refundReference: refundReference.trim(),
+      });
+      setNotice(`Payment ${selectedForRefund.paymentReference} marked refunded (${refundReference.trim()}).`);
+      setSelectedForRefund(null);
+      setRefundTransferConfirmed(false);
+      setRefundReference("");
+      setRefundReason("");
+      await loadAll();
+      onMutated?.();
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handlePruneReceipts = async () => {
+    setBusy(true);
+    setError("");
+    setNotice("");
+    try {
+      const res = await adminApi<{ prunedCount: number; freedBytes: number }>(
+        "/admin/bank-transfers/prune-receipts",
+        { retentionDays: 90 },
+      );
+      setNotice(
+        `Retention cleanup complete: pruned ${res.prunedCount} receipt(s), freed ${(res.freedBytes / 1024).toFixed(1)} KB (SHA-256 hashes & audit trail preserved).`,
+      );
+      await loadAll();
     } catch (e) {
       setError((e as Error).message);
     } finally {
@@ -472,6 +563,12 @@ export function BankTransferVerificationSection({
                                   onClick={() => {
                                     setSelectedForVerify(item);
                                     setFundsConfirmed(false);
+                                    setConfirmedBankTxRef("");
+                                    setVerifiedAmountNaira("");
+                                    setVerifiedCurrency(item.currency || "NGN");
+                                    setReceivingBankAccountId(item.bankAccountId);
+                                    setOverpaymentApproved(false);
+                                    setOverpaymentHandlingNote("");
                                     setVerifyNotes("");
                                   }}
                                 >
@@ -507,6 +604,22 @@ export function BankTransferVerificationSection({
                                 </button>
                               </>
                             )}
+                          {canWrite &&
+                            ["verified", "access_activated"].includes(item.status) && (
+                              <button
+                                type="button"
+                                className="button outline small"
+                                disabled={busy}
+                                onClick={() => {
+                                  setSelectedForRefund(item);
+                                  setRefundTransferConfirmed(false);
+                                  setRefundReference("");
+                                  setRefundReason("");
+                                }}
+                              >
+                                Refund
+                              </button>
+                            )}
                         </div>
                       </td>
                     </tr>
@@ -515,6 +628,25 @@ export function BankTransferVerificationSection({
               </tbody>
             </table>
           </div>
+          {storageInfo && (
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "0.75rem", marginTop: "0.75rem", padding: "0.6rem 0.9rem", borderRadius: "8px", background: "#faf5ed", border: "1px solid #e6d8c3" }}>
+              <span className="muted" style={{ fontSize: "0.85rem" }}>
+                Private Receipt Storage: <strong>{storageInfo.receiptCount}</strong> file(s) ·{" "}
+                <strong>{(storageInfo.totalBytes / (1024 * 1024)).toFixed(2)} MB</strong> /{" "}
+                {(storageInfo.limitBytes / (1024 * 1024)).toFixed(0)} MB free-tier safeguard
+              </span>
+              {isOwner && (
+                <button
+                  type="button"
+                  className="button outline small"
+                  disabled={busy}
+                  onClick={() => void handlePruneReceipts()}
+                >
+                  Prune 90d+ Finalized Receipts
+                </button>
+              )}
+            </div>
+          )}
         </div>
       )}
 
@@ -727,10 +859,79 @@ export function BankTransferVerificationSection({
           <p>
             Customer: <strong>{selectedForVerify.customerName}</strong> (
             {selectedForVerify.customerEmail}) · Expected:{" "}
-            <strong>{money(selectedForVerify.expectedAmountKobo)}</strong> ·
-            Submitted Ref:{" "}
+            <strong>{money(selectedForVerify.expectedAmountKobo)}</strong> ({selectedForVerify.currency}) ·
+            Customer-Submitted Ref:{" "}
             <strong className="mono">{selectedForVerify.transactionReference || "—"}</strong>
           </p>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: "0.75rem", margin: "0.75rem 0" }}>
+            <label>
+              <span>Confirmed Bank Transaction ID / NIP Session ID *</span>
+              <input
+                value={confirmedBankTxRef}
+                onChange={(e) => setConfirmedBankTxRef(e.target.value)}
+                placeholder="Enter exact reference from bank statement/alert"
+                required
+              />
+            </label>
+            <label>
+              <span>Verified Credit Amount Received (₦) *</span>
+              <input
+                type="number"
+                min="1"
+                step="0.01"
+                value={verifiedAmountNaira}
+                onChange={(e) => setVerifiedAmountNaira(e.target.value)}
+                placeholder="Enter exact amount credited in bank"
+                required
+              />
+            </label>
+            <label>
+              <span>Receiving Bank Account *</span>
+              <select
+                value={receivingBankAccountId}
+                onChange={(e) => setReceivingBankAccountId(Number(e.target.value))}
+              >
+                {accounts.map((acc) => (
+                  <option key={acc.id} value={acc.id}>
+                    {acc.bankName} · {acc.currency} · {acc.accountNumber}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label>
+              <span>Verified Currency *</span>
+              <select
+                value={verifiedCurrency}
+                onChange={(e) => setVerifiedCurrency(e.target.value)}
+              >
+                <option value="NGN">NGN</option>
+                <option value="USD">USD</option>
+                <option value="GBP">GBP</option>
+              </select>
+            </label>
+          </div>
+          {Number(verifiedAmountNaira) > 0 &&
+            Math.round(Number(verifiedAmountNaira) * 100) > selectedForVerify.expectedAmountKobo && (
+              <div className="panel" style={{ background: "#fffbeb", border: "1px solid #f59e0b", marginBottom: "0.75rem" }}>
+                <strong>Overpayment Detected</strong>
+                <p className="muted" style={{ margin: "0.25rem 0 0.5rem" }}>
+                  Verified amount exceeds expected payable amount ({money(selectedForVerify.expectedAmountKobo)}). Explicit acknowledgement and handling instructions are required.
+                </p>
+                <label style={{ display: "flex", gap: "0.5rem", alignItems: "center", marginBottom: "0.5rem" }}>
+                  <input
+                    type="checkbox"
+                    checked={overpaymentApproved}
+                    onChange={(e) => setOverpaymentApproved(e.target.checked)}
+                  />
+                  <span>I explicitly acknowledge this overpayment and have recorded the resolution plan.</span>
+                </label>
+                <input
+                  value={overpaymentHandlingNote}
+                  onChange={(e) => setOverpaymentHandlingNote(e.target.value)}
+                  placeholder="e.g. Excess ₦500 queued for customer refund to GTBank account"
+                />
+              </div>
+            )}
           <label style={{ display: "flex", gap: "0.6rem", alignItems: "center", margin: "0.75rem 0" }}>
             <input
               type="checkbox"
@@ -752,7 +953,7 @@ export function BankTransferVerificationSection({
             <button
               type="button"
               className="button"
-              disabled={busy || !fundsConfirmed}
+              disabled={busy || !fundsConfirmed || !confirmedBankTxRef.trim() || !verifiedAmountNaira.trim()}
               onClick={() => void handleVerifySubmit()}
             >
               Confirm Funds &amp; Activate Access
@@ -761,6 +962,64 @@ export function BankTransferVerificationSection({
               type="button"
               className="button outline"
               onClick={() => setSelectedForVerify(null)}
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
+
+      {selectedForRefund && (
+        <div className="panel" style={{ marginTop: "1rem", border: "2px solid #991b1b" }} role="dialog" aria-label="Confirm refund transfer">
+          <h3>Refund Payment {selectedForRefund.paymentReference}</h3>
+          <p>
+            Customer: <strong>{selectedForRefund.customerName}</strong> · Verified Amount:{" "}
+            <strong>{money(selectedForRefund.verifiedAmountKobo || selectedForRefund.expectedAmountKobo)}</strong>.
+            The original bank transaction reference will remain permanently allocated and cannot be reused.
+          </p>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: "0.75rem", margin: "0.75rem 0" }}>
+            <label>
+              <span>Bank Refund Transfer Reference *</span>
+              <input
+                value={refundReference}
+                onChange={(e) => setRefundReference(e.target.value)}
+                placeholder="e.g. REF-NIP-20261201-9921"
+                required
+              />
+            </label>
+            <label>
+              <span>Refund Reason *</span>
+              <input
+                value={refundReason}
+                onChange={(e) => setRefundReason(e.target.value)}
+                placeholder="e.g. Customer requested refund"
+                required
+              />
+            </label>
+          </div>
+          <label style={{ display: "flex", gap: "0.6rem", alignItems: "center", margin: "0.75rem 0" }}>
+            <input
+              type="checkbox"
+              checked={refundTransferConfirmed}
+              onChange={(e) => setRefundTransferConfirmed(e.target.checked)}
+            />
+            <strong>
+              I confirm that the refund has actually been transferred back to the customer&apos;s bank account.
+            </strong>
+          </label>
+          <div style={{ display: "flex", gap: "0.6rem", marginTop: "0.75rem" }}>
+            <button
+              type="button"
+              className="button"
+              disabled={busy || !refundTransferConfirmed || refundReference.trim().length < 3}
+              onClick={() => void handleRefundSubmit()}
+            >
+              Confirm Refund &amp; Update Entitlement
+            </button>
+            <button
+              type="button"
+              className="button outline"
+              onClick={() => setSelectedForRefund(null)}
             >
               Cancel
             </button>

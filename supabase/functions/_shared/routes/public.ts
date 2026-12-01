@@ -323,11 +323,19 @@ export function registerPublicRoutes(router: EdgeRouter, sql: SqlClient) {
       )
       RETURNING *
     `;
+    const bulkToken = `BLK_${newToken(24)}`;
+    const bulkTokenExpiresAt = new Date(Date.now() + 14 * 86400_000).toISOString();
+    await sql`
+      INSERT INTO public.bulk_order_access_tokens (token_hash, bulk_order_id, expires_at, created_at)
+      VALUES (${tokenHash(bulkToken)}, ${Number(row.id)}, ${bulkTokenExpiresAt}, ${nowIso})
+    `;
     return {
       id: Number(row.id),
       status: String(row.status),
       discountPercent: null,
       quotedTotalKobo: null,
+      bulkOrderAccessToken: bulkToken,
+      bulkOrderAccessTokenExpiresAt: bulkTokenExpiresAt,
       createdAt: String(row.created_at),
     };
   });
@@ -502,19 +510,10 @@ export function registerPublicRoutes(router: EdgeRouter, sql: SqlClient) {
     }
     const nowIso = new Date().toISOString();
     if (body.paymentMethod === "bank_transfer") {
-      const settings = await getAppSettings(sql);
-      if (!settings.bankTransferEnabled) throw new HttpError(400, "Bank transfer is currently disabled.");
-      const [updated] = await sql`
-        UPDATE public.printed_orders
-        SET payment_method = 'bank_transfer',
-            transfer_reference = ${body.transferReference || ""},
-            payer_note = ${body.payerNote || ""},
-            payment_status = ${body.transferReference ? "awaiting_verification" : "pending"},
-            updated_at = ${nowIso}
-        WHERE id = ${orderId}
-        RETURNING *
-      `;
-      return { order: updated };
+      throw new HttpError(
+        410,
+        "Legacy printed-order bank transfer submission has been retired. Use POST /api/v1/bank-transfers/initiate.",
+      );
     }
     const reference = `BLP_${orderId}_${newToken(6)}`;
     const init = await initializePaystackTransaction(ctx.config, {

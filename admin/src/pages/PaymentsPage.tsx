@@ -272,38 +272,9 @@ export function PaymentsPage({
                     <td>
                       <div className="actions">
                         {item.kind === "digital" && canWriteDigital && (
-                          <>
-                            <button
-                              type="button"
-                              className="button small"
-                              disabled={busy}
-                              onClick={() =>
-                                save(
-                                  `/admin/digital-purchases/${item.entityId}/reconcile`,
-                                  {
-                                    action: "approve",
-                                    adminNotes:
-                                      "Verified via Payments administration",
-                                  },
-                                  "POST",
-                                  `Verified transfer ${item.reference} and activated access.`,
-                                )
-                              }
-                            >
-                              Verify &amp; Activate
-                            </button>
-                            <button
-                              type="button"
-                              className="button outline small"
-                              disabled={busy}
-                              onClick={() => {
-                                setFormError?.("");
-                                setRejectItem(item);
-                              }}
-                            >
-                              Reject
-                            </button>
-                          </>
+                          <span className="muted" style={{ fontSize: "0.82rem" }}>
+                            Use Direct Bank Transfer Verification Queue above
+                          </span>
                         )}
                         {item.kind === "printed" && canWritePayments && (
                           <button

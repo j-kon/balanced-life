@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import type postgres from "postgres";
 import type { EdgeEnvConfig } from "./config.ts";
 import type { SqlClient } from "./db.ts";
 import { HttpError, type PublicAdmin } from "./http.ts";
@@ -29,7 +30,9 @@ export type StatementMatchClassification =
   | "amount_mismatch"
   | "unmatched";
 
-const MAX_RECEIPT_BYTES = 2 * 1024 * 1024; // 2 MB private storage limit
+const MAX_RECEIPT_BYTES = 2 * 1024 * 1024; // 2 MB per receipt
+const MAX_TOTAL_RECEIPT_STORAGE_BYTES = 150 * 1024 * 1024; // 150 MB safeguard within Supabase 500 MB free tier
+const BULK_TOKEN_TTL_DAYS = 14;
 
 export function normalizeTxReference(raw: string): string {
   return String(raw || "")
@@ -119,6 +122,44 @@ export function validateReceiptUpload(input: {
   };
 }
 
+export async function issueBulkOrderAccessToken(
+  sql: SqlClient,
+  bulkOrderId: number,
+  ttlDays = BULK_TOKEN_TTL_DAYS,
+): Promise<{ token: string; expiresAt: string }> {
+  const token = `BLK_${newToken(24)}`;
+  const nowIso = new Date().toISOString();
+  const expiresAt = new Date(Date.now() + ttlDays * 86400_000).toISOString();
+  await sql`
+    INSERT INTO public.bulk_order_access_tokens (token_hash, bulk_order_id, expires_at, created_at)
+    VALUES (${tokenHash(token)}, ${bulkOrderId}, ${expiresAt}, ${nowIso})
+  `;
+  return { token, expiresAt };
+}
+
+type QueryRunner = SqlClient | postgres.TransactionSql;
+
+export async function verifyBulkOrderAccess(
+  tx: QueryRunner,
+  bulk: Record<string, unknown>,
+  userId: number | null,
+  bulkOrderToken?: string,
+): Promise<boolean> {
+  if (userId && bulk.user_id && Number(bulk.user_id) === userId) {
+    return true;
+  }
+  const cleanToken = String(bulkOrderToken || "").trim();
+  if (!cleanToken) return false;
+  const rows = await tx`
+    SELECT 1 FROM public.bulk_order_access_tokens
+    WHERE token_hash = ${tokenHash(cleanToken)}
+      AND bulk_order_id = ${Number(bulk.id)}
+      AND expires_at > ${new Date().toISOString()}
+    LIMIT 1
+  `;
+  return rows.length > 0;
+}
+
 export function formatBankAccount(row: Record<string, unknown>) {
   return {
     id: Number(row.id),
@@ -163,6 +204,7 @@ export function formatBankTransferPayment(
     senderName: String(row.sender_name || ""),
     senderBank: String(row.sender_bank || ""),
     transactionReference: String(row.transaction_reference || ""),
+    confirmedBankTxRef: String(row.confirmed_bank_tx_ref || ""),
     transferDate: row.transfer_date ? String(row.transfer_date) : null,
     customerNote: String(row.customer_note || ""),
     submittedAt: row.submitted_at ? String(row.submitted_at) : null,
@@ -172,16 +214,20 @@ export function formatBankTransferPayment(
     receiptMimeType: String(row.receipt_mime_type || ""),
     receiptSizeBytes: Number(row.receipt_size_bytes || 0),
     receiptUploadedAt: row.receipt_uploaded_at ? String(row.receipt_uploaded_at) : null,
+    receiptPrunedAt: row.receipt_pruned_at ? String(row.receipt_pruned_at) : null,
     fundsReceivedConfirmed: Boolean(row.funds_received_confirmed),
     verifiedByAdminId: row.verified_by_admin_id ? Number(row.verified_by_admin_id) : null,
     verifiedAt: row.verified_at ? String(row.verified_at) : null,
     activatedAt: row.activated_at ? String(row.activated_at) : null,
     receiptNumber: row.receipt_number ? String(row.receipt_number) : null,
+    overpaymentHandlingNote: String(row.overpayment_handling_note || ""),
     adminNotes: String(row.admin_notes || ""),
     clarificationMessage: String(row.clarification_message || ""),
     rejectionReason: String(row.rejection_reason || ""),
     refundedAt: row.refunded_at ? String(row.refunded_at) : null,
     refundReason: String(row.refund_reason || ""),
+    refundTransferConfirmed: Boolean(row.refund_transfer_confirmed),
+    refundReference: String(row.refund_reference || ""),
     createdAt: String(row.created_at || ""),
     updatedAt: String(row.updated_at || ""),
   };
@@ -189,7 +235,9 @@ export function formatBankTransferPayment(
 
 /**
  * Initiates a server-priced Direct Bank Transfer checkout.
- * Never trusts client-supplied amounts; requires enabled bank account + bankTransferEnabled setting.
+ * - Enforces NGN-only until international pricing is approved.
+ * - Enforces authenticated ownership or expiring order access token (never email-only).
+ * - Prevents repeated initiation from creating conflicting payment requests for the same order.
  */
 export async function initiateBankTransfer(
   sql: SqlClient,
@@ -201,6 +249,7 @@ export async function initiateBankTransfer(
     printedOrderId?: number;
     printedOrderToken?: string;
     bulkOrderId?: number;
+    bulkOrderToken?: string;
     currency?: "NGN" | "USD" | "GBP";
   },
 ) {
@@ -213,16 +262,23 @@ export async function initiateBankTransfer(
   }
 
   const currency = params.currency || "NGN";
+  if (currency !== "NGN") {
+    throw new HttpError(
+      400,
+      "Only Naira (NGN) bank transfers are currently enabled until foreign-currency pricing is approved.",
+    );
+  }
+
   const [account] = await sql`
     SELECT * FROM public.bank_accounts
-    WHERE currency = ${currency} AND enabled = true
+    WHERE currency = 'NGN' AND enabled = true
     ORDER BY is_default DESC, id ASC
     LIMIT 1
   `;
   if (!account) {
     throw new HttpError(
       403,
-      `No active ${currency} bank account is enabled for direct bank transfer.`,
+      "No active NGN bank account is enabled for direct bank transfer.",
     );
   }
 
@@ -248,9 +304,35 @@ export async function initiateBankTransfer(
       if (!params.userId) {
         throw new HttpError(401, "Sign in to purchase 2027 digital reading access.");
       }
-      if (currency !== "NGN") {
-        throw new HttpError(400, "Only NGN pricing is currently approved for digital access.");
+
+      // Serialize per-user digital initiation to prevent conflicting concurrent open requests
+      await tx`SELECT pg_advisory_xact_lock(hashtext(${`btp-init-dig:${params.userId}`}))`;
+      const existingOpen = await tx`
+        SELECT * FROM public.bank_transfer_payments
+        WHERE user_id = ${params.userId}
+          AND order_kind = 'digital_edition'
+          AND status IN ('awaiting_transfer', 'submitted', 'under_verification', 'clarification_requested', 'partial_payment', 'overpayment_review')
+        ORDER BY id DESC
+        LIMIT 1
+        FOR UPDATE
+      `;
+      if (existingOpen.length > 0) {
+        const openRow = existingOpen[0];
+        if (String(openRow.status) === "awaiting_transfer") {
+          const [openAccount] = await tx`
+            SELECT * FROM public.bank_accounts WHERE id = ${Number(openRow.bank_account_id)} LIMIT 1
+          `;
+          return {
+            payment: formatBankTransferPayment(openRow, openAccount || account),
+            reused: true,
+          };
+        }
+        throw new HttpError(
+          409,
+          "You already have a digital bank transfer awaiting verification. Complete or await review of your existing request before starting another.",
+        );
       }
+
       expectedAmountKobo = settings.digitalEditionPriceKobo || 350000;
       const durationMonths = settings.digitalAccessDurationMonths || 12;
 
@@ -261,7 +343,7 @@ export async function initiateBankTransfer(
         ) VALUES (
           ${params.userId}, 'digital_2027',
           'The Balanced Life Devotional — 2027 Digital Edition',
-          ${expectedAmountKobo}, ${currency},
+          ${expectedAmountKobo}, 'NGN',
           'bank_transfer', ${paymentReference}, 'pending', ${durationMonths}, ${nowIso}, ${nowIso}
         )
         RETURNING id
@@ -275,7 +357,7 @@ export async function initiateBankTransfer(
         SELECT * FROM public.printed_orders WHERE id = ${params.printedOrderId} FOR UPDATE
       `;
       if (!order) throw new HttpError(404, "Printed order not found.");
-      const isOwner = Boolean(params.userId && Number(order.user_id) === params.userId);
+      const isOwner = Boolean(params.userId && order.user_id && Number(order.user_id) === params.userId);
       const validToken = params.printedOrderToken
         ? (
             await tx`
@@ -288,7 +370,10 @@ export async function initiateBankTransfer(
           ).length > 0
         : false;
       if (!isOwner && !validToken) {
-        throw new HttpError(403, "Order ownership or access token is required.");
+        throw new HttpError(403, "Order ownership or a valid order access token is required.");
+      }
+      if (String(order.currency || "NGN") !== "NGN") {
+        throw new HttpError(400, "Only NGN printed orders are currently enabled for bank transfer.");
       }
       if (String(order.payment_status) === "paid") {
         throw new HttpError(409, "This printed order has already been paid.");
@@ -302,6 +387,33 @@ export async function initiateBankTransfer(
           "Delivery quotation must be approved before initiating bank transfer.",
         );
       }
+
+      // Reuse existing awaiting_transfer payment or block conflicting open payment
+      const existingOpen = await tx`
+        SELECT * FROM public.bank_transfer_payments
+        WHERE printed_order_id = ${Number(order.id)}
+          AND status NOT IN ('rejected', 'refunded', 'cancelled')
+        ORDER BY id DESC
+        LIMIT 1
+        FOR UPDATE
+      `;
+      if (existingOpen.length > 0) {
+        const openRow = existingOpen[0];
+        if (String(openRow.status) === "awaiting_transfer") {
+          const [openAccount] = await tx`
+            SELECT * FROM public.bank_accounts WHERE id = ${Number(openRow.bank_account_id)} LIMIT 1
+          `;
+          return {
+            payment: formatBankTransferPayment(openRow, openAccount || account),
+            reused: true,
+          };
+        }
+        throw new HttpError(
+          409,
+          "A bank transfer payment request is already active for this printed order.",
+        );
+      }
+
       expectedAmountKobo = Number(order.final_total_kobo);
       printedOrderId = Number(order.id);
       customerName = String(order.full_name || customerName);
@@ -322,11 +434,19 @@ export async function initiateBankTransfer(
         SELECT * FROM public.bulk_orders WHERE id = ${params.bulkOrderId} FOR UPDATE
       `;
       if (!bulk) throw new HttpError(404, "Bulk order not found.");
-      const isOwner =
-        (params.userId && Number(bulk.user_id) === params.userId) ||
-        (customerEmail && String(bulk.email || "").toLowerCase() === customerEmail);
-      if (!isOwner) {
-        throw new HttpError(403, "Bulk order access verification failed.");
+
+      // Strict ownership: authenticated user_id OR valid expiring bulk_order_access_token (NEVER email-only)
+      const authorized = await verifyBulkOrderAccess(
+        tx,
+        bulk,
+        params.userId,
+        params.bulkOrderToken,
+      );
+      if (!authorized) {
+        throw new HttpError(
+          403,
+          "Bulk order ownership or a valid expiring bulk order access token is required.",
+        );
       }
       const approvedTotal = bulk.agreed_total_kobo ?? bulk.quoted_total_kobo;
       if (
@@ -340,6 +460,33 @@ export async function initiateBankTransfer(
           "An approved bulk order quotation is required before bank transfer.",
         );
       }
+
+      // Reuse existing awaiting_transfer payment or block conflicting open payment
+      const existingOpen = await tx`
+        SELECT * FROM public.bank_transfer_payments
+        WHERE bulk_order_id = ${Number(bulk.id)}
+          AND status NOT IN ('rejected', 'refunded', 'cancelled')
+        ORDER BY id DESC
+        LIMIT 1
+        FOR UPDATE
+      `;
+      if (existingOpen.length > 0) {
+        const openRow = existingOpen[0];
+        if (String(openRow.status) === "awaiting_transfer") {
+          const [openAccount] = await tx`
+            SELECT * FROM public.bank_accounts WHERE id = ${Number(openRow.bank_account_id)} LIMIT 1
+          `;
+          return {
+            payment: formatBankTransferPayment(openRow, openAccount || account),
+            reused: true,
+          };
+        }
+        throw new HttpError(
+          409,
+          "A bank transfer payment request is already active for this bulk order.",
+        );
+      }
+
       expectedAmountKobo = Number(approvedTotal);
       bulkOrderId = Number(bulk.id);
       customerName = String(bulk.contact_name || customerName);
@@ -356,7 +503,7 @@ export async function initiateBankTransfer(
         ${paymentReference}, ${params.orderKind}, ${params.userId},
         ${digitalPurchaseId}, ${printedOrderId}, ${bulkOrderId},
         ${Number(account.id)}, ${customerName}, ${customerEmail},
-        ${expectedAmountKobo}, ${currency}, 'awaiting_transfer', ${nowIso}, ${nowIso}
+        ${expectedAmountKobo}, 'NGN', 'awaiting_transfer', ${nowIso}, ${nowIso}
       )
       RETURNING *
     `;
@@ -366,24 +513,25 @@ export async function initiateBankTransfer(
         payment_id, actor_type, actor_id, actor_label,
         event_type, from_status, to_status, detail, created_at
       ) VALUES (
-        ${Number(created.id)}, 'reader', ${params.userId}, ${customerEmail},
-        'created', '', 'awaiting_transfer',
-        ${`Initiated ${params.orderKind} bank transfer (${currency} ${(expectedAmountKobo / 100).toFixed(2)})`},
+        ${Number(created.id)}, 'reader', ${params.userId}, ${customerEmail || "guest"},
+        'initiated', '', 'awaiting_transfer',
+        ${`Initiated ${params.orderKind} NGN bank transfer (${paymentReference}) for ${expectedAmountKobo} kobo`},
         ${nowIso}
       )
     `;
 
     return {
       payment: formatBankTransferPayment(created, account),
-      bankAccount: formatBankAccount(account),
+      reused: false,
     };
   });
 }
 
 /**
  * Customer submits transfer proof ("I have made the transfer").
- * Enforces rate limiting, ownership, magic-byte receipt validation, and duplicate tx_ref detection.
- * NEVER activates access or marks payment as verified.
+ * Enforces rate limiting, ownership/token check, receipt magic-byte validation,
+ * free-tier storage budget check, and permanent-allocation duplicate reference detection.
+ * NEVER activates access or treats receipt as proof of cleared funds.
  */
 export async function submitBankTransferProof(
   sql: SqlClient,
@@ -391,6 +539,7 @@ export async function submitBankTransferProof(
     paymentId: number;
     userId: number | null;
     printedOrderToken?: string;
+    bulkOrderToken?: string;
     ip: string;
     senderName: string;
     senderBank: string;
@@ -405,130 +554,151 @@ export async function submitBankTransferProof(
     } | null;
   },
 ) {
-  const nowMs = Date.now();
-  const nowIso = new Date(nowMs).toISOString();
-  const oneHourAgo = new Date(nowMs - 3600_000).toISOString();
-  const ipHash = tokenHash(params.ip || "unknown");
-  const actorKey = params.userId ? `user:${params.userId}` : `ip:${ipHash}`;
+  const nowIso = new Date().toISOString();
+  const oneHourAgoIso = new Date(Date.now() - 3600_000).toISOString();
+  const actorKey = params.userId ? `user:${params.userId}` : `ip:${sha256Hex(params.ip)}`;
+  const ipHash = sha256Hex(params.ip);
+
   const normalizedTxRef = normalizeTxReference(params.transactionReference);
   if (normalizedTxRef.length < 4) {
-    throw new HttpError(400, "A valid bank transaction reference or NIP session ID is required.");
+    throw new HttpError(400, "Please provide a valid bank transaction reference or NIP session ID.");
   }
 
   const validatedReceipt = params.receipt ? validateReceiptUpload(params.receipt) : null;
 
-  // Rate limit submissions (max 10/hour per user/IP, advisory-locked)
-  const allowed = await sql.begin(async (tx) => {
-    await tx`SELECT pg_advisory_xact_lock(hashtext(${`btp_submit:${actorKey}`}))`;
-    const recent = await tx`
+  return await sql.begin(async (tx) => {
+    // Advisory-locked per-actor hourly submission rate limit (max 10 submissions/hour)
+    await tx`SELECT pg_advisory_xact_lock(hashtext(${`btp-rate:${actorKey}`}))`;
+    const recentCount = await tx`
       SELECT id FROM public.bank_transfer_rate_events
-      WHERE actor_key = ${actorKey} AND created_at >= ${oneHourAgo}
+      WHERE actor_key = ${actorKey} AND created_at > ${oneHourAgoIso}
     `;
-    if (recent.length >= 10) return false;
+    if (recentCount.length >= 10) {
+      throw new HttpError(429, "Too many transfer proof submissions. Please try again later.");
+    }
     await tx`
       INSERT INTO public.bank_transfer_rate_events (actor_key, ip_hash, created_at)
       VALUES (${actorKey}, ${ipHash}, ${nowIso})
     `;
-    return true;
-  });
-  if (!allowed) {
-    throw new HttpError(429, "Too many payment submissions. Please wait before trying again.");
-  }
 
-  return await sql.begin(async (tx) => {
-    const [existing] = await tx`
+    const [payment] = await tx`
       SELECT * FROM public.bank_transfer_payments WHERE id = ${params.paymentId} FOR UPDATE
     `;
-    if (!existing) throw new HttpError(404, "Bank transfer payment record not found.");
+    if (!payment) throw new HttpError(404, "Bank transfer payment request not found.");
 
-    // Strict ownership verification
-    const isOwner = Boolean(params.userId && Number(existing.user_id) === params.userId);
-    let validPrintedToken = false;
-    if (!isOwner && existing.printed_order_id && params.printedOrderToken) {
-      validPrintedToken =
+    // Strict ownership or expiring order access token verification
+    const isOwner = Boolean(params.userId && payment.user_id && Number(payment.user_id) === params.userId);
+    let hasValidPrintedToken = false;
+    let hasValidBulkToken = false;
+    if (!isOwner && payment.printed_order_id && params.printedOrderToken) {
+      hasValidPrintedToken =
         (
           await tx`
             SELECT 1 FROM public.printed_order_access_tokens
             WHERE token_hash = ${tokenHash(params.printedOrderToken)}
-              AND order_id = ${Number(existing.printed_order_id)}
+              AND order_id = ${Number(payment.printed_order_id)}
               AND expires_at > ${nowIso}
             LIMIT 1
           `
         ).length > 0;
     }
-    if (!isOwner && !validPrintedToken) {
-      throw new HttpError(403, "You do not have permission to submit proof for this payment.");
+    if (!isOwner && payment.bulk_order_id && params.bulkOrderToken) {
+      hasValidBulkToken =
+        (
+          await tx`
+            SELECT 1 FROM public.bulk_order_access_tokens
+            WHERE token_hash = ${tokenHash(params.bulkOrderToken)}
+              AND bulk_order_id = ${Number(payment.bulk_order_id)}
+              AND expires_at > ${nowIso}
+            LIMIT 1
+          `
+        ).length > 0;
+    }
+    if (!isOwner && !hasValidPrintedToken && !hasValidBulkToken) {
+      throw new HttpError(403, "You are not authorized to submit transfer proof for this payment.");
     }
 
-    const currentStatus = String(existing.status);
-    if (
-      ![
-        "awaiting_transfer",
-        "clarification_requested",
-        "partial_payment",
-        "rejected",
-      ].includes(currentStatus)
-    ) {
+    const currentStatus = String(payment.status) as BankTransferStatus;
+    const submittableStatuses: BankTransferStatus[] = [
+      "awaiting_transfer",
+      "clarification_requested",
+      "partial_payment",
+      "rejected",
+    ];
+    if (!submittableStatuses.includes(currentStatus)) {
       throw new HttpError(
         409,
-        `Cannot submit transfer details while payment status is '${currentStatus}'.`,
+        `Transfer details cannot be submitted while payment status is '${currentStatus}'.`,
       );
     }
 
-    // Reject transaction reference if already verified & allocated to another purchase
-    const alreadyAllocated = await tx`
-      SELECT id, payment_reference FROM public.bank_transfer_payments
-      WHERE normalized_tx_ref = ${normalizedTxRef}
-        AND status IN ('verified', 'access_activated')
-        AND id <> ${params.paymentId}
+    // Check permanent allocation ledger (blocks reuse even after refunds/revocations)
+    const allocatedConflict = await tx`
+      SELECT id FROM public.bank_transaction_allocations
+      WHERE bank_account_id = ${Number(payment.bank_account_id)}
+        AND normalized_bank_tx_ref = ${normalizedTxRef}
+        AND payment_id <> ${params.paymentId}
       LIMIT 1
     `;
-    if (alreadyAllocated.length > 0) {
+    if (allocatedConflict.length > 0) {
       throw new HttpError(
         409,
-        "This bank transaction reference has already been verified for another payment.",
+        "This bank transaction reference has already been permanently allocated to another payment.",
       );
     }
 
-    // Check duplicate receipt hash against other payments
-    let duplicateReceiptWarning = false;
+    // Free-tier receipt storage safeguard (enforce 150 MB total ceiling)
     if (validatedReceipt) {
-      const dupReceipts = await tx`
-        SELECT id FROM public.bank_transfer_payments
-        WHERE receipt_sha256 = ${validatedReceipt.sha256}
-          AND id <> ${params.paymentId}
-        LIMIT 1
+      const [storageUsage] = await tx`
+        SELECT COALESCE(SUM(size_bytes), 0)::bigint AS total_bytes
+        FROM public.bank_transfer_receipts
+        WHERE payment_id <> ${params.paymentId}
       `;
-      duplicateReceiptWarning = dupReceipts.length > 0;
+      if (Number(storageUsage?.total_bytes || 0) + validatedReceipt.sizeBytes > MAX_TOTAL_RECEIPT_STORAGE_BYTES) {
+        throw new HttpError(
+          507,
+          "Receipt storage quota reached. Please submit your transfer reference without an attachment and contact support.",
+        );
+      }
     }
 
-    const expectedAmount = Number(existing.expected_amount_kobo);
+    const expected = Number(payment.expected_amount_kobo);
     let nextStatus: BankTransferStatus = "submitted";
-    if (params.submittedAmountKobo < expectedAmount) {
+    if (params.submittedAmountKobo < expected) {
       nextStatus = "partial_payment";
-    } else if (params.submittedAmountKobo > expectedAmount) {
+    } else if (params.submittedAmountKobo > expected) {
       nextStatus = "overpayment_review";
     }
 
+    const duplicateReceipt = validatedReceipt
+      ? (
+          await tx`
+            SELECT id FROM public.bank_transfer_payments
+            WHERE receipt_sha256 = ${validatedReceipt.sha256}
+              AND id <> ${params.paymentId}
+            LIMIT 1
+          `
+        ).length > 0
+      : false;
+
     const [updated] = await tx`
       UPDATE public.bank_transfer_payments
-      SET status = ${nextStatus},
-          sender_name = ${params.senderName.trim()},
+      SET sender_name = ${params.senderName.trim()},
           sender_bank = ${params.senderBank.trim()},
           submitted_amount_kobo = ${params.submittedAmountKobo},
           transaction_reference = ${params.transactionReference.trim()},
           normalized_tx_ref = ${normalizedTxRef},
           transfer_date = ${params.transferDate.trim()},
-          customer_note = ${(params.customerNote || "").trim()},
+          customer_note = ${String(params.customerNote || "").trim()},
           submitted_at = ${nowIso},
           submission_count = submission_count + 1,
-          has_receipt = CASE WHEN ${Boolean(validatedReceipt)} THEN true ELSE has_receipt END,
-          receipt_file_name = COALESCE(${validatedReceipt?.fileName ?? null}, receipt_file_name),
-          receipt_mime_type = COALESCE(${validatedReceipt?.mimeType ?? null}, receipt_mime_type),
-          receipt_size_bytes = COALESCE(${validatedReceipt?.sizeBytes ?? null}, receipt_size_bytes),
-          receipt_sha256 = COALESCE(${validatedReceipt?.sha256 ?? null}, receipt_sha256),
-          receipt_uploaded_at = COALESCE(${validatedReceipt ? nowIso : null}, receipt_uploaded_at),
-          clarification_message = '',
+          status = ${nextStatus},
+          has_receipt = ${Boolean(validatedReceipt || payment.has_receipt)},
+          receipt_file_name = ${validatedReceipt ? validatedReceipt.fileName : String(payment.receipt_file_name || "")},
+          receipt_mime_type = ${validatedReceipt ? validatedReceipt.mimeType : String(payment.receipt_mime_type || "")},
+          receipt_size_bytes = ${validatedReceipt ? validatedReceipt.sizeBytes : Number(payment.receipt_size_bytes || 0)},
+          receipt_sha256 = ${validatedReceipt ? validatedReceipt.sha256 : String(payment.receipt_sha256 || "")},
+          receipt_uploaded_at = ${validatedReceipt ? nowIso : payment.receipt_uploaded_at},
           updated_at = ${nowIso}
       WHERE id = ${params.paymentId}
       RETURNING *
@@ -540,8 +710,7 @@ export async function submitBankTransferProof(
           payment_id, file_name, mime_type, size_bytes, sha256, content_base64, uploaded_at
         ) VALUES (
           ${params.paymentId}, ${validatedReceipt.fileName}, ${validatedReceipt.mimeType},
-          ${validatedReceipt.sizeBytes}, ${validatedReceipt.sha256}, ${validatedReceipt.contentBase64},
-          ${nowIso}
+          ${validatedReceipt.sizeBytes}, ${validatedReceipt.sha256}, ${validatedReceipt.contentBase64}, ${nowIso}
         )
         ON CONFLICT (payment_id) DO UPDATE SET
           file_name = EXCLUDED.file_name,
@@ -553,14 +722,24 @@ export async function submitBankTransferProof(
       `;
     }
 
-    if (existing.printed_order_id) {
+    if (payment.digital_purchase_id) {
+      await tx`
+        UPDATE public.digital_purchases
+        SET status = 'verifying_transfer',
+            transfer_reference = ${params.transactionReference.trim()},
+            payer_note = ${`${params.senderName.trim()} (${params.senderBank.trim()})`},
+            updated_at = ${nowIso}
+        WHERE id = ${Number(payment.digital_purchase_id)}
+      `;
+    }
+    if (payment.printed_order_id) {
       await tx`
         UPDATE public.printed_orders
         SET payment_status = 'awaiting_verification',
             transfer_reference = ${params.transactionReference.trim()},
+            payer_note = ${`${params.senderName.trim()} (${params.senderBank.trim()})`},
             updated_at = ${nowIso}
-        WHERE id = ${Number(existing.printed_order_id)}
-          AND payment_status <> 'paid'
+        WHERE id = ${Number(payment.printed_order_id)}
       `;
     }
 
@@ -569,10 +748,9 @@ export async function submitBankTransferProof(
         payment_id, actor_type, actor_id, actor_label,
         event_type, from_status, to_status, detail, created_at
       ) VALUES (
-        ${params.paymentId}, 'reader', ${params.userId}, ${String(existing.customer_email || "")},
-        ${currentStatus === "awaiting_transfer" ? "submitted" : "resubmitted"},
-        ${currentStatus}, ${nextStatus},
-        ${`Submitted ref ${params.transactionReference.trim()} (${params.submittedAmountKobo} kobo)${duplicateReceiptWarning ? " [DUPLICATE_RECEIPT_HASH]" : ""}`},
+        ${params.paymentId}, 'reader', ${params.userId}, ${String(payment.customer_email || "guest")},
+        'proof_submitted', ${currentStatus}, ${nextStatus},
+        ${`Submitted ${params.submittedAmountKobo} kobo from ${params.senderBank.trim()} (ref: ${params.transactionReference.trim()})${duplicateReceipt ? " [DUPLICATE_RECEIPT_FLAG]" : ""}`},
         ${nowIso}
       )
     `;
@@ -582,20 +760,21 @@ export async function submitBankTransferProof(
     `;
     return {
       payment: formatBankTransferPayment(updated, account),
-      duplicateReceiptWarning,
-      message:
-        nextStatus === "partial_payment"
-          ? "Your transfer details were received, but the amount is less than the required total. Access cannot be activated until the full balance is verified."
-          : nextStatus === "overpayment_review"
-            ? "Your transfer details were received and flagged for overpayment review by our finance team. Verification is not instant."
-            : "Transfer details submitted. Bank transfer verification is completed manually once funds reflect in our account.",
+      duplicateReceiptDetected: duplicateReceipt,
     };
   });
 }
 
 /**
- * Atomic, idempotent, concurrency-safe administrator verification & automatic access activation.
- * Requires MFA-authenticated admin confirmation that funds were actually received.
+ * Atomic, idempotent MFA-gated administrator verification & access activation.
+ * Enforces:
+ * - Eligible payment status (never rejected/refunded/cancelled; never awaiting_transfer without statement line)
+ * - Explicit fundsReceivedConfirmed = true
+ * - Confirmed receiving bank account ID matching payment.bank_account_id
+ * - Authoritative confirmedBankTxRef + verifiedAmountKobo + verifiedCurrency (never silently defaulting)
+ * - Explicit overpayment acknowledgement + handling note when verifiedAmount > expectedAmount
+ * - Permanent non-reusable allocation in bank_transaction_allocations
+ * - Individual entitlement period history in digital_entitlement_periods
  */
 export async function verifyAndActivateBankTransfer(
   sql: SqlClient,
@@ -604,7 +783,12 @@ export async function verifyAndActivateBankTransfer(
     paymentId: number;
     admin: PublicAdmin;
     fundsReceivedConfirmed: boolean;
+    receivingBankAccountId?: number;
+    confirmedBankTxRef?: string;
     verifiedAmountKobo?: number;
+    verifiedCurrency?: string;
+    overpaymentApproved?: boolean;
+    overpaymentHandlingNote?: string;
     adminNotes?: string;
     statementLineId?: number;
   },
@@ -612,7 +796,7 @@ export async function verifyAndActivateBankTransfer(
   if (!params.fundsReceivedConfirmed) {
     throw new HttpError(
       400,
-      "Administrator must explicitly confirm that funds were received in the bank account.",
+      "Administrator must explicitly confirm that cleared funds were received in the bank account.",
     );
   }
 
@@ -625,8 +809,8 @@ export async function verifyAndActivateBankTransfer(
     `;
     if (!payment) throw new HttpError(404, "Bank transfer payment not found.");
 
-    const currentStatus = String(payment.status);
-    // Idempotent replay protection
+    const currentStatus = String(payment.status) as BankTransferStatus;
+    // Idempotent replay protection for already-activated payments
     if (currentStatus === "access_activated" || currentStatus === "verified") {
       return {
         replayed: true,
@@ -636,44 +820,85 @@ export async function verifyAndActivateBankTransfer(
       };
     }
 
-    if (["refunded", "cancelled"].includes(currentStatus)) {
-      throw new HttpError(409, `Cannot approve a payment with status '${currentStatus}'.`);
-    }
+    // Strict eligible status check
+    const eligibleStatuses: BankTransferStatus[] = params.statementLineId
+      ? [
+          "awaiting_transfer",
+          "submitted",
+          "under_verification",
+          "clarification_requested",
+          "partial_payment",
+          "overpayment_review",
+        ]
+      : [
+          "submitted",
+          "under_verification",
+          "clarification_requested",
+          "partial_payment",
+          "overpayment_review",
+        ];
 
-    const expectedAmount = Number(payment.expected_amount_kobo);
-    const verifiedAmount =
-      params.verifiedAmountKobo !== undefined
-        ? params.verifiedAmountKobo
-        : Number(payment.submitted_amount_kobo ?? expectedAmount);
-
-    if (verifiedAmount < expectedAmount) {
+    if (!eligibleStatuses.includes(currentStatus)) {
       throw new HttpError(
-        400,
-        "Verified amount is less than the expected payable amount. Partial payments cannot activate access.",
+        409,
+        `Payment with status '${currentStatus}' is not eligible for verification.`,
       );
     }
 
-    // If confirming via statement line, lock and verify 1-to-1 allocation
+    const expectedAmount = Number(payment.expected_amount_kobo);
+    const paymentCurrency = String(payment.currency || "NGN");
+    const paymentBankAccountId = Number(payment.bank_account_id);
+
+    let verifiedAmount: number;
+    let verifiedCurrency: string;
+    let confirmedBankTxRef: string;
+
     if (params.statementLineId) {
+      // Authoritative statement-line reconciliation
       const [line] = await tx`
-        SELECT * FROM public.bank_statement_lines WHERE id = ${params.statementLineId} FOR UPDATE
+        SELECT l.*, i.bank_account_id AS import_bank_account_id
+        FROM public.bank_statement_lines l
+        INNER JOIN public.bank_statement_imports i ON i.id = l.import_id
+        WHERE l.id = ${params.statementLineId}
+        FOR UPDATE OF l
       `;
       if (!line) throw new HttpError(404, "Bank statement line not found.");
+      if (Number(line.import_bank_account_id) !== paymentBankAccountId) {
+        throw new HttpError(
+          400,
+          "Bank statement belongs to a different bank account than this payment's destination account.",
+        );
+      }
+      if (
+        params.receivingBankAccountId !== undefined &&
+        params.receivingBankAccountId !== paymentBankAccountId
+      ) {
+        throw new HttpError(
+          400,
+          "Confirmed receiving bank account does not match the payment's destination bank account.",
+        );
+      }
       if (line.allocated_payment_id && Number(line.allocated_payment_id) !== params.paymentId) {
         throw new HttpError(
           409,
           "This bank statement transaction is already allocated to another purchase.",
         );
       }
-      if (Number(line.amount_kobo) < expectedAmount) {
+      verifiedAmount = Number(line.amount_kobo);
+      if (
+        params.verifiedAmountKobo !== undefined &&
+        params.verifiedAmountKobo !== verifiedAmount
+      ) {
         throw new HttpError(
           400,
-          "Bank statement credit amount is less than the expected payable amount.",
+          "Verified amount must match the authoritative bank statement credit amount.",
         );
       }
-      if (String(line.currency) !== String(payment.currency)) {
-        throw new HttpError(400, "Bank statement currency does not match payment currency.");
-      }
+      verifiedCurrency = String(line.currency || "NGN");
+      confirmedBankTxRef =
+        String(line.reference_token || "").trim() ||
+        `STMT-${String(line.line_fingerprint).slice(0, 16).toUpperCase()}`;
+
       await tx`
         UPDATE public.bank_statement_lines
         SET allocated_payment_id = ${params.paymentId},
@@ -681,23 +906,102 @@ export async function verifyAndActivateBankTransfer(
             allocated_at = ${nowIso}
         WHERE id = ${params.statementLineId}
       `;
-    }
-
-    const normalizedTxRef = String(payment.normalized_tx_ref || "");
-    if (normalizedTxRef) {
-      const dup = await tx`
-        SELECT id FROM public.bank_transfer_payments
-        WHERE normalized_tx_ref = ${normalizedTxRef}
-          AND status IN ('verified', 'access_activated')
-          AND id <> ${params.paymentId}
-        LIMIT 1
-      `;
-      if (dup.length > 0) {
+    } else {
+      // Manual administrator verification — NEVER silently default amount, currency, account, or bank tx ref
+      if (
+        params.receivingBankAccountId === undefined ||
+        params.receivingBankAccountId !== paymentBankAccountId
+      ) {
         throw new HttpError(
-          409,
-          "Duplicate transaction reference: this bank transfer has already been verified for another purchase.",
+          400,
+          "Administrator must explicitly confirm the receiving bank account matching this payment.",
         );
       }
+      if (params.verifiedAmountKobo === undefined || !Number.isFinite(params.verifiedAmountKobo)) {
+        throw new HttpError(
+          400,
+          "Administrator must explicitly enter the verified credit amount received in the bank account.",
+        );
+      }
+      verifiedAmount = Math.trunc(params.verifiedAmountKobo);
+
+      if (!params.verifiedCurrency || params.verifiedCurrency.toUpperCase() !== paymentCurrency) {
+        throw new HttpError(
+          400,
+          `Administrator must explicitly confirm the received currency (${paymentCurrency}).`,
+        );
+      }
+      verifiedCurrency = params.verifiedCurrency.toUpperCase();
+
+      confirmedBankTxRef = String(params.confirmedBankTxRef || "").trim();
+      if (normalizeTxReference(confirmedBankTxRef).length < 4) {
+        throw new HttpError(
+          400,
+          "Administrator must enter the confirmed bank transaction identifier from the bank statement/alert.",
+        );
+      }
+    }
+
+    if (verifiedCurrency !== paymentCurrency) {
+      throw new HttpError(400, "Verified currency does not match payment currency.");
+    }
+    if (verifiedAmount < expectedAmount) {
+      throw new HttpError(
+        400,
+        "Verified amount is less than the expected payable amount. Partial payments cannot activate access.",
+      );
+    }
+
+    // Explicit overpayment handling — never silently approve overpayments
+    let overpaymentHandlingNote = "";
+    if (verifiedAmount > expectedAmount) {
+      overpaymentHandlingNote = String(params.overpaymentHandlingNote || "").trim();
+      if (!params.overpaymentApproved || overpaymentHandlingNote.length < 5) {
+        throw new HttpError(
+          400,
+          `Verified amount (${verifiedAmount} kobo) exceeds expected amount (${expectedAmount} kobo). Overpayments require explicit overpaymentApproved=true and a handling note.`,
+        );
+      }
+    }
+
+    const normalizedConfirmedRef = normalizeTxReference(confirmedBankTxRef);
+
+    // Permanent non-reusable transaction allocation check (blocks reuse even after refund/revocation)
+    const existingAllocation = await tx`
+      SELECT id, payment_id, status FROM public.bank_transaction_allocations
+      WHERE bank_account_id = ${paymentBankAccountId}
+        AND normalized_bank_tx_ref = ${normalizedConfirmedRef}
+      LIMIT 1
+    `;
+    if (existingAllocation.length > 0 && Number(existingAllocation[0].payment_id) !== params.paymentId) {
+      throw new HttpError(
+        409,
+        `Bank transaction identifier '${confirmedBankTxRef}' is already permanently allocated to payment #${existingAllocation[0].payment_id} (${existingAllocation[0].status}) and cannot be reused.`,
+      );
+    }
+
+    // Insert permanent allocation record (enforced by UNIQUE(bank_account_id, normalized_bank_tx_ref))
+    try {
+      await tx`
+        INSERT INTO public.bank_transaction_allocations (
+          bank_account_id, normalized_bank_tx_ref, raw_bank_tx_ref,
+          payment_id, statement_line_id, verified_amount_kobo, currency,
+          status, allocated_by_admin_id, allocated_at, updated_at
+        ) VALUES (
+          ${paymentBankAccountId}, ${normalizedConfirmedRef}, ${confirmedBankTxRef},
+          ${params.paymentId}, ${params.statementLineId ?? null}, ${verifiedAmount}, ${verifiedCurrency},
+          'allocated', ${params.admin.id}, ${nowIso}, ${nowIso}
+        )
+      `;
+    } catch (err) {
+      const code = (err as { code?: string })?.code;
+      if (code === "23505") {
+        throw new HttpError(
+          409,
+          "Duplicate bank transaction allocation: this bank transaction identifier is already permanently claimed.",
+        );
+      }
+      throw err;
     }
 
     const receiptNumber =
@@ -715,24 +1019,30 @@ export async function verifyAndActivateBankTransfer(
 
       const existingEnts = await tx`
         SELECT * FROM public.digital_entitlements
-        WHERE user_id = ${userId} AND status <> 'revoked'
+        WHERE user_id = ${userId} AND edition_year = 2027 AND status = 'active'
         ORDER BY id DESC LIMIT 1
         FOR UPDATE
       `;
       const currentEnt = existingEnts[0];
       isRenewal = Boolean(currentEnt && String(currentEnt.expires_at) > nowIso);
 
-      let startsAt: string;
-      let expiresAt: string;
+      let periodStartsAt: string;
+      let periodEndsAt: string;
+      let entitlementStartsAt: string;
+      let entitlementExpiresAt: string;
+
       if (isRenewal && currentEnt) {
-        startsAt = String(currentEnt.starts_at);
-        expiresAt = addCalendarMonths(
+        entitlementStartsAt = String(currentEnt.starts_at);
+        periodStartsAt = String(currentEnt.expires_at);
+        periodEndsAt = addCalendarMonths(
           new Date(String(currentEnt.expires_at)),
           durationMonths,
         ).toISOString();
+        entitlementExpiresAt = periodEndsAt;
+
         const [ent] = await tx`
           UPDATE public.digital_entitlements
-          SET expires_at = ${expiresAt},
+          SET expires_at = ${entitlementExpiresAt},
               purchase_id = COALESCE(${purchaseId}, purchase_id),
               status = 'active',
               renewal_count = renewal_count + 1,
@@ -743,8 +1053,11 @@ export async function verifyAndActivateBankTransfer(
         entitlement = (ent as Record<string, unknown>) || null;
       } else {
         const win = computeEntitlementWindow(new Date(nowIso), durationMonths);
-        startsAt = win.startsAt;
-        expiresAt = win.expiresAt;
+        entitlementStartsAt = win.startsAt;
+        entitlementExpiresAt = win.expiresAt;
+        periodStartsAt = win.startsAt;
+        periodEndsAt = win.expiresAt;
+
         const [ent] = await tx`
           INSERT INTO public.digital_entitlements (
             user_id, purchase_id, edition_year, access_type, access_scope, status,
@@ -753,7 +1066,7 @@ export async function verifyAndActivateBankTransfer(
             granted_by_admin_id, grant_reason, granted_at, updated_at
           ) VALUES (
             ${userId}, ${purchaseId}, 2027, 'paid', 'edition_2027', 'active',
-            ${startsAt}, ${expiresAt}, ${durationMonths}, 0,
+            ${entitlementStartsAt}, ${entitlementExpiresAt}, ${durationMonths}, 0,
             false, false, ${params.admin.id},
             ${params.adminNotes || `Verified bank transfer ${receiptNumber}`},
             ${nowIso}, ${nowIso}
@@ -776,15 +1089,29 @@ export async function verifyAndActivateBankTransfer(
         entitlement = (ent as Record<string, unknown>) || null;
       }
 
+      // Record individual paid entitlement period so refunding a renewal never revokes prior paid periods
+      await tx`
+        INSERT INTO public.digital_entitlement_periods (
+          user_id, entitlement_id, purchase_id, bank_transfer_payment_id,
+          edition_year, period_starts_at, period_ends_at, duration_months,
+          status, created_at
+        ) VALUES (
+          ${userId}, ${entitlement ? Number(entitlement.id) : null}, ${purchaseId}, ${params.paymentId},
+          2027, ${periodStartsAt}, ${periodEndsAt}, ${durationMonths},
+          'active', ${nowIso}
+        )
+      `;
+
       if (purchaseId) {
         await tx`
           UPDATE public.digital_purchases
           SET status = 'succeeded',
-              transfer_reference = ${String(payment.transaction_reference || "")},
+              transfer_reference = ${confirmedBankTxRef},
               verified_by_admin_id = ${params.admin.id},
               verified_at = ${nowIso},
-              period_start_at = ${startsAt},
-              period_end_at = ${expiresAt},
+              is_renewal = ${isRenewal},
+              period_start_at = ${periodStartsAt},
+              period_end_at = ${periodEndsAt},
               admin_notes = ${params.adminNotes || ""},
               updated_at = ${nowIso}
           WHERE id = ${purchaseId}
@@ -795,6 +1122,7 @@ export async function verifyAndActivateBankTransfer(
       await tx`
         UPDATE public.printed_orders
         SET payment_status = 'paid',
+            transfer_reference = ${confirmedBankTxRef},
             fulfillment_status = CASE
               WHEN fulfillment_status IN ('new', 'awaiting_delivery_quotation', 'awaiting_payment')
               THEN 'processing'
@@ -821,11 +1149,14 @@ export async function verifyAndActivateBankTransfer(
       UPDATE public.bank_transfer_payments
       SET status = 'access_activated',
           verified_amount_kobo = ${verifiedAmount},
+          confirmed_bank_tx_ref = ${confirmedBankTxRef},
+          normalized_confirmed_bank_tx_ref = ${normalizedConfirmedRef},
           funds_received_confirmed = true,
           verified_by_admin_id = ${params.admin.id},
           verified_at = ${nowIso},
           activated_at = ${nowIso},
           receipt_number = ${receiptNumber},
+          overpayment_handling_note = ${overpaymentHandlingNote},
           admin_notes = ${params.adminNotes || String(payment.admin_notes || "")},
           updated_at = ${nowIso}
       WHERE id = ${params.paymentId}
@@ -839,7 +1170,7 @@ export async function verifyAndActivateBankTransfer(
       ) VALUES (
         ${params.paymentId}, 'admin', ${params.admin.id}, ${params.admin.email},
         'verified', ${currentStatus}, 'access_activated',
-        ${`Verified funds received (${verifiedAmount} kobo), receipt ${receiptNumber}${params.statementLineId ? ` via statement line #${params.statementLineId}` : ""}`},
+        ${`Verified cleared funds (${verifiedAmount} ${verifiedCurrency}, bank tx: ${confirmedBankTxRef}, account #${paymentBankAccountId}), receipt ${receiptNumber}${overpaymentHandlingNote ? ` [OVERPAYMENT: ${overpaymentHandlingNote}]` : ""}${params.statementLineId ? ` via statement line #${params.statementLineId}` : ""}`},
         ${nowIso}
       )
     `;
@@ -942,7 +1273,9 @@ export async function verifyAndActivateBankTransfer(
 
 /**
  * Controlled non-approval admin actions: under_verification, request_clarification, reject, refund.
- * Refunding a digital purchase atomically revokes the linked digital_entitlements row.
+ * - Refund requires explicit refundTransferConfirmed=true + refundReference.
+ * - Refund marks bank_transaction_allocations.status = 'refunded' (permanently blocking reuse).
+ * - Refunding a renewal revokes ONLY that period and preserves any unrelated earlier paid period!
  */
 export async function reviewBankTransferAction(
   sql: SqlClient,
@@ -952,6 +1285,8 @@ export async function reviewBankTransferAction(
     action: "under_verification" | "request_clarification" | "reject" | "refund";
     message?: string;
     adminNotes?: string;
+    refundTransferConfirmed?: boolean;
+    refundReference?: string;
   },
 ) {
   const nowIso = new Date().toISOString();
@@ -960,16 +1295,16 @@ export async function reviewBankTransferAction(
       SELECT * FROM public.bank_transfer_payments WHERE id = ${params.paymentId} FOR UPDATE
     `;
     if (!payment) throw new HttpError(404, "Bank transfer payment not found.");
-    const currentStatus = String(payment.status);
+    const currentStatus = String(payment.status) as BankTransferStatus;
 
     let nextStatus: BankTransferStatus;
     if (params.action === "under_verification") {
-      if (["verified", "access_activated", "refunded"].includes(currentStatus)) {
+      if (["verified", "access_activated", "refunded", "cancelled"].includes(currentStatus)) {
         throw new HttpError(409, "Cannot move a finalized payment back to under_verification.");
       }
       nextStatus = "under_verification";
     } else if (params.action === "request_clarification") {
-      if (["verified", "access_activated", "refunded"].includes(currentStatus)) {
+      if (["verified", "access_activated", "refunded", "cancelled"].includes(currentStatus)) {
         throw new HttpError(409, "Cannot request clarification on a finalized payment.");
       }
       nextStatus = "clarification_requested";
@@ -982,9 +1317,17 @@ export async function reviewBankTransferAction(
       if (!["verified", "access_activated", "overpayment_review", "partial_payment"].includes(currentStatus)) {
         throw new HttpError(409, "Only verified or received-funds payments can be refunded.");
       }
+      const refundRef = String(params.refundReference || "").trim();
+      if (!params.refundTransferConfirmed || refundRef.length < 3) {
+        throw new HttpError(
+          400,
+          "Refunding a payment requires explicit refundTransferConfirmed=true and the bank refund reference proving funds were returned to the customer.",
+        );
+      }
       nextStatus = "refunded";
     }
 
+    const refundRefClean = String(params.refundReference || "").trim();
     const [updated] = await tx`
       UPDATE public.bank_transfer_payments
       SET status = ${nextStatus},
@@ -992,6 +1335,8 @@ export async function reviewBankTransferAction(
           rejection_reason = CASE WHEN ${params.action === "reject"} THEN ${params.message || "Transfer could not be confirmed in bank account."} ELSE rejection_reason END,
           refunded_at = CASE WHEN ${params.action === "refund"} THEN ${nowIso} ELSE refunded_at END,
           refund_reason = CASE WHEN ${params.action === "refund"} THEN ${params.message || "Administrator refund"} ELSE refund_reason END,
+          refund_transfer_confirmed = CASE WHEN ${params.action === "refund"} THEN true ELSE refund_transfer_confirmed END,
+          refund_reference = CASE WHEN ${params.action === "refund"} THEN ${refundRefClean} ELSE refund_reference END,
           admin_notes = COALESCE(${params.adminNotes ?? null}, admin_notes),
           updated_at = ${nowIso}
       WHERE id = ${params.paymentId}
@@ -999,20 +1344,66 @@ export async function reviewBankTransferAction(
     `;
 
     if (params.action === "refund") {
+      // Permanently retain bank transaction allocation as 'refunded' so it can NEVER be reused
+      await tx`
+        UPDATE public.bank_transaction_allocations
+        SET status = 'refunded', updated_at = ${nowIso}
+        WHERE payment_id = ${params.paymentId}
+      `;
+
       if (payment.digital_purchase_id) {
         await tx`
           UPDATE public.digital_purchases
           SET status = 'refunded', updated_at = ${nowIso}
           WHERE id = ${Number(payment.digital_purchase_id)}
         `;
+
+        // Mark ONLY this payment's entitlement period as refunded
         await tx`
-          UPDATE public.digital_entitlements
-          SET status = 'revoked',
+          UPDATE public.digital_entitlement_periods
+          SET status = 'refunded',
               revoked_at = ${nowIso},
-              revoke_reason = ${params.message || "Bank transfer refunded"},
-              updated_at = ${nowIso}
-          WHERE purchase_id = ${Number(payment.digital_purchase_id)}
+              revoke_reason = ${params.message || `Refunded (${refundRefClean})`}
+          WHERE bank_transfer_payment_id = ${params.paymentId}
         `;
+
+        // Recompute user's active digital entitlement from remaining active periods
+        if (payment.user_id) {
+          const userId = Number(payment.user_id);
+          const remainingActive = await tx`
+            SELECT * FROM public.digital_entitlement_periods
+            WHERE user_id = ${userId}
+              AND edition_year = 2027
+              AND status = 'active'
+            ORDER BY period_ends_at DESC
+          `;
+          if (remainingActive.length > 0) {
+            const latest = remainingActive[0];
+            const earliest = remainingActive[remainingActive.length - 1];
+            const stillActive = String(latest.period_ends_at) > nowIso;
+            await tx`
+              UPDATE public.digital_entitlements
+              SET status = ${stillActive ? "active" : "expired"},
+                  starts_at = ${String(earliest.period_starts_at)},
+                  expires_at = ${String(latest.period_ends_at)},
+                  purchase_id = COALESCE(${latest.purchase_id ? Number(latest.purchase_id) : null}, purchase_id),
+                  renewal_count = ${Math.max(0, remainingActive.length - 1)},
+                  revoked_at = NULL,
+                  revoke_reason = '',
+                  updated_at = ${nowIso}
+              WHERE user_id = ${userId} AND edition_year = 2027
+            `;
+          } else {
+            await tx`
+              UPDATE public.digital_entitlements
+              SET status = 'revoked',
+                  revoked_at = ${nowIso},
+                  revoke_reason = ${params.message || `Bank transfer refunded (${refundRefClean})`},
+                  updated_at = ${nowIso}
+              WHERE user_id = ${userId} AND edition_year = 2027
+            `;
+          }
+        }
       }
       if (payment.printed_order_id) {
         await tx`
@@ -1030,12 +1421,46 @@ export async function reviewBankTransferAction(
       ) VALUES (
         ${params.paymentId}, 'admin', ${params.admin.id}, ${params.admin.email},
         ${params.action}, ${currentStatus}, ${nextStatus},
-        ${params.message || params.adminNotes || params.action},
+        ${params.action === "refund"
+          ? `Refund transfer confirmed (ref: ${refundRefClean}): ${params.message || "Administrator refund"}`
+          : params.message || params.adminNotes || params.action},
         ${nowIso}
       )
     `;
 
     return { payment: formatBankTransferPayment(updated) };
+  });
+}
+
+/**
+ * Receipt retention safeguard: prunes binary base64 payloads for finalized payments
+ * older than `retentionDays` (default 90 days) while preserving receipt_sha256, metadata,
+ * and immutable audit history.
+ */
+export async function pruneExpiredBankTransferReceipts(
+  sql: SqlClient,
+  retentionDays = 90,
+): Promise<{ prunedCount: number; freedBytes: number }> {
+  const cutoffIso = new Date(Date.now() - Math.max(7, retentionDays) * 86400_000).toISOString();
+  const nowIso = new Date().toISOString();
+  return await sql.begin(async (tx) => {
+    const victims = await tx`
+      SELECT r.payment_id, r.size_bytes
+      FROM public.bank_transfer_receipts r
+      INNER JOIN public.bank_transfer_payments p ON p.id = r.payment_id
+      WHERE p.status IN ('access_activated', 'verified', 'rejected', 'refunded', 'cancelled')
+        AND r.uploaded_at < ${cutoffIso}
+    `;
+    if (victims.length === 0) return { prunedCount: 0, freedBytes: 0 };
+    const ids = victims.map((v) => Number(v.payment_id));
+    const freedBytes = victims.reduce((acc, v) => acc + Number(v.size_bytes || 0), 0);
+    await tx`DELETE FROM public.bank_transfer_receipts WHERE payment_id = ANY(${ids})`;
+    await tx`
+      UPDATE public.bank_transfer_payments
+      SET receipt_pruned_at = ${nowIso}, updated_at = ${nowIso}
+      WHERE id = ANY(${ids})
+    `;
+    return { prunedCount: ids.length, freedBytes };
   });
 }
 
@@ -1074,18 +1499,17 @@ export function parseCsvRows(csvText: string): string[][] {
       cell += ch;
     }
   }
-  if (cell.length > 0 || row.length > 0) {
-    row.push(cell.trim());
-    if (row.some((c) => c.length > 0)) rows.push(row);
-  }
+  row.push(cell.trim());
+  if (row.some((c) => c.length > 0)) rows.push(row);
   return rows;
 }
 
-function parseAmountToKobo(raw: string): number {
+export function parseCurrencyAmountToKobo(raw: string): number {
   const cleaned = String(raw || "")
-    .replace(/[₦$,\sNGNUSDGBP]/gi, "")
+    .replace(/[₦$£,\s]/g, "")
+    .replace(/NGN|USD|GBP/gi, "")
     .trim();
-  if (!cleaned) return 0;
+  if (!cleaned || cleaned.startsWith("-")) return 0;
   const n = Number(cleaned);
   if (!Number.isFinite(n) || n <= 0) return 0;
   return Math.round(n * 100);
@@ -1098,7 +1522,7 @@ export async function importAndReconcileBankStatementCsv(
     bankAccountId: number;
     fileName: string;
     csvText: string;
-    dryRun?: boolean;
+    dryRun: boolean;
     columnMap: {
       dateColumn: string;
       creditColumn: string;
@@ -1111,29 +1535,7 @@ export async function importAndReconcileBankStatementCsv(
   const [account] = await sql`
     SELECT * FROM public.bank_accounts WHERE id = ${params.bankAccountId} LIMIT 1
   `;
-  if (!account) throw new HttpError(404, "Bank account not found.");
-
-  const rows = parseCsvRows(params.csvText);
-  if (rows.length < 2) {
-    throw new HttpError(400, "CSV statement must include a header row and at least one transaction row.");
-  }
-
-  const headers = rows[0].map((h) => h.trim().toLowerCase());
-  const colIdx = (name?: string) =>
-    name ? headers.indexOf(name.trim().toLowerCase()) : -1;
-
-  const dateIdx = colIdx(params.columnMap.dateColumn);
-  const creditIdx = colIdx(params.columnMap.creditColumn);
-  const refIdx = colIdx(params.columnMap.referenceColumn);
-  const narrIdx = colIdx(params.columnMap.narrationColumn);
-  const senderIdx = colIdx(params.columnMap.senderColumn);
-
-  if (dateIdx < 0 || creditIdx < 0) {
-    throw new HttpError(
-      400,
-      "Mapped dateColumn and creditColumn must match header names in the CSV file.",
-    );
-  }
+  if (!account) throw new HttpError(404, "Selected bank account not found.");
 
   const fileSha256 = sha256Hex(params.csvText);
   const existingImport = await sql`
@@ -1144,29 +1546,61 @@ export async function importAndReconcileBankStatementCsv(
   if (existingImport.length > 0 && !params.dryRun) {
     throw new HttpError(
       409,
-      `This bank statement file was already imported on ${String(existingImport[0].created_at)}.`,
+      `This exact bank statement file was already imported on ${existingImport[0].created_at} (${existingImport[0].file_name}).`,
     );
   }
 
-  const pendingPayments = await sql`
-    SELECT * FROM public.bank_transfer_payments
-    WHERE currency = ${String(account.currency)}
-      AND status IN ('awaiting_transfer', 'submitted', 'under_verification', 'clarification_requested', 'partial_payment', 'overpayment_review')
-    ORDER BY id DESC
-    LIMIT 500
-  `;
-  const verifiedRefsRows = await sql`
-    SELECT normalized_tx_ref FROM public.bank_transfer_payments
-    WHERE status IN ('verified', 'access_activated') AND normalized_tx_ref <> ''
-  `;
-  const verifiedRefSet = new Set(verifiedRefsRows.map((r) => String(r.normalized_tx_ref)));
+  const rows = parseCsvRows(params.csvText);
+  if (rows.length < 2) {
+    throw new HttpError(400, "CSV file must contain a header row and at least one transaction row.");
+  }
 
-  const existingFingerprintsRows = await sql`SELECT line_fingerprint FROM public.bank_statement_lines`;
-  const existingFingerprints = new Set(
-    existingFingerprintsRows.map((r) => String(r.line_fingerprint)),
-  );
+  const headers = rows[0].map((h) => h.trim());
+  const findCol = (name?: string) => {
+    if (!name) return -1;
+    const target = name.trim().toLowerCase();
+    return headers.findIndex((h) => h.toLowerCase() === target);
+  };
 
-  const classifiedLines: Array<{
+  const dateIdx = findCol(params.columnMap.dateColumn);
+  const creditIdx = findCol(params.columnMap.creditColumn);
+  const refIdx = findCol(params.columnMap.referenceColumn);
+  const narrationIdx = findCol(params.columnMap.narrationColumn);
+  const senderIdx = findCol(params.columnMap.senderColumn);
+
+  if (dateIdx < 0 || creditIdx < 0) {
+    throw new HttpError(400, "Mapped date column and credit amount column must exist in CSV headers.");
+  }
+
+  // Load candidate payments FOR THIS SPECIFIC BANK ACCOUNT, existing statement lines, and permanent allocations
+  const [openPayments, existingLines, permanentAllocations] = await Promise.all([
+    sql`
+      SELECT * FROM public.bank_transfer_payments
+      WHERE bank_account_id = ${params.bankAccountId}
+        AND status IN ('awaiting_transfer', 'submitted', 'under_verification', 'clarification_requested', 'partial_payment', 'overpayment_review')
+      ORDER BY id DESC
+      LIMIT 300
+    `,
+    sql`
+      SELECT l.line_fingerprint, l.normalized_ref
+      FROM public.bank_statement_lines l
+      INNER JOIN public.bank_statement_imports i ON i.id = l.import_id
+      WHERE i.bank_account_id = ${params.bankAccountId}
+    `,
+    sql`
+      SELECT normalized_bank_tx_ref FROM public.bank_transaction_allocations
+      WHERE bank_account_id = ${params.bankAccountId}
+    `,
+  ]);
+
+  const seenFingerprints = new Set(existingLines.map((r) => String(r.line_fingerprint)));
+  const allocatedRefs = new Set([
+    ...existingLines.map((r) => String(r.normalized_ref || "")).filter(Boolean),
+    ...permanentAllocations.map((r) => String(r.normalized_bank_tx_ref || "")).filter(Boolean),
+  ]);
+
+  const currency = String(account.currency || "NGN");
+  const parsedLines: Array<{
     txDate: string;
     amountKobo: number;
     currency: string;
@@ -1182,72 +1616,57 @@ export async function importAndReconcileBankStatementCsv(
 
   for (let i = 1; i < rows.length; i++) {
     const r = rows[i];
-    const amountKobo = parseAmountToKobo(r[creditIdx] || "");
-    if (amountKobo <= 0) continue; // Ignore debits/zero lines
+    const amountKobo = parseCurrencyAmountToKobo(r[creditIdx] || "");
+    if (amountKobo <= 0) continue; // Ignore debit/zero rows
 
     const txDate = (r[dateIdx] || "").slice(0, 32);
-    const refRaw = refIdx >= 0 ? r[refIdx] || "" : "";
-    const narrRaw = narrIdx >= 0 ? r[narrIdx] || "" : "";
-    const senderRaw = senderIdx >= 0 ? r[senderIdx] || "" : "";
-
-    // Extract BLT-... reference if embedded in narration
-    const bltMatch = `${refRaw} ${narrRaw}`.toUpperCase().match(/BLT-[A-Z]{3}-\d{8}-[A-Z0-9]{4,}/);
-    const referenceToken = (refRaw || bltMatch?.[0] || "").slice(0, 80);
+    const referenceToken = (refIdx >= 0 ? r[refIdx] || "" : "").slice(0, 80);
+    const narrationSummary = (narrationIdx >= 0 ? r[narrationIdx] || "" : "").slice(0, 180);
+    const senderHint = (senderIdx >= 0 ? r[senderIdx] || "" : "").slice(0, 80);
     const normalizedRef = normalizeTxReference(referenceToken);
-    const senderHint = senderRaw.slice(0, 80);
-    // Keep only a minimal sanitized summary (avoid retaining full raw bank narrations/PII)
-    const narrationSummary = narrRaw.replace(/\b\d{10,}\b/g, "[acct]").slice(0, 140);
     const lineFingerprint = sha256Hex(
-      `${account.id}|${txDate}|${amountKobo}|${normalizedRef || narrationSummary}`,
+      `${params.bankAccountId}|${txDate}|${amountKobo}|${normalizedRef || narrationSummary.slice(0, 60)}`,
     );
 
     let classification: StatementMatchClassification = "unmatched";
     let suggestedPaymentId: number | null = null;
     let suggestedPaymentReference: string | null = null;
 
-    if (
-      existingFingerprints.has(lineFingerprint) ||
-      (normalizedRef && verifiedRefSet.has(normalizedRef))
-    ) {
+    if (seenFingerprints.has(lineFingerprint) || (normalizedRef && allocatedRefs.has(normalizedRef))) {
       classification = "duplicate_transaction";
     } else {
-      const refCandidate = pendingPayments.find((p) => {
+      const hay = `${referenceToken} ${narrationSummary}`.toUpperCase();
+      const refCandidate = openPayments.find((p) => {
         const payRef = String(p.payment_reference || "").toUpperCase();
-        const txRef = String(p.normalized_tx_ref || "");
-        const haystack = `${refRaw} ${narrRaw}`.toUpperCase();
+        const txNorm = String(p.normalized_tx_ref || "");
         return (
-          (payRef && haystack.includes(payRef)) ||
-          (txRef && normalizedRef && (txRef === normalizedRef || haystack.includes(txRef)))
+          (payRef && hay.includes(payRef)) ||
+          (normalizedRef && txNorm && normalizedRef === txNorm)
         );
       });
 
       if (refCandidate) {
         suggestedPaymentId = Number(refCandidate.id);
         suggestedPaymentReference = String(refCandidate.payment_reference);
-        classification =
-          Number(refCandidate.expected_amount_kobo) === amountKobo
-            ? "strong_match"
-            : "amount_mismatch";
+        if (Number(refCandidate.expected_amount_kobo) === amountKobo) {
+          classification = "strong_match";
+        } else {
+          classification = "amount_mismatch";
+        }
       } else {
-        const amountCandidate = pendingPayments.find((p) => {
-          if (Number(p.expected_amount_kobo) !== amountKobo) return false;
-          const sName = String(p.sender_name || p.customer_name || "").toLowerCase();
-          const tokens = sName.split(/\s+/).filter((t) => t.length >= 3);
-          const hay = `${senderRaw} ${narrRaw}`.toLowerCase();
-          return tokens.length === 0 || tokens.some((t) => hay.includes(t));
-        });
-        if (amountCandidate) {
-          suggestedPaymentId = Number(amountCandidate.id);
-          suggestedPaymentReference = String(amountCandidate.payment_reference);
+        const amtCandidate = openPayments.find((p) => Number(p.expected_amount_kobo) === amountKobo);
+        if (amtCandidate) {
+          suggestedPaymentId = Number(amtCandidate.id);
+          suggestedPaymentReference = String(amtCandidate.payment_reference);
           classification = "possible_match";
         }
       }
     }
 
-    classifiedLines.push({
+    parsedLines.push({
       txDate,
       amountKobo,
-      currency: String(account.currency),
+      currency,
       referenceToken,
       normalizedRef,
       senderHint,
@@ -1259,37 +1678,45 @@ export async function importAndReconcileBankStatementCsv(
     });
   }
 
-  const matchedCount = classifiedLines.filter(
-    (l) => l.classification === "strong_match" || l.classification === "possible_match",
-  ).length;
+  const summary = {
+    totalRows: rows.length - 1,
+    creditRows: parsedLines.length,
+    strongMatches: parsedLines.filter((l) => l.classification === "strong_match").length,
+    possibleMatches: parsedLines.filter((l) => l.classification === "possible_match").length,
+    amountMismatches: parsedLines.filter((l) => l.classification === "amount_mismatch").length,
+    duplicates: parsedLines.filter((l) => l.classification === "duplicate_transaction").length,
+    unmatched: parsedLines.filter((l) => l.classification === "unmatched").length,
+    duplicateFileWarning: existingImport.length > 0,
+  };
 
   if (params.dryRun) {
     return {
       dryRun: true,
-      duplicateFile: existingImport.length > 0,
-      totalRows: rows.length - 1,
-      creditRows: classifiedLines.length,
-      matchedRows: matchedCount,
-      lines: classifiedLines,
+      headers,
+      summary,
+      lines: parsedLines,
     };
   }
 
   const nowIso = new Date().toISOString();
-  return await sql.begin(async (tx) => {
+  const saved = await sql.begin(async (tx) => {
     const [imp] = await tx`
       INSERT INTO public.bank_statement_imports (
         bank_account_id, uploaded_by_admin_id, file_name, file_sha256,
         total_rows, credit_rows, matched_rows, created_at
       ) VALUES (
-        ${params.bankAccountId}, ${params.admin.id}, ${params.fileName.slice(0, 140)},
-        ${fileSha256}, ${rows.length - 1}, ${classifiedLines.length}, ${matchedCount}, ${nowIso}
+        ${params.bankAccountId}, ${params.admin.id}, ${params.fileName.slice(0, 140)}, ${fileSha256},
+        ${summary.totalRows}, ${summary.creditRows}, ${summary.strongMatches + summary.possibleMatches}, ${nowIso}
       )
       RETURNING *
     `;
 
-    const savedLines = [];
-    for (const line of classifiedLines) {
-      const inserted = await tx`
+    const insertedLines: Array<Record<string, unknown>> = [];
+    for (const line of parsedLines) {
+      if (line.classification === "duplicate_transaction" && seenFingerprints.has(line.lineFingerprint)) {
+        continue;
+      }
+      const rowsIns = await tx`
         INSERT INTO public.bank_statement_lines (
           import_id, tx_date, amount_kobo, currency, reference_token, normalized_ref,
           sender_hint, narration_summary, line_fingerprint, match_classification,
@@ -1303,20 +1730,15 @@ export async function importAndReconcileBankStatementCsv(
         ON CONFLICT (line_fingerprint) DO NOTHING
         RETURNING *
       `;
-      if (inserted[0]) savedLines.push(inserted[0]);
+      if (rowsIns[0]) insertedLines.push(rowsIns[0]);
     }
-
-    return {
-      dryRun: false,
-      importRecord: {
-        id: Number(imp.id),
-        fileName: String(imp.file_name),
-        totalRows: Number(imp.total_rows),
-        creditRows: Number(imp.credit_rows),
-        matchedRows: Number(imp.matched_rows),
-        createdAt: String(imp.created_at),
-      },
-      lines: savedLines,
-    };
+    return { importRecord: imp, lines: insertedLines };
   });
+
+  return {
+    dryRun: false,
+    summary,
+    importRecord: saved.importRecord,
+    lines: saved.lines,
+  };
 }

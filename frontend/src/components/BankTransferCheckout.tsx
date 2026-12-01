@@ -123,12 +123,14 @@ export function BankTransferPanel({
   printedOrderId,
   printedOrderToken,
   bulkOrderId,
+  bulkOrderToken,
   onCompleted,
 }: {
   orderKind?: "digital_edition" | "printed_order" | "bulk_order";
   printedOrderId?: number;
   printedOrderToken?: string;
   bulkOrderId?: number;
+  bulkOrderToken?: string;
   onCompleted?: () => void;
 }) {
   const { user, toast } = useApp();
@@ -171,7 +173,31 @@ export function BankTransferPanel({
         verificationNotice: string;
       }>("/bank-transfers/config");
       setBtConfig(cfg);
-      if (user) {
+      const orderToken = orderKind === "printed_order" ? printedOrderToken : bulkOrderToken;
+      const targetOrderId = orderKind === "printed_order" ? printedOrderId : bulkOrderId;
+
+      if (orderKind !== "digital_edition" && targetOrderId && (user || orderToken)) {
+        const qs = new URLSearchParams({
+          orderKind,
+          orderId: String(targetOrderId),
+        });
+        if (orderToken) qs.set("token", orderToken);
+        const orderRes = await api<{ items: BankTransferPaymentItem[] }>(
+          `/bank-transfers/order-status?${qs.toString()}`,
+        );
+        const list = orderRes.items || [];
+        setHistory(list);
+        const current = list.find(
+          (i) =>
+            ["awaiting_transfer", "submitted", "under_verification", "clarification_requested", "partial_payment", "overpayment_review", "verified", "access_activated"].includes(
+              i.status,
+            ),
+        );
+        if (current) {
+          setActivePayment(current);
+          setAmountNaira(String(Math.round(current.expectedAmountKobo / 100)));
+        }
+      } else if (user) {
         const res = await api<{ items: BankTransferPaymentItem[] }>("/me/bank-transfers");
         setHistory(res.items || []);
         const openPending = (res.items || []).find(
@@ -189,7 +215,7 @@ export function BankTransferPanel({
     } catch {
       // Backend may be on local SQLite dev without bank-transfer routes; keep graceful
     }
-  }, [orderKind, user]);
+  }, [bulkOrderId, bulkOrderToken, orderKind, printedOrderId, printedOrderToken, user]);
 
   useEffect(() => {
     void loadData();
@@ -212,17 +238,26 @@ export function BankTransferPanel({
     try {
       const res = await api<{
         payment: BankTransferPaymentItem;
-        bankAccount: BankAccountPublic;
+        bankAccount?: BankAccountPublic;
+        reused?: boolean;
       }>("/bank-transfers/initiate", {
         orderKind,
         printedOrderId,
         printedOrderToken,
         bulkOrderId,
+        bulkOrderToken,
         currency: "NGN",
       });
-      setActivePayment({ ...res.payment, bankAccount: res.bankAccount });
+      setActivePayment({
+        ...res.payment,
+        bankAccount: res.payment.bankAccount || res.bankAccount,
+      });
       setAmountNaira(String(Math.round(res.payment.expectedAmountKobo / 100)));
-      toast("Payment reference generated. Complete your bank transfer and submit proof below.");
+      toast(
+        res.reused
+          ? "Loaded your existing open bank transfer reference."
+          : "Payment reference generated. Complete your bank transfer and submit proof below.",
+      );
       await loadData();
     } catch (e) {
       setError((e as Error).message);
@@ -271,7 +306,7 @@ export function BankTransferPanel({
     try {
       const res = await api<{
         payment: BankTransferPaymentItem;
-        message: string;
+        message?: string;
       }>(`/bank-transfers/${activePayment.id}/submit`, {
         senderName,
         senderBank,
@@ -280,10 +315,14 @@ export function BankTransferPanel({
         transferDate,
         customerNote,
         printedOrderToken,
+        bulkOrderToken,
         receipt: receiptFile,
       });
       setActivePayment(res.payment);
-      toast(res.message);
+      toast(
+        res.message ||
+          "Transfer details submitted. Our finance team will verify cleared funds in our bank account.",
+      );
       await loadData();
       onCompleted?.();
     } catch (err) {
@@ -295,8 +334,9 @@ export function BankTransferPanel({
 
   const handleViewReceipt = async (paymentId: number) => {
     try {
+      const accessToken = orderKind === "printed_order" ? printedOrderToken : bulkOrderToken;
       const res = await api<{ receipt: OfficialReceipt }>(
-        `/bank-transfers/${paymentId}/receipt${printedOrderToken ? `?token=${encodeURIComponent(printedOrderToken)}` : ""}`,
+        `/bank-transfers/${paymentId}/receipt${accessToken ? `?token=${encodeURIComponent(accessToken)}` : ""}`,
       );
       setOpenReceipt(res.receipt);
     } catch (err) {

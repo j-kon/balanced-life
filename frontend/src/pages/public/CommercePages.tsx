@@ -10,7 +10,6 @@ import {
   CheckCircle2,
   CreditCard,
   Globe,
-  Landmark,
   Mail,
   MapPin,
   Phone,
@@ -20,6 +19,7 @@ import {
 } from "lucide-react";
 import { useApp } from "../../context/AppContext";
 import { Cover, ErrorBox, Loading } from "../../components/Common";
+import { BankTransferPanel } from "../../components/BankTransferCheckout";
 import { api, money } from "../../api";
 import type {
   BankAccountSetting,
@@ -143,10 +143,6 @@ export function DigitalEditionPage() {
   const [loading, setLoading] = useState(Boolean(user));
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
-  const transferCurrency = "NGN";
-  const [transferRef, setTransferRef] = useState("");
-  const [payerNote, setPayerNote] = useState("");
-  const [proofInput, setProofInput] = useState<Record<number, string>>({});
   const [showRenewalCheckout, setShowRenewalCheckout] = useState(false);
 
   const loadDigitalStatus = async () => {
@@ -491,90 +487,13 @@ export function DigitalEditionPage() {
 
                   {/* OPTION 2: MANUAL BANK TRANSFER (WHEN ENABLED BY ADMIN) */}
                   {config.settings.bankTransferEnabled && (
-                    <div className="panel stack">
-                      <div className="section-title" style={{ margin: 0 }}>
-                        <h3>Pay by bank transfer</h3>
-                        <Landmark size={20} />
-                      </div>
-                      <p>
-                        Transfer <strong>{money(priceKobo)}</strong> to the
-                        official{" "}
-                        <strong>{config.settings.organizationName}</strong>{" "}
-                        account below, then submit your transfer reference.{" "}
-                        <strong>
-                          Digital access ({durationMonths} months) is activated
-                          after an administrator verifies settled funds.
-                        </strong>
-                      </p>
-                      <div className="bank-accounts-grid">
-                        {config.settings.bankAccounts
-                          .filter((acc) => acc.currency === "NGN")
-                          .map((acc) => (
-                            <div className="bank-account-card" key={acc.currency}>
-                              <span className="pill">{acc.label}</span>
-                              <strong>{acc.bankName}</strong>
-                              <p>{acc.accountName}</p>
-                              <code className="account-number">
-                                {acc.accountNumber}
-                              </code>
-                            </div>
-                          ))}
-                      </div>
-                      <form
-                        className="stack"
-                        onSubmit={async (e) => {
-                          e.preventDefault();
-                          setBusy(true);
-                          setError("");
-                          try {
-                            await api("/digital-purchases/checkout", {
-                              paymentMethod: "bank_transfer",
-                              currency: transferCurrency,
-                              transferReference: transferRef,
-                              payerNote,
-                            });
-                            setTransferRef("");
-                            setPayerNote("");
-                            setShowRenewalCheckout(false);
-                            toast(
-                              "Bank-transfer order recorded (Pending Admin Verification).",
-                            );
-                            await loadDigitalStatus();
-                          } catch (err) {
-                            setError((err as Error).message);
-                          } finally {
-                            setBusy(false);
-                          }
-                        }}
-                      >
-                        <div className="form-row-2">
-                          <label>
-                            Transfer reference / session ID
-                            <input
-                              required
-                              minLength={3}
-                              maxLength={120}
-                              value={transferRef}
-                              onChange={(e) => setTransferRef(e.target.value)}
-                              placeholder="e.g. 000014270101... or teller narration"
-                            />
-                          </label>
-                        </div>
-                        <label>
-                          Sender name &amp; payment note (optional)
-                          <input
-                            maxLength={1000}
-                            value={payerNote}
-                            onChange={(e) => setPayerNote(e.target.value)}
-                            placeholder="Account name used for transfer and date sent…"
-                          />
-                        </label>
-                        <button className="button outline" disabled={busy}>
-                          Submit Bank-Transfer Order for Verification{" "}
-                          <ArrowRight size={16} />
-                        </button>
-                      </form>
-                    </div>
+                    <BankTransferPanel
+                      orderKind="digital_edition"
+                      onCompleted={() => {
+                        setShowRenewalCheckout(false);
+                        void loadDigitalStatus();
+                      }}
+                    />
                   )}
                 </>
               ) : null}
@@ -610,52 +529,6 @@ export function DigitalEditionPage() {
                         <td>{money(dp.amountKobo)}</td>
                         <td>
                           <span className="pill">{dp.status}</span>
-                          {dp.paymentMethod === "bank_transfer" &&
-                            dp.status === "pending" && (
-                              <div style={{ marginTop: "8px" }}>
-                                <input
-                                  placeholder="Enter transfer reference…"
-                                  value={proofInput[dp.id] || ""}
-                                  onChange={(e) =>
-                                    setProofInput({
-                                      ...proofInput,
-                                      [dp.id]: e.target.value,
-                                    })
-                                  }
-                                />
-                                <button
-                                  type="button"
-                                  className="text-link"
-                                  disabled={busy}
-                                  onClick={async () => {
-                                    const ref = (proofInput[dp.id] || "").trim();
-                                    if (ref.length < 3) {
-                                      toast(
-                                        "Enter a valid transfer reference.",
-                                      );
-                                      return;
-                                    }
-                                    setBusy(true);
-                                    try {
-                                      await api(
-                                        `/digital-purchases/${dp.id}/transfer-proof`,
-                                        { transferReference: ref },
-                                      );
-                                      toast(
-                                        "Transfer reference submitted for admin reconciliation.",
-                                      );
-                                      await loadDigitalStatus();
-                                    } catch (e) {
-                                      toast((e as Error).message);
-                                    } finally {
-                                      setBusy(false);
-                                    }
-                                  }}
-                                >
-                                  Submit transfer reference
-                                </button>
-                              </div>
-                            )}
                         </td>
                       </tr>
                     ))}
@@ -711,8 +584,6 @@ export function BookstorePage() {
   const [lookupToken, setLookupToken] = useState("");
   const [accessEmail, setAccessEmail] = useState(user?.email || "");
   const [accessLinkSentMsg, setAccessLinkSentMsg] = useState("");
-  const [transferRef, setTransferRef] = useState("");
-  const [payerNote, setPayerNote] = useState("");
 
   const unitPriceKobo = config.settings.hardcoverPriceKobo;
   const subtotalKobo = Math.max(1, quantity) * unitPriceKobo;
@@ -1190,85 +1061,14 @@ export function BookstorePage() {
                   </div>
 
                   {config.settings.bankTransferEnabled && (
-                    <div className="panel stack">
-                      <div className="section-title" style={{ margin: 0 }}>
-                        <h4>Pay by Official Bank Transfer</h4>
-                        <Landmark size={18} />
-                      </div>
-                      <div className="bank-accounts-grid">
-                        {config.settings.bankAccounts
-                          .filter((acc) => acc.currency === "NGN")
-                          .map((acc) => (
-                            <div
-                              className="bank-account-card"
-                              key={acc.currency}
-                            >
-                              <span className="pill">{acc.label}</span>
-                              <strong>{acc.bankName}</strong>
-                              <p>{acc.accountName}</p>
-                              <code className="account-number">
-                                {acc.accountNumber}
-                              </code>
-                            </div>
-                          ))}
-                      </div>
-                      <form
-                        className="stack"
-                        onSubmit={async (e) => {
-                          e.preventDefault();
-                          setBusy(true);
-                          setError("");
-                          try {
-                            const res = await api<{
-                              order: PrintedOrderRecord;
-                            }>(`/printed-orders/${activeOrder.id}/pay`, {
-                              paymentMethod: "bank_transfer",
-                              transferReference: transferRef,
-                              payerNote,
-                              ...(activeOrderToken
-                                ? { orderAccessToken: activeOrderToken }
-                                : {}),
-                            });
-                            setActiveOrder(res.order);
-                            setTransferRef("");
-                            setPayerNote("");
-                            toast(
-                              "Bank transfer reference submitted for administrator verification.",
-                            );
-                            await loadMyOrders();
-                          } catch (err) {
-                            setError((err as Error).message);
-                          } finally {
-                            setBusy(false);
-                          }
-                        }}
-                      >
-                        <label>
-                          Transfer reference / session ID
-                          <input
-                            required
-                            minLength={3}
-                            maxLength={120}
-                            value={transferRef}
-                            onChange={(e) => setTransferRef(e.target.value)}
-                            placeholder="Enter bank transfer session ID or teller reference"
-                          />
-                        </label>
-                        <label>
-                          Sender name &amp; payment note (optional)
-                          <input
-                            maxLength={500}
-                            value={payerNote}
-                            onChange={(e) => setPayerNote(e.target.value)}
-                            placeholder="Account name used for transfer"
-                          />
-                        </label>
-                        <button className="button outline" disabled={busy}>
-                          Submit Bank-Transfer Proof for Verification{" "}
-                          <ArrowRight size={16} />
-                        </button>
-                      </form>
-                    </div>
+                    <BankTransferPanel
+                      orderKind="printed_order"
+                      printedOrderId={activeOrder.id}
+                      printedOrderToken={activeOrderToken || undefined}
+                      onCompleted={() => {
+                        void loadMyOrders();
+                      }}
+                    />
                   )}
                 </div>
               )}
@@ -1579,10 +1379,121 @@ export function BookstorePage() {
 }
 
 export function BulkOrdersPage() {
-  const { config, toast } = useApp();
+  const { config, user, toast } = useApp();
+  const location = useLocation();
   const [error, setError] = useState("");
-  const [sent, setSent] = useState(false);
+  const [sent, setSent] = useState<{
+    id: number;
+    bulkOrderAccessToken?: string;
+  } | null>(null);
   const [busy, setBusy] = useState(false);
+
+  // Approved bulk quotation checkout state (authenticated or token-gated guest)
+  const [myBulkOrders, setMyBulkOrders] = useState<
+    Array<{
+      id: number;
+      organizationName: string;
+      quantity: number;
+      status: string;
+      quotedTotalKobo: number | null;
+      agreedTotalKobo: number | null;
+      quotationSummary: string;
+    }>
+  >([]);
+  const [activeBulkId, setActiveBulkId] = useState<number | null>(null);
+  const [activeBulkToken, setActiveBulkToken] = useState("");
+  const [activeBulkSummary, setActiveBulkSummary] = useState<{
+    id: number;
+    organizationName: string;
+    quantity: number;
+    status: string;
+    quotedTotalKobo: number | null;
+    agreedTotalKobo: number | null;
+    quotationSummary: string;
+  } | null>(null);
+  const [lookupBulkId, setLookupBulkId] = useState("");
+  const [lookupBulkToken, setLookupBulkToken] = useState("");
+
+  useEffect(() => {
+    const params = new URLSearchParams(location.search);
+    const qId = Number(params.get("bulkOrderId") || 0);
+    const qToken = (params.get("token") || "").trim();
+    if (qId > 0) {
+      setLookupBulkId(String(qId));
+      setLookupBulkToken(qToken);
+      api<{
+        bulkOrder?: {
+          id: number;
+          organizationName: string;
+          quantity: number;
+          status: string;
+          quotedTotalKobo: number | null;
+          agreedTotalKobo: number | null;
+          quotationSummary: string;
+        };
+      }>(
+        `/bank-transfers/order-status?orderKind=bulk_order&orderId=${qId}${qToken ? `&token=${encodeURIComponent(qToken)}` : ""}`,
+      )
+        .then((res) => {
+          if (res.bulkOrder) {
+            setActiveBulkId(res.bulkOrder.id);
+            setActiveBulkToken(qToken);
+            setActiveBulkSummary(res.bulkOrder);
+          }
+        })
+        .catch(() => {
+          // ignore invalid/expired query params until user submits lookup
+        });
+    }
+  }, [location.search]);
+
+  useEffect(() => {
+    if (!user) {
+      setMyBulkOrders([]);
+      return;
+    }
+    api<{ items: typeof myBulkOrders }>("/me/bulk-orders")
+      .then((res) => {
+        const list = res.items || [];
+        setMyBulkOrders(list);
+        const approved = list.find((b) =>
+          ["quoted", "approved"].includes(b.status) &&
+          (b.agreedTotalKobo || b.quotedTotalKobo),
+        );
+        if (approved && !activeBulkId) {
+          setActiveBulkId(approved.id);
+          setActiveBulkSummary(approved);
+        }
+      })
+      .catch(() => {
+        // graceful fallback
+      });
+  }, [user, activeBulkId]);
+
+  async function lookupApprovedBulk(e: FormEvent) {
+    e.preventDefault();
+    setError("");
+    const idNum = Number(lookupBulkId);
+    if (!Number.isInteger(idNum) || idNum <= 0) {
+      setError("Enter a valid Bulk Order ID.");
+      return;
+    }
+    try {
+      const res = await api<{ bulkOrder?: typeof activeBulkSummary }>(
+        `/bank-transfers/order-status?orderKind=bulk_order&orderId=${idNum}${lookupBulkToken.trim() ? `&token=${encodeURIComponent(lookupBulkToken.trim())}` : ""}`,
+      );
+      if (!res.bulkOrder) {
+        setError("Bulk order not found.");
+        return;
+      }
+      setActiveBulkId(res.bulkOrder.id);
+      setActiveBulkToken(lookupBulkToken.trim());
+      setActiveBulkSummary(res.bulkOrder);
+      toast(`Loaded bulk order #${res.bulkOrder.id}.`);
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  }
 
   async function submit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
@@ -1590,7 +1501,10 @@ export function BulkOrdersPage() {
     setError("");
     const f = new FormData(e.currentTarget);
     try {
-      await api("/bulk-orders", {
+      const res = await api<{
+        id: number;
+        bulkOrderAccessToken?: string;
+      }>("/bulk-orders", {
         contactName: f.get("contactName"),
         organizationName: f.get("organizationName"),
         organizationType: f.get("organizationType"),
@@ -1601,7 +1515,7 @@ export function BulkOrdersPage() {
         deliveryLocation: f.get("deliveryLocation"),
         notes: f.get("notes") || "",
       });
-      setSent(true);
+      setSent(res);
       toast("Your bulk order request has been submitted.");
     } catch (err) {
       setError((err as Error).message);
@@ -1689,13 +1603,20 @@ export function BulkOrdersPage() {
           <div className="notice success">
             <CheckCircle2 />
             <div>
-              <strong>Bulk order inquiry recorded</strong>
+              <strong>Bulk order inquiry #{sent.id} recorded</strong>
               <p>
                 Thank you for partnering with{" "}
                 {config.settings.organizationName}. Our team has received your
                 bulk request and will contact you with a quotation and
                 fulfillment details.
               </p>
+              {sent.bulkOrderAccessToken && (
+                <p style={{ marginTop: "8px" }}>
+                  <strong>Your secure bulk quotation access token:</strong>{" "}
+                  <code>{sent.bulkOrderAccessToken}</code> — save this token to
+                  pay via Direct Bank Transfer once your quotation is approved.
+                </p>
+              )}
             </div>
           </div>
         ) : (
@@ -1813,6 +1734,98 @@ export function BulkOrdersPage() {
             </button>
           </form>
         )}
+
+        <div className="stack" style={{ marginTop: "24px", borderTop: "1px solid var(--border)", paddingTop: "20px" }}>
+          <h3>Pay an Approved Bulk Quotation</h3>
+          <p className="muted" style={{ margin: 0 }}>
+            Once our team approves your bulk quotation, select your order below or enter your Bulk Order ID and secure access token to pay via Direct Bank Transfer.
+          </p>
+          {myBulkOrders.length > 0 && (
+            <div className="stack">
+              {myBulkOrders.map((b) => (
+                <div
+                  key={b.id}
+                  className="panel"
+                  style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "12px", padding: "12px 14px" }}
+                >
+                  <div>
+                    <strong>Bulk Order #{b.id} · {b.organizationName}</strong>
+                    <div className="muted" style={{ fontSize: "13px" }}>
+                      {b.quantity} copies · Status: {b.status}
+                      {(b.agreedTotalKobo || b.quotedTotalKobo)
+                        ? ` · Approved Total: ${money(Number(b.agreedTotalKobo || b.quotedTotalKobo))}`
+                        : ""}
+                    </div>
+                  </div>
+                  {["quoted", "approved"].includes(b.status) && (b.agreedTotalKobo || b.quotedTotalKobo) && (
+                    <button
+                      type="button"
+                      className="button outline"
+                      onClick={() => {
+                        setActiveBulkId(b.id);
+                        setActiveBulkToken("");
+                        setActiveBulkSummary(b);
+                      }}
+                    >
+                      Pay Quotation
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+
+          <form onSubmit={lookupApprovedBulk} className="form-row-2" style={{ alignItems: "end" }}>
+            <label>
+              Bulk Order ID
+              <input
+                type="number"
+                min={1}
+                value={lookupBulkId}
+                onChange={(e) => setLookupBulkId(e.target.value)}
+                placeholder="e.g. 12"
+              />
+            </label>
+            <label>
+              Secure Bulk Access Token (for guests)
+              <input
+                value={lookupBulkToken}
+                onChange={(e) => setLookupBulkToken(e.target.value)}
+                placeholder="BLK_…"
+              />
+            </label>
+            <button type="submit" className="button outline">
+              Load Approved Quotation
+            </button>
+          </form>
+
+          {activeBulkSummary && activeBulkId && (
+            <div className="stack">
+              <div className="notice">
+                <div>
+                  <strong>
+                    Bulk Order #{activeBulkSummary.id} — {activeBulkSummary.organizationName}
+                  </strong>
+                  <p style={{ margin: "4px 0 0" }}>
+                    Quantity: {activeBulkSummary.quantity} · Status:{" "}
+                    <strong>{activeBulkSummary.status}</strong>
+                    {(activeBulkSummary.agreedTotalKobo || activeBulkSummary.quotedTotalKobo)
+                      ? ` · Approved Payable Total: ${money(Number(activeBulkSummary.agreedTotalKobo || activeBulkSummary.quotedTotalKobo))}`
+                      : " · Quotation pending approval"}
+                  </p>
+                </div>
+              </div>
+              {["quoted", "approved"].includes(activeBulkSummary.status) &&
+                (activeBulkSummary.agreedTotalKobo || activeBulkSummary.quotedTotalKobo) && (
+                  <BankTransferPanel
+                    orderKind="bulk_order"
+                    bulkOrderId={activeBulkId}
+                    bulkOrderToken={activeBulkToken || undefined}
+                  />
+                )}
+            </div>
+          )}
+        </div>
       </div>
     </div>
   );

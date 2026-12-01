@@ -264,75 +264,37 @@ export function registerAdminExtendedRoutes(router: EdgeRouter, sql: SqlClient) 
     const result = await sql.begin(async (tx) => {
       const [purchase] = await tx`SELECT * FROM public.digital_purchases WHERE id = ${id} FOR UPDATE`;
       if (!purchase) throw new HttpError(404, "Digital purchase not found.");
-      if (data.action === "approve" && String(purchase.status) === "succeeded") {
-        const existingEnt = await tx`
-          SELECT * FROM public.digital_entitlements WHERE purchase_id = ${id} ORDER BY id DESC LIMIT 1
-        `;
-        return { purchase, entitlement: existingEnt[0] || null, replayed: true };
+      if (String(purchase.payment_method) === "bank_transfer") {
+        throw new HttpError(
+          400,
+          "Legacy reconciliation is disabled for bank transfer purchases. Verify or refund bank transfers exclusively through the Direct Bank Transfer Verification Ledger with confirmed bank transaction ID and MFA.",
+        );
+      }
+      if (data.action === "approve") {
+        throw new HttpError(
+          400,
+          "Manual approval via legacy reconciliation is disabled. Paid purchases must settle through verified payment confirmation, or use the separate audited complimentary access grant workflow.",
+        );
       }
       const nextStatus =
-        data.action === "approve"
-          ? "succeeded"
-          : data.action === "reject"
-            ? "failed"
-            : data.action === "refund"
-              ? "refunded"
-              : "revoked";
+        data.action === "reject"
+          ? "failed"
+          : data.action === "refund"
+            ? "refunded"
+            : "revoked";
 
       const [updated] = await tx`
         UPDATE public.digital_purchases
         SET status = ${nextStatus},
             admin_notes = COALESCE(${data.adminNotes ?? null}, admin_notes),
             verified_by_admin_id = ${admin.id},
-            verified_at = ${data.action === "approve" ? nowIso : purchase.verified_at},
             updated_at = ${nowIso}
         WHERE id = ${id}
         RETURNING *
       `;
 
-      let entitlement = null;
-      if (data.action === "approve") {
-        const userId = Number(purchase.user_id);
-        const durationMonths = Math.max(1, Number(purchase.duration_months) || 12);
-        const existingEnts = await tx`
-          SELECT * FROM public.digital_entitlements
-          WHERE user_id = ${userId} AND status <> 'revoked'
-          ORDER BY id DESC LIMIT 1
-          FOR UPDATE
-        `;
-        const currentEnt = existingEnts[0];
-        if (currentEnt && String(currentEnt.expires_at) > nowIso) {
-          const nextExpires = addCalendarMonths(
-            new Date(String(currentEnt.expires_at)),
-            durationMonths,
-          ).toISOString();
-          [entitlement] = await tx`
-            UPDATE public.digital_entitlements
-            SET expires_at = ${nextExpires},
-                purchase_id = ${id},
-                status = 'active',
-                renewal_count = renewal_count + 1,
-                updated_at = ${nowIso}
-            WHERE id = ${Number(currentEnt.id)}
-            RETURNING *
-          `;
-        } else {
-          const win = computeEntitlementWindow(new Date(), durationMonths);
-          [entitlement] = await tx`
-            INSERT INTO public.digital_entitlements (
-              user_id, purchase_id, edition_year, access_type, access_scope, status,
-              starts_at, expires_at, duration_months, renewal_count,
-              legacy_persistent, legacy_review_required,
-              granted_by_admin_id, grant_reason, granted_at, updated_at
-            ) VALUES (
-              ${userId}, ${id}, 2027, 'paid', 'edition_2027', 'active',
-              ${win.startsAt}, ${win.expiresAt}, ${durationMonths}, 0,
-              false, false, ${admin.id}, ${data.adminNotes || "Admin reconciled bank transfer"}, ${nowIso}, ${nowIso}
-            )
-            RETURNING *
-          `;
-        }
-      } else if (data.action === "refund" || data.action === "revoke") {
+      const entitlement = null;
+      if (data.action === "refund" || data.action === "revoke") {
         await tx`
           UPDATE public.digital_entitlements
           SET status = ${data.action === "refund" ? "refunded" : "revoked"},
@@ -397,12 +359,13 @@ export function registerAdminExtendedRoutes(router: EdgeRouter, sql: SqlClient) 
       const nextFulfillment = data.fulfillmentStatus ?? String(existing.fulfillment_status);
       if (
         String(existing.payment_method) === "bank_transfer" &&
-        data.paymentStatus === "paid" &&
-        String(existing.payment_status) !== "paid"
+        data.paymentStatus &&
+        ["paid", "refunded"].includes(data.paymentStatus) &&
+        String(existing.payment_status) !== data.paymentStatus
       ) {
         throw new HttpError(
           400,
-          "Bank transfer payments must be approved via the Payment Verification workflow with explicit funds-received confirmation.",
+          "Bank transfer printed order payments and refunds must be processed exclusively via the Direct Bank Transfer Verification Ledger with MFA.",
         );
       }
       if (["ready_for_dispatch", "shipped", "delivered"].includes(nextFulfillment) && nextPayment !== "paid") {
