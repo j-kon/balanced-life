@@ -56,7 +56,7 @@ test.describe("Direct Bank Transfer & Payment Verification E2E", () => {
     const page = await readerContext.newPage();
 
     // Intercept bank-transfer & auth/config endpoints cleanly for deterministic browser E2E
-    await page.route("**/api/v1/public/bootstrap", async (route) => {
+    await page.route("**/api/v1/config", async (route) => {
       const res = await route.fetch();
       const json = await res.json();
       json.settings = {
@@ -316,6 +316,10 @@ test.describe("Direct Bank Transfer & Payment Verification E2E", () => {
             ],
             createdAt: "2026-11-01T00:00:00.000Z",
           },
+          mfaEnrollmentRequired: false,
+          mfaChallengeRequired: false,
+          unusedRecoveryCodesCount: 5,
+          idleTimeoutMinutes: 60,
         }),
       });
     });
