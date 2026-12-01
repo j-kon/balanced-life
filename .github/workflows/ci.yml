@@ -143,7 +143,19 @@ jobs:
           psql "postgresql://postgres:ci_ephemeral_pg_password@127.0.0.1:5432/postgres" -v ON_ERROR_STOP=1 \
             -c "CREATE DATABASE balanced_email_test TEMPLATE balanced_source;"
           ./node_modules/.bin/tsx --test tests/email-postgres-integration.test.ts
-          ./node_modules/.bin/tsx --test tests/bank-transfer-postgres-integration.test.ts
+
+      - name: Run isolated PostgreSQL Edge Function bank-transfer integration tests
+        env:
+          TEST_POSTGRES_URL: postgresql://postgres:ci_ephemeral_pg_password@127.0.0.1:5432/balanced_bank_transfer_test
+        run: |
+          set -euo pipefail
+          psql "postgresql://postgres:ci_ephemeral_pg_password@127.0.0.1:5432/postgres" -v ON_ERROR_STOP=1 \
+            -c "CREATE DATABASE balanced_bank_transfer_test TEMPLATE balanced_source;"
+          ./node_modules/.bin/tsx --test --test-reporter=spec tests/bank-transfer-postgres-integration.test.ts | tee /tmp/bank-transfer-pg-test.log
+          if grep -qE "skipped [1-9]|ℹ skipped [1-9]" /tmp/bank-transfer-pg-test.log; then
+            echo "ERROR: Bank transfer PostgreSQL integration tests reported skipped tests!"
+            exit 1
+          fi
 
       - name: Seed synthetic data and verify authenticated AES-256-GCM backup + isolated DR restore
         env:

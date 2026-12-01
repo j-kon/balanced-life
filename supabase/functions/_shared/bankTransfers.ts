@@ -167,6 +167,8 @@ export function formatBankAccount(row: Record<string, unknown>) {
     accountName: String(row.account_name || ""),
     accountNumber: String(row.account_number || ""),
     currency: String(row.currency || "NGN") as "NGN" | "USD" | "GBP",
+    version: Number(row.version || 1),
+    replacesBankAccountId: row.replaces_bank_account_id ? Number(row.replaces_bank_account_id) : null,
     isDefault: Boolean(row.is_default),
     enabled: Boolean(row.enabled),
     instructions: String(row.instructions || ""),
@@ -552,6 +554,7 @@ export async function submitBankTransferProof(
       mimeType: string;
       contentBase64: string;
     } | null;
+    maxStorageBytes?: number;
   },
 ) {
   const nowIso = new Date().toISOString();
@@ -647,14 +650,20 @@ export async function submitBankTransferProof(
       );
     }
 
-    // Free-tier receipt storage safeguard (enforce 150 MB total ceiling)
+    // Concurrency-safe free-tier receipt storage safeguard (accounts for actual base64 encoded DB bytes)
     if (validatedReceipt) {
+      await tx`SELECT pg_advisory_xact_lock(hashtext('btp-receipt-storage-quota'))`;
+      const storageCeiling =
+        params.maxStorageBytes && params.maxStorageBytes > 0
+          ? params.maxStorageBytes
+          : MAX_TOTAL_RECEIPT_STORAGE_BYTES;
+      const incomingEncodedBytes = Buffer.byteLength(validatedReceipt.contentBase64, "utf8");
       const [storageUsage] = await tx`
-        SELECT COALESCE(SUM(size_bytes), 0)::bigint AS total_bytes
+        SELECT COALESCE(SUM(octet_length(content_base64)), 0)::bigint AS total_encoded_bytes
         FROM public.bank_transfer_receipts
         WHERE payment_id <> ${params.paymentId}
       `;
-      if (Number(storageUsage?.total_bytes || 0) + validatedReceipt.sizeBytes > MAX_TOTAL_RECEIPT_STORAGE_BYTES) {
+      if (Number(storageUsage?.total_encoded_bytes || 0) + incomingEncodedBytes > storageCeiling) {
         throw new HttpError(
           507,
           "Receipt storage quota reached. Please submit your transfer reference without an attachment and contact support.",
@@ -852,6 +861,7 @@ export async function verifyAndActivateBankTransfer(
     let verifiedAmount: number;
     let verifiedCurrency: string;
     let confirmedBankTxRef: string;
+    let statementLineFingerprint: string | null = null;
 
     if (params.statementLineId) {
       // Authoritative statement-line reconciliation
@@ -895,9 +905,12 @@ export async function verifyAndActivateBankTransfer(
         );
       }
       verifiedCurrency = String(line.currency || "NGN");
+      statementLineFingerprint = String(line.line_fingerprint || "").trim() || null;
+      const rawLineRef = String(line.reference_token || "").trim();
       confirmedBankTxRef =
-        String(line.reference_token || "").trim() ||
-        `STMT-${String(line.line_fingerprint).slice(0, 16).toUpperCase()}`;
+        normalizeTxReference(rawLineRef).length >= 4
+          ? rawLineRef
+          : `STMTFP-${String(line.line_fingerprint).slice(0, 24).toUpperCase()}`;
 
       await tx`
         UPDATE public.bank_statement_lines
@@ -966,11 +979,12 @@ export async function verifyAndActivateBankTransfer(
 
     const normalizedConfirmedRef = normalizeTxReference(confirmedBankTxRef);
 
-    // Permanent non-reusable transaction allocation check (blocks reuse even after refund/revocation)
+    // Permanent non-reusable transaction allocation check (blocks reuse even after refund/revocation
+    // and even when statement references are missing/inconsistent via statement_line_fingerprint)
     const existingAllocation = await tx`
       SELECT id, payment_id, status FROM public.bank_transaction_allocations
-      WHERE bank_account_id = ${paymentBankAccountId}
-        AND normalized_bank_tx_ref = ${normalizedConfirmedRef}
+      WHERE (bank_account_id = ${paymentBankAccountId} AND normalized_bank_tx_ref = ${normalizedConfirmedRef})
+         OR (${statementLineFingerprint}::text IS NOT NULL AND statement_line_fingerprint = ${statementLineFingerprint})
       LIMIT 1
     `;
     if (existingAllocation.length > 0 && Number(existingAllocation[0].payment_id) !== params.paymentId) {
@@ -980,16 +994,18 @@ export async function verifyAndActivateBankTransfer(
       );
     }
 
-    // Insert permanent allocation record (enforced by UNIQUE(bank_account_id, normalized_bank_tx_ref))
+    // Insert permanent allocation record (enforced by UNIQUE(bank_account_id, normalized_bank_tx_ref) & UNIQUE(statement_line_fingerprint))
     try {
       await tx`
         INSERT INTO public.bank_transaction_allocations (
           bank_account_id, normalized_bank_tx_ref, raw_bank_tx_ref,
-          payment_id, statement_line_id, verified_amount_kobo, currency,
+          payment_id, statement_line_id, statement_line_fingerprint,
+          verified_amount_kobo, currency,
           status, allocated_by_admin_id, allocated_at, updated_at
         ) VALUES (
           ${paymentBankAccountId}, ${normalizedConfirmedRef}, ${confirmedBankTxRef},
-          ${params.paymentId}, ${params.statementLineId ?? null}, ${verifiedAmount}, ${verifiedCurrency},
+          ${params.paymentId}, ${params.statementLineId ?? null}, ${statementLineFingerprint},
+          ${verifiedAmount}, ${verifiedCurrency},
           'allocated', ${params.admin.id}, ${nowIso}, ${nowIso}
         )
       `;
@@ -1017,6 +1033,9 @@ export async function verifyAndActivateBankTransfer(
       const purchaseId = payment.digital_purchase_id ? Number(payment.digital_purchase_id) : null;
       const durationMonths = 12;
 
+      // Serialize ALL concurrent settlements/refunds for this reader so paid periods can NEVER overwrite or be lost
+      await tx`SELECT pg_advisory_xact_lock(hashtext(${`btp-entitlement:${userId}:2027`}))`;
+
       const existingEnts = await tx`
         SELECT * FROM public.digital_entitlements
         WHERE user_id = ${userId} AND edition_year = 2027 AND status = 'active'
@@ -1024,7 +1043,16 @@ export async function verifyAndActivateBankTransfer(
         FOR UPDATE
       `;
       const currentEnt = existingEnts[0];
-      isRenewal = Boolean(currentEnt && String(currentEnt.expires_at) > nowIso);
+      const latestActivePeriod = await tx`
+        SELECT period_ends_at FROM public.digital_entitlement_periods
+        WHERE user_id = ${userId} AND edition_year = 2027 AND status = 'active'
+        ORDER BY period_ends_at DESC
+        LIMIT 1
+      `;
+      const latestEndIso = String(
+        latestActivePeriod[0]?.period_ends_at || currentEnt?.expires_at || "",
+      );
+      isRenewal = Boolean(latestEndIso && latestEndIso > nowIso);
 
       let periodStartsAt: string;
       let periodEndsAt: string;
@@ -1033,9 +1061,9 @@ export async function verifyAndActivateBankTransfer(
 
       if (isRenewal && currentEnt) {
         entitlementStartsAt = String(currentEnt.starts_at);
-        periodStartsAt = String(currentEnt.expires_at);
+        periodStartsAt = latestEndIso;
         periodEndsAt = addCalendarMonths(
-          new Date(String(currentEnt.expires_at)),
+          new Date(latestEndIso),
           durationMonths,
         ).toISOString();
         entitlementExpiresAt = periodEndsAt;
@@ -1367,26 +1395,53 @@ export async function reviewBankTransferAction(
           WHERE bank_transfer_payment_id = ${params.paymentId}
         `;
 
-        // Recompute user's active digital entitlement from remaining active periods
+        // Recompute user's active digital entitlement from contiguous active periods
+        // Never bridge across a refunded unpaid gap!
         if (payment.user_id) {
           const userId = Number(payment.user_id);
+          await tx`SELECT pg_advisory_xact_lock(hashtext(${`btp-entitlement:${userId}:2027`}))`;
           const remainingActive = await tx`
             SELECT * FROM public.digital_entitlement_periods
             WHERE user_id = ${userId}
               AND edition_year = 2027
               AND status = 'active'
-            ORDER BY period_ends_at DESC
+            ORDER BY period_starts_at ASC, period_ends_at ASC
           `;
           if (remainingActive.length > 0) {
-            const latest = remainingActive[0];
-            const earliest = remainingActive[remainingActive.length - 1];
-            const stillActive = String(latest.period_ends_at) > nowIso;
+            // Merge adjacent/overlapping paid periods into disjoint contiguous intervals
+            const intervals: Array<{
+              startsAt: string;
+              endsAt: string;
+              latestPurchaseId: number | null;
+              count: number;
+            }> = [];
+            for (const p of remainingActive) {
+              const s = String(p.period_starts_at);
+              const e = String(p.period_ends_at);
+              const pid = p.purchase_id ? Number(p.purchase_id) : null;
+              const prev = intervals[intervals.length - 1];
+              if (prev && Date.parse(s) <= Date.parse(prev.endsAt) + 1000) {
+                if (e > prev.endsAt) prev.endsAt = e;
+                if (pid) prev.latestPurchaseId = pid;
+                prev.count += 1;
+              } else {
+                intervals.push({ startsAt: s, endsAt: e, latestPurchaseId: pid, count: 1 });
+              }
+            }
+
+            // Pick interval covering nowIso; if nowIso is in an unpaid gap, pick the earliest future paid interval
+            // so starts_at > nowIso keeps access LOCKED ('scheduled') during the unpaid gap!
+            const coveringNow = intervals.find((iv) => iv.startsAt <= nowIso && iv.endsAt > nowIso);
+            const nextFuture = intervals.find((iv) => iv.startsAt > nowIso);
+            const chosen = coveringNow || nextFuture || intervals[intervals.length - 1];
+            const isExpired = chosen.endsAt <= nowIso;
+
             await tx`
               UPDATE public.digital_entitlements
-              SET status = ${stillActive ? "active" : "expired"},
-                  starts_at = ${String(earliest.period_starts_at)},
-                  expires_at = ${String(latest.period_ends_at)},
-                  purchase_id = COALESCE(${latest.purchase_id ? Number(latest.purchase_id) : null}, purchase_id),
+              SET status = ${isExpired ? "expired" : "active"},
+                  starts_at = ${chosen.startsAt},
+                  expires_at = ${chosen.endsAt},
+                  purchase_id = COALESCE(${chosen.latestPurchaseId}, purchase_id),
                   renewal_count = ${Math.max(0, remainingActive.length - 1)},
                   revoked_at = NULL,
                   revoke_reason = '',
@@ -1588,12 +1643,15 @@ export async function importAndReconcileBankStatementCsv(
       WHERE i.bank_account_id = ${params.bankAccountId}
     `,
     sql`
-      SELECT normalized_bank_tx_ref FROM public.bank_transaction_allocations
+      SELECT normalized_bank_tx_ref, statement_line_fingerprint FROM public.bank_transaction_allocations
       WHERE bank_account_id = ${params.bankAccountId}
     `,
   ]);
 
-  const seenFingerprints = new Set(existingLines.map((r) => String(r.line_fingerprint)));
+  const seenFingerprints = new Set([
+    ...existingLines.map((r) => String(r.line_fingerprint)),
+    ...permanentAllocations.map((r) => String(r.statement_line_fingerprint || "")).filter(Boolean),
+  ]);
   const allocatedRefs = new Set([
     ...existingLines.map((r) => String(r.normalized_ref || "")).filter(Boolean),
     ...permanentAllocations.map((r) => String(r.normalized_bank_tx_ref || "")).filter(Boolean),
@@ -1624,15 +1682,25 @@ export async function importAndReconcileBankStatementCsv(
     const narrationSummary = (narrationIdx >= 0 ? r[narrationIdx] || "" : "").slice(0, 180);
     const senderHint = (senderIdx >= 0 ? r[senderIdx] || "" : "").slice(0, 80);
     const normalizedRef = normalizeTxReference(referenceToken);
+    const normalizedNarrationKey = narrationSummary
+      .toUpperCase()
+      .replace(/[^A-Z0-9]+/g, " ")
+      .trim()
+      .slice(0, 80);
     const lineFingerprint = sha256Hex(
-      `${params.bankAccountId}|${txDate}|${amountKobo}|${normalizedRef || narrationSummary.slice(0, 60)}`,
+      `${params.bankAccountId}|${txDate}|${amountKobo}|${normalizedRef || normalizedNarrationKey}`,
     );
+    const syntheticFpRef = `STMTFP${lineFingerprint.slice(0, 24).toUpperCase()}`;
 
     let classification: StatementMatchClassification = "unmatched";
     let suggestedPaymentId: number | null = null;
     let suggestedPaymentReference: string | null = null;
 
-    if (seenFingerprints.has(lineFingerprint) || (normalizedRef && allocatedRefs.has(normalizedRef))) {
+    if (
+      seenFingerprints.has(lineFingerprint) ||
+      allocatedRefs.has(syntheticFpRef) ||
+      (normalizedRef && allocatedRefs.has(normalizedRef))
+    ) {
       classification = "duplicate_transaction";
     } else {
       const hay = `${referenceToken} ${narrationSummary}`.toUpperCase();

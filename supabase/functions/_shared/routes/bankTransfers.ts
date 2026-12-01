@@ -372,6 +372,27 @@ export function registerBankTransferRoutes(router: EdgeRouter, sql: SqlClient) {
       `;
       if (!existing) throw new HttpError(404, "Bank account not found.");
 
+      const identityChanging =
+        (data.bankName !== undefined && data.bankName !== String(existing.bank_name)) ||
+        (data.accountName !== undefined && data.accountName !== String(existing.account_name)) ||
+        (data.accountNumber !== undefined && data.accountNumber !== String(existing.account_number));
+
+      if (identityChanging) {
+        const [refs] = await tx`
+          SELECT (
+            EXISTS (SELECT 1 FROM public.bank_transfer_payments WHERE bank_account_id = ${id} LIMIT 1)
+            OR EXISTS (SELECT 1 FROM public.bank_transaction_allocations WHERE bank_account_id = ${id} LIMIT 1)
+            OR EXISTS (SELECT 1 FROM public.bank_statement_imports WHERE bank_account_id = ${id} LIMIT 1)
+          ) AS is_referenced
+        `;
+        if (refs?.is_referenced) {
+          throw new HttpError(
+            409,
+            "Cannot modify bank name, account name, or account number while payment, allocation, or statement records reference this account. Use POST /api/v1/admin/bank-accounts/:id/replace to create a versioned replacement account.",
+          );
+        }
+      }
+
       const [next] = await tx`
         UPDATE public.bank_accounts
         SET bank_name = COALESCE(${data.bankName ?? null}, bank_name),
@@ -401,6 +422,85 @@ export function registerBankTransferRoutes(router: EdgeRouter, sql: SqlClient) {
 
     await logAdminAudit(sql, owner, `Updated bank account #${id} (${String(updated.currency)})`, "bank_account", id);
     return { account: formatBankAccount(updated) };
+  });
+
+  // Versioned Bank Account Replacement (Owner + MFA Required; preserves historical account identity)
+  router.post("/api/v1/admin/bank-accounts/:id/replace", async (ctx) => {
+    const owner = requireOwner(ctx);
+    const id = z.coerce.number().int().positive().parse(ctx.params.id);
+    const data = z
+      .object({
+        bankName: z.string().trim().min(2).max(120),
+        accountName: z.string().trim().min(2).max(160),
+        accountNumber: z.string().trim().min(6).max(32),
+        enabled: z.boolean().default(false),
+        isDefault: z.boolean().default(true),
+        instructions: z.string().trim().max(1000).optional(),
+      })
+      .parse(ctx.body || {});
+    const nowIso = new Date().toISOString();
+
+    const result = await sql.begin(async (tx) => {
+      const [existing] = await tx`
+        SELECT * FROM public.bank_accounts WHERE id = ${id} FOR UPDATE
+      `;
+      if (!existing) throw new HttpError(404, "Bank account not found.");
+
+      const [disabledOld] = await tx`
+        UPDATE public.bank_accounts
+        SET enabled = false,
+            is_default = false,
+            updated_by_admin_id = ${owner.id},
+            updated_at = ${nowIso}
+        WHERE id = ${id}
+        RETURNING *
+      `;
+
+      const [maxVer] = await tx`
+        SELECT COALESCE(MAX(version), 0)::int AS max_version
+        FROM public.bank_accounts
+        WHERE currency = ${String(existing.currency)}
+          AND account_number = ${data.accountNumber}
+      `;
+      const nextVersion = Math.max(Number(existing.version || 1) + 1, Number(maxVer?.max_version || 0) + 1);
+
+      const [replacement] = await tx`
+        INSERT INTO public.bank_accounts (
+          bank_name, account_name, account_number, currency, version,
+          replaces_bank_account_id, is_default, enabled, instructions,
+          updated_by_admin_id, created_at, updated_at
+        ) VALUES (
+          ${data.bankName}, ${data.accountName}, ${data.accountNumber},
+          ${String(existing.currency)}, ${nextVersion}, ${id},
+          ${data.isDefault}, ${data.enabled},
+          ${data.instructions ?? String(existing.instructions || "")},
+          ${owner.id}, ${nowIso}, ${nowIso}
+        )
+        RETURNING *
+      `;
+
+      await tx`
+        INSERT INTO public.bank_account_audit_logs (
+          bank_account_id, admin_id, actor_email, action, previous_state, next_state, created_at
+        ) VALUES (
+          ${Number(replacement.id)}, ${owner.id}, ${owner.email}, 'replaced_bank_account',
+          ${JSON.stringify(formatBankAccount(existing))},
+          ${JSON.stringify(formatBankAccount(replacement))},
+          ${nowIso}
+        )
+      `;
+
+      return { previousAccount: formatBankAccount(disabledOld), account: formatBankAccount(replacement) };
+    });
+
+    await logAdminAudit(
+      sql,
+      owner,
+      `Created versioned replacement bank account #${result.account.id} (v${result.account.version}) replacing #${id}`,
+      "bank_account",
+      result.account.id,
+    );
+    return result;
   });
 
   // --- Admin Bulk Order Access Token Issuance ---
@@ -487,7 +587,8 @@ export function registerBankTransferRoutes(router: EdgeRouter, sql: SqlClient) {
         FROM public.bank_transfer_payments
       `,
       sql`
-        SELECT COUNT(*)::int AS receipt_count, COALESCE(SUM(size_bytes), 0)::bigint AS total_bytes
+        SELECT COUNT(*)::int AS receipt_count,
+               COALESCE(SUM(octet_length(content_base64)), 0)::bigint AS total_bytes
         FROM public.bank_transfer_receipts
       `,
     ]);

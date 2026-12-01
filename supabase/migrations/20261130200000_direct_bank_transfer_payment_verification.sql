@@ -12,13 +12,15 @@ CREATE TABLE IF NOT EXISTS public.bank_accounts (
   account_name text NOT NULL,
   account_number text NOT NULL,
   currency text NOT NULL CHECK (currency IN ('NGN', 'USD', 'GBP')),
+  version integer NOT NULL DEFAULT 1 CHECK (version >= 1),
+  replaces_bank_account_id bigint REFERENCES public.bank_accounts(id) ON DELETE SET NULL,
   is_default boolean NOT NULL DEFAULT false,
   enabled boolean NOT NULL DEFAULT false,
   instructions text NOT NULL DEFAULT '',
   updated_by_admin_id bigint REFERENCES public.admin_users(id) ON DELETE SET NULL,
   created_at text NOT NULL,
   updated_at text NOT NULL,
-  UNIQUE (currency, account_number)
+  UNIQUE (currency, account_number, version)
 );
 
 CREATE TABLE IF NOT EXISTS public.bank_account_audit_logs (
@@ -69,7 +71,7 @@ INSERT INTO public.bank_accounts (
     '2026-11-30T19:00:00.000Z',
     '2026-11-30T19:00:00.000Z'
   )
-ON CONFLICT (currency, account_number) DO NOTHING;
+ON CONFLICT (currency, account_number, version) DO NOTHING;
 
 -- 2. Unified Direct Bank Transfer Payments Ledger
 CREATE TABLE IF NOT EXISTS public.bank_transfer_payments (
@@ -236,6 +238,7 @@ CREATE TABLE IF NOT EXISTS public.bank_transaction_allocations (
   raw_bank_tx_ref text NOT NULL,
   payment_id bigint NOT NULL UNIQUE REFERENCES public.bank_transfer_payments(id),
   statement_line_id bigint UNIQUE REFERENCES public.bank_statement_lines(id),
+  statement_line_fingerprint text UNIQUE,
   verified_amount_kobo bigint NOT NULL CHECK (verified_amount_kobo > 0),
   currency text NOT NULL CHECK (currency IN ('NGN', 'USD', 'GBP')),
   status text NOT NULL DEFAULT 'allocated' CHECK (status IN ('allocated', 'refunded')),
@@ -336,6 +339,33 @@ DROP TRIGGER IF EXISTS trg_bank_tx_allocation_protect ON public.bank_transaction
 CREATE TRIGGER trg_bank_tx_allocation_protect
   BEFORE UPDATE OR DELETE ON public.bank_transaction_allocations
   FOR EACH ROW EXECUTE FUNCTION public.protect_bank_transaction_allocation();
+
+-- Prevent modifying bank account identity details once referenced by any payment, allocation, or statement import.
+-- Use versioned replacement accounts instead.
+CREATE OR REPLACE FUNCTION public.protect_referenced_bank_account_identity()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+BEGIN
+  IF NEW.bank_name <> OLD.bank_name
+     OR NEW.account_name <> OLD.account_name
+     OR NEW.account_number <> OLD.account_number
+     OR NEW.currency <> OLD.currency THEN
+    IF EXISTS (SELECT 1 FROM public.bank_transfer_payments WHERE bank_account_id = OLD.id LIMIT 1)
+       OR EXISTS (SELECT 1 FROM public.bank_transaction_allocations WHERE bank_account_id = OLD.id LIMIT 1)
+       OR EXISTS (SELECT 1 FROM public.bank_statement_imports WHERE bank_account_id = OLD.id LIMIT 1) THEN
+      RAISE EXCEPTION 'Bank account #% identity details cannot be modified while payment, allocation, or statement records reference it. Create a versioned replacement account instead.', OLD.id
+        USING ERRCODE = '42501';
+    END IF;
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_bank_accounts_protect_referenced_identity ON public.bank_accounts;
+CREATE TRIGGER trg_bank_accounts_protect_referenced_identity
+  BEFORE UPDATE ON public.bank_accounts
+  FOR EACH ROW EXECUTE FUNCTION public.protect_referenced_bank_account_identity();
 
 -- 11. Strict Row-Level Security (zero direct anon/authenticated access; service_role Edge Functions only)
 ALTER TABLE public.bank_accounts ENABLE ROW LEVEL SECURITY;

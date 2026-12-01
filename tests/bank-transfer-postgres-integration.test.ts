@@ -11,10 +11,12 @@ import { registerBankTransferRoutes } from "../supabase/functions/_shared/routes
 import { registerAdminExtendedRoutes } from "../supabase/functions/_shared/routes/adminExtended.ts";
 import { registerReaderRoutes } from "../supabase/functions/_shared/routes/reader.ts";
 import { registerPublicRoutes } from "../supabase/functions/_shared/routes/public.ts";
+import { submitBankTransferProof } from "../supabase/functions/_shared/bankTransfers.ts";
+import { getReaderAccessSummary } from "../supabase/functions/_shared/access.ts";
 import type { EdgeEnvConfig } from "../supabase/functions/_shared/config.ts";
 import type { PublicAdmin, PublicUser } from "../supabase/functions/_shared/http.ts";
 
-const PG_URL = process.env.PG_INTEGRATION_DB_URL || "";
+const PG_URL = (process.env.TEST_POSTGRES_URL || process.env.PG_INTEGRATION_DB_URL || "").trim();
 
 const VALID_PNG_BASE64 = Buffer.from([
   0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
@@ -22,8 +24,11 @@ const VALID_PNG_BASE64 = Buffer.from([
 ]).toString("base64");
 
 if (!PG_URL) {
-  test("PostgreSQL Bank Transfer integration tests skipped when PG_INTEGRATION_DB_URL is unset", { skip: true }, () => {});
-} else {
+  throw new Error(
+    "TEST_POSTGRES_URL (or PG_INTEGRATION_DB_URL) is required; refusing to silently skip bank transfer PostgreSQL integration tests.",
+  );
+}
+{
   const sql = postgres(PG_URL, {
     prepare: false,
     max: 6,
@@ -956,5 +961,404 @@ if (!PG_URL) {
       (secondImp.json.lines as Array<{ classification: string }>)[0].classification,
       "duplicate_transaction",
     );
+  });
+
+  test("6. Concurrency-safe receipt storage ceiling accounts for actual encoded base64 DB bytes", async () => {
+    const nowIso = new Date().toISOString();
+    const [uQuota1] = await sql`
+      INSERT INTO public.users (name, email, password_hash, role, status, created_at)
+      VALUES ('Quota Reader 1', 'quota1.bt@example.com', 'hash_q1', 'reader', 'active', ${nowIso})
+      RETURNING id, name, email, role, status, created_at
+    `;
+    const [uQuota2] = await sql`
+      INSERT INTO public.users (name, email, password_hash, role, status, created_at)
+      VALUES ('Quota Reader 2', 'quota2.bt@example.com', 'hash_q2', 'reader', 'active', ${nowIso})
+      RETURNING id, name, email, role, status, created_at
+    `;
+    const userQ1: PublicUser = {
+      id: Number(uQuota1.id), name: String(uQuota1.name), email: String(uQuota1.email),
+      role: "reader", status: "active", ageGroup: "18_25", guardianConsentConfirmed: true,
+      onboardingCompletedAt: nowIso, createdAt: String(uQuota1.created_at),
+    };
+    const userQ2: PublicUser = {
+      id: Number(uQuota2.id), name: String(uQuota2.name), email: String(uQuota2.email),
+      role: "reader", status: "active", ageGroup: "18_25", guardianConsentConfirmed: true,
+      onboardingCompletedAt: nowIso, createdAt: String(uQuota2.created_at),
+    };
+
+    const i1 = await invoke("POST", "/api/v1/bank-transfers/initiate", { user: userQ1, body: { orderKind: "digital_edition" } });
+    const i2 = await invoke("POST", "/api/v1/bank-transfers/initiate", { user: userQ2, body: { orderKind: "digital_edition" } });
+    const p1 = (i1.json.payment as { id: number }).id;
+    const p2 = (i2.json.payment as { id: number }).id;
+
+    // Measure current encoded DB bytes + 1 encoded PNG receipt (so 1 fits, 2 exceeds ceiling!)
+    const [curUsage] = await sql`
+      SELECT COALESCE(SUM(octet_length(content_base64)), 0)::bigint AS total_encoded
+      FROM public.bank_transfer_receipts
+    `;
+    const oneEncodedBytes = Buffer.byteLength(VALID_PNG_BASE64, "utf8");
+    const rawPngBytes = Buffer.from(VALID_PNG_BASE64, "base64").length;
+    assert.ok(oneEncodedBytes > rawPngBytes, "Base64 encoded storage must exceed raw byte size");
+
+    // Ceiling allows ONLY 1 additional encoded receipt, NOT 2 concurrent ones
+    const tightCeiling = Number(curUsage.total_encoded) + oneEncodedBytes + 4;
+
+    const results = await Promise.allSettled([
+      submitBankTransferProof(sql, {
+        paymentId: p1,
+        userId: userQ1.id,
+        ip: "198.51.100.81",
+        senderName: "Quota Reader 1",
+        senderBank: "GTBank",
+        submittedAmountKobo: 350000,
+        transactionReference: "NIP-QUOTA-CONC-1",
+        transferDate: "2026-12-01T10:00",
+        receipt: { fileName: "q1.png", mimeType: "image/png", contentBase64: VALID_PNG_BASE64 },
+        maxStorageBytes: tightCeiling,
+      }),
+      submitBankTransferProof(sql, {
+        paymentId: p2,
+        userId: userQ2.id,
+        ip: "198.51.100.82",
+        senderName: "Quota Reader 2",
+        senderBank: "GTBank",
+        submittedAmountKobo: 350000,
+        transactionReference: "NIP-QUOTA-CONC-2",
+        transferDate: "2026-12-01T10:00",
+        receipt: { fileName: "q2.png", mimeType: "image/png", contentBase64: VALID_PNG_BASE64 },
+        maxStorageBytes: tightCeiling,
+      }),
+    ]);
+
+    const fulfilled = results.filter((r) => r.status === "fulfilled");
+    const rejected = results.filter((r) => r.status === "rejected") as PromiseRejectedResult[];
+    assert.equal(fulfilled.length, 1, "Exactly one concurrent receipt upload should fit within the encoded storage ceiling");
+    assert.equal(rejected.length, 1, "Second concurrent upload must be rejected with 507");
+    assert.equal((rejected[0].reason as { status?: number })?.status, 507);
+  });
+
+  test("7. Refunding an earlier subscription period while a subsequent paid period remains active locks the unpaid gap", async () => {
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const [uGap] = await sql`
+      INSERT INTO public.users (name, email, password_hash, role, status, created_at)
+      VALUES ('Gap Reader', 'gap.bt@example.com', 'hash_gap', 'reader', 'active', ${nowIso})
+      RETURNING id, name, email, role, status, created_at
+    `;
+    const gapUser: PublicUser = {
+      id: Number(uGap.id), name: String(uGap.name), email: String(uGap.email),
+      role: "reader", status: "active", ageGroup: "18_25", guardianConsentConfirmed: true,
+      onboardingCompletedAt: nowIso, createdAt: String(uGap.created_at),
+    };
+
+    // Purchase Period 1 (active now)
+    const i1 = await invoke("POST", "/api/v1/bank-transfers/initiate", { user: gapUser, body: { orderKind: "digital_edition" } });
+    const pay1Id = (i1.json.payment as { id: number }).id;
+    await invoke("POST", `/api/v1/bank-transfers/${pay1Id}/submit`, {
+      user: gapUser,
+      body: { senderName: "Gap Reader", senderBank: "Access Bank", amountKobo: 350000, transactionReference: "NIP-GAP-P1", transferDate: "2026-12-01T10:05" },
+    });
+    const v1 = await invoke("POST", `/api/v1/admin/bank-transfers/${pay1Id}/verify`, {
+      admin: financeAdmin,
+      body: { fundsReceivedConfirmed: true, receivingBankAccountId: ngnAccountId, confirmedBankTxRef: "NIP-GAP-P1", verifiedAmountKobo: 350000, verifiedCurrency: "NGN" },
+    });
+    assert.equal(v1.status, 200);
+
+    // Force Period 1 to already be active today (starts_at = yesterday, ends_at = +12m from yesterday)
+    const yesterdayIso = new Date(nowMs - 86400_000).toISOString();
+    const p1EndIso = new Date(nowMs + 364 * 86400_000).toISOString();
+    await sql`
+      UPDATE public.digital_entitlement_periods
+      SET period_starts_at = ${yesterdayIso}, period_ends_at = ${p1EndIso}
+      WHERE bank_transfer_payment_id = ${pay1Id}
+    `;
+    await sql`
+      UPDATE public.digital_entitlements
+      SET starts_at = ${yesterdayIso}, expires_at = ${p1EndIso}
+      WHERE user_id = ${gapUser.id}
+    `;
+
+    // Purchase Period 2 (renewal: [p1EndIso .. p1EndIso + 12m])
+    const i2 = await invoke("POST", "/api/v1/bank-transfers/initiate", { user: gapUser, body: { orderKind: "digital_edition" } });
+    const pay2Id = (i2.json.payment as { id: number }).id;
+    await invoke("POST", `/api/v1/bank-transfers/${pay2Id}/submit`, {
+      user: gapUser,
+      body: { senderName: "Gap Reader", senderBank: "Access Bank", amountKobo: 350000, transactionReference: "NIP-GAP-P2", transferDate: "2026-12-01T10:06" },
+    });
+    const v2 = await invoke("POST", `/api/v1/admin/bank-transfers/${pay2Id}/verify`, {
+      admin: financeAdmin,
+      body: { fundsReceivedConfirmed: true, receivingBankAccountId: ngnAccountId, confirmedBankTxRef: "NIP-GAP-P2", verifiedAmountKobo: 350000, verifiedCurrency: "NGN" },
+    });
+    assert.equal(v2.status, 200);
+
+    // Reader currently has active access
+    const accessBefore = await getReaderAccessSummary(sql, gapUser.id);
+    assert.equal(accessBefore.hasAccess, true);
+
+    // Now refund EARLIER Period 1 while subsequent Period 2 remains active!
+    const refP1 = await invoke("POST", `/api/v1/admin/bank-transfers/${pay1Id}/review`, {
+      admin: ownerAdmin,
+      body: {
+        action: "refund",
+        message: "Refunded initial period only",
+        refundTransferConfirmed: true,
+        refundReference: "REF-GAP-P1-001",
+      },
+    });
+    assert.equal(refP1.status, 200);
+
+    // Entitlement MUST advance starts_at to Period 2's future start, locking access during the unpaid gap!
+    const [entAfter] = await sql`
+      SELECT status, starts_at, expires_at FROM public.digital_entitlements WHERE user_id = ${gapUser.id}
+    `;
+    assert.equal(String(entAfter.starts_at), p1EndIso, "starts_at must move to Period 2 start so unpaid gap is never accessible");
+    const accessDuringGap = await getReaderAccessSummary(sql, gapUser.id);
+    assert.equal(accessDuringGap.status, "scheduled", "Access during refunded unpaid gap must be 'scheduled' (locked)");
+    assert.equal(accessDuringGap.hasAccess, false, "Unpaid gap must NOT grant content access");
+  });
+
+  test("8. Referenced bank account identity cannot be mutated; versioned replacement account preserves history", async () => {
+    // Attempting to modify account_number / bank_name / account_name on referenced NGN account must fail (409 via API)
+    const mutateRes = await invoke("PATCH", `/api/v1/admin/bank-accounts/${ngnAccountId}`, {
+      admin: ownerAdmin,
+      body: { accountNumber: "9999999999", accountName: "Tampered Name" },
+    });
+    assert.equal(mutateRes.status, 409, "Modifying identity of a referenced bank account must be blocked");
+
+    // Direct SQL UPDATE of referenced bank account identity must ALSO be blocked by DB trigger (42501)
+    await assert.rejects(
+      sql`UPDATE public.bank_accounts SET account_number = '9999999999' WHERE id = ${ngnAccountId}`,
+      { code: "42501" },
+    );
+
+    // Create a versioned replacement account via POST /replace
+    const replaceRes = await invoke("POST", `/api/v1/admin/bank-accounts/${ngnAccountId}/replace`, {
+      admin: ownerAdmin,
+      body: {
+        bankName: "Access Bank",
+        accountName: "Cossy Teens Consult Enterprises",
+        accountNumber: "1996043205",
+        enabled: true,
+        isDefault: true,
+      },
+    });
+    assert.equal(replaceRes.status, 200);
+    const prevAcc = replaceRes.json.previousAccount as { id: number; enabled: boolean; accountNumber: string };
+    const nextAcc = replaceRes.json.account as { id: number; version: number; replacesBankAccountId: number; enabled: boolean; accountNumber: string };
+    assert.equal(prevAcc.id, ngnAccountId);
+    assert.equal(prevAcc.enabled, false, "Old account must be disabled upon replacement");
+    assert.equal(prevAcc.accountNumber, "1996043204", "Old account number must remain intact for historical audit");
+    assert.equal(nextAcc.version, 2);
+    assert.equal(nextAcc.replacesBankAccountId, ngnAccountId);
+    assert.equal(nextAcc.accountNumber, "1996043205");
+
+    // Switch ngnAccountId to the new active replacement for remaining tests
+    ngnAccountId = nextAcc.id;
+  });
+
+  test("9. Permanent transaction allocation handles missing and inconsistent bank statement references", async () => {
+    const nowIso = new Date().toISOString();
+    const [uStmt] = await sql`
+      INSERT INTO public.users (name, email, password_hash, role, status, created_at)
+      VALUES ('Stmt Ref Reader', 'stmtref.bt@example.com', 'hash_sr', 'reader', 'active', ${nowIso})
+      RETURNING id, name, email, role, status, created_at
+    `;
+    const srUser: PublicUser = {
+      id: Number(uStmt.id), name: String(uStmt.name), email: String(uStmt.email),
+      role: "reader", status: "active", ageGroup: "18_25", guardianConsentConfirmed: true,
+      onboardingCompletedAt: nowIso, createdAt: String(uStmt.created_at),
+    };
+
+    const i1 = await invoke("POST", "/api/v1/bank-transfers/initiate", { user: srUser, body: { orderKind: "digital_edition" } });
+    const p1 = i1.json.payment as { id: number; paymentReference: string };
+
+    // CSV with MISSING reference column value (empty Reference) — must still allocate permanently via statement_line_fingerprint
+    const missingRefCsv = [
+      "Date,Credit,Reference,Narration,Sender",
+      `2026-12-01,3500,,NIP TRANSFER ${p1.paymentReference} FROM STMT READER,Stmt Ref Reader`,
+    ].join("\n");
+
+    const imp1 = await invoke("POST", "/api/v1/admin/bank-statements/import", {
+      admin: financeAdmin,
+      body: {
+        bankAccountId: ngnAccountId,
+        fileName: "missing-ref-stmt.csv",
+        csvText: missingRefCsv,
+        dryRun: false,
+        columnMap: { dateColumn: "Date", creditColumn: "Credit", referenceColumn: "Reference", narrationColumn: "Narration", senderColumn: "Sender" },
+      },
+    });
+    assert.equal(imp1.status, 200);
+    const missingRefLine = (imp1.json.lines as Array<{ id: number; match_classification: string }>)[0];
+    assert.equal(missingRefLine.match_classification, "strong_match");
+
+    const conf1 = await invoke("POST", `/api/v1/admin/bank-statements/lines/${missingRefLine.id}/confirm`, {
+      admin: financeAdmin,
+      body: { paymentId: p1.id, fundsReceivedConfirmed: true },
+    });
+    assert.equal(conf1.status, 200);
+
+    // Re-exporting the same missing-ref credit with slightly different whitespace/punctuation must be classified duplicate_transaction!
+    const reexportMissingRefCsv = [
+      "Date,Credit,Reference,Narration,Sender",
+      `2026-12-01,3500,,NIP   TRANSFER   ${p1.paymentReference}   FROM STMT READER,Stmt Ref Reader`,
+    ].join("\n");
+    const dryReexport = await invoke("POST", "/api/v1/admin/bank-statements/import", {
+      admin: financeAdmin,
+      body: {
+        bankAccountId: ngnAccountId,
+        fileName: "missing-ref-reexport.csv",
+        csvText: reexportMissingRefCsv,
+        dryRun: true,
+        columnMap: { dateColumn: "Date", creditColumn: "Credit", referenceColumn: "Reference", narrationColumn: "Narration", senderColumn: "Sender" },
+      },
+    });
+    assert.equal(dryReexport.status, 200);
+    assert.equal(
+      (dryReexport.json.lines as Array<{ classification: string }>)[0].classification,
+      "duplicate_transaction",
+      "Missing-reference statement line must be permanently allocated via canonical fingerprint",
+    );
+
+    // Inconsistent formatting ("NIP/77-88-99" vs "NIP 778899") must also collide on normalized_bank_tx_ref
+    const i2 = await invoke("POST", "/api/v1/bank-transfers/initiate", { user: srUser, body: { orderKind: "digital_edition" } });
+    const p2 = i2.json.payment as { id: number };
+    await invoke("POST", `/api/v1/bank-transfers/${p2.id}/submit`, {
+      user: srUser,
+      body: { senderName: "Stmt Ref Reader", senderBank: "GTBank", amountKobo: 350000, transactionReference: "NIP/77-88-99", transferDate: "2026-12-01T10:15" },
+    });
+    const v2 = await invoke("POST", `/api/v1/admin/bank-transfers/${p2.id}/verify`, {
+      admin: financeAdmin,
+      body: { fundsReceivedConfirmed: true, receivingBankAccountId: ngnAccountId, confirmedBankTxRef: "NIP/77-88-99", verifiedAmountKobo: 350000, verifiedCurrency: "NGN" },
+    });
+    assert.equal(v2.status, 200);
+
+    const inconsistentCsv = [
+      "Date,Credit,Reference,Narration,Sender",
+      "2026-12-01,3500,NIP 778899,Inconsistent spacing re-import,Stmt Ref Reader",
+    ].join("\n");
+    const dryInconsistent = await invoke("POST", "/api/v1/admin/bank-statements/import", {
+      admin: financeAdmin,
+      body: {
+        bankAccountId: ngnAccountId,
+        fileName: "inconsistent-ref.csv",
+        csvText: inconsistentCsv,
+        dryRun: true,
+        columnMap: { dateColumn: "Date", creditColumn: "Credit", referenceColumn: "Reference", narrationColumn: "Narration", senderColumn: "Sender" },
+      },
+    });
+    assert.equal(dryInconsistent.status, 200);
+    assert.equal(
+      (dryInconsistent.json.lines as Array<{ classification: string }>)[0].classification,
+      "duplicate_transaction",
+      "Inconsistently formatted bank ref must normalize to same permanent allocation",
+    );
+  });
+
+  test("10. Concurrent settlements for two distinct payments of the same reader preserve all 24 months without overwriting periods", async () => {
+    const nowIso = new Date().toISOString();
+    const [uConc] = await sql`
+      INSERT INTO public.users (name, email, password_hash, role, status, created_at)
+      VALUES ('Concurrent Reader', 'conc.bt@example.com', 'hash_c', 'reader', 'active', ${nowIso})
+      RETURNING id, name, email, role, status, created_at
+    `;
+    const concUserId = Number(uConc.id);
+
+    // Seed two distinct submitted digital bank transfer payments for the SAME fresh reader (no entitlement row yet!)
+    const [dp1] = await sql`
+      INSERT INTO public.digital_purchases (
+        user_id, product_code, product_name, amount_kobo, currency,
+        payment_method, reference, status, duration_months, created_at, updated_at
+      ) VALUES (
+        ${concUserId}, 'digital_2027', '2027 Digital Edition', 350000, 'NGN',
+        'bank_transfer', 'BLT-CONC-SAME-1', 'verifying_transfer', 12, ${nowIso}, ${nowIso}
+      ) RETURNING id
+    `;
+    const [dp2] = await sql`
+      INSERT INTO public.digital_purchases (
+        user_id, product_code, product_name, amount_kobo, currency,
+        payment_method, reference, status, duration_months, created_at, updated_at
+      ) VALUES (
+        ${concUserId}, 'digital_2027', '2027 Digital Edition', 350000, 'NGN',
+        'bank_transfer', 'BLT-CONC-SAME-2', 'verifying_transfer', 12, ${nowIso}, ${nowIso}
+      ) RETURNING id
+    `;
+    const [btp1] = await sql`
+      INSERT INTO public.bank_transfer_payments (
+        payment_reference, order_kind, user_id, digital_purchase_id,
+        bank_account_id, customer_name, customer_email,
+        expected_amount_kobo, currency, submitted_amount_kobo, status,
+        sender_name, sender_bank, transaction_reference, normalized_tx_ref,
+        submitted_at, submission_count, created_at, updated_at
+      ) VALUES (
+        'BLT-CONC-SAME-1', 'digital_edition', ${concUserId}, ${Number(dp1.id)},
+        ${ngnAccountId}, 'Concurrent Reader', 'conc.bt@example.com',
+        350000, 'NGN', 350000, 'submitted',
+        'Concurrent Reader', 'GTBank', 'NIP-CONC-USER-1', 'NIPCONCUSER1',
+        ${nowIso}, 1, ${nowIso}, ${nowIso}
+      ) RETURNING id
+    `;
+    const [btp2] = await sql`
+      INSERT INTO public.bank_transfer_payments (
+        payment_reference, order_kind, user_id, digital_purchase_id,
+        bank_account_id, customer_name, customer_email,
+        expected_amount_kobo, currency, submitted_amount_kobo, status,
+        sender_name, sender_bank, transaction_reference, normalized_tx_ref,
+        submitted_at, submission_count, created_at, updated_at
+      ) VALUES (
+        'BLT-CONC-SAME-2', 'digital_edition', ${concUserId}, ${Number(dp2.id)},
+        ${ngnAccountId}, 'Concurrent Reader', 'conc.bt@example.com',
+        350000, 'NGN', 350000, 'submitted',
+        'Concurrent Reader', 'GTBank', 'NIP-CONC-USER-2', 'NIPCONCUSER2',
+        ${nowIso}, 1, ${nowIso}, ${nowIso}
+      ) RETURNING id
+    `;
+
+    // Verify BOTH payments concurrently in Promise.all
+    const [res1, res2] = await Promise.all([
+      invoke("POST", `/api/v1/admin/bank-transfers/${Number(btp1.id)}/verify`, {
+        admin: financeAdmin,
+        body: {
+          fundsReceivedConfirmed: true,
+          receivingBankAccountId: ngnAccountId,
+          confirmedBankTxRef: "NIP-CONC-USER-1",
+          verifiedAmountKobo: 350000,
+          verifiedCurrency: "NGN",
+        },
+      }),
+      invoke("POST", `/api/v1/admin/bank-transfers/${Number(btp2.id)}/verify`, {
+        admin: ownerAdmin,
+        body: {
+          fundsReceivedConfirmed: true,
+          receivingBankAccountId: ngnAccountId,
+          confirmedBankTxRef: "NIP-CONC-USER-2",
+          verifiedAmountKobo: 350000,
+          verifiedCurrency: "NGN",
+        },
+      }),
+    ]);
+
+    assert.equal(res1.status, 200);
+    assert.equal(res2.status, 200);
+
+    const periods = await sql`
+      SELECT period_starts_at, period_ends_at, status
+      FROM public.digital_entitlement_periods
+      WHERE user_id = ${concUserId} AND status = 'active'
+      ORDER BY period_starts_at ASC
+    `;
+    assert.equal(periods.length, 2, "Both concurrent paid periods must be preserved");
+    assert.equal(
+      String(periods[1].period_starts_at),
+      String(periods[0].period_ends_at),
+      "Second period must stack directly onto the end of the first period (no overlap/loss)",
+    );
+
+    const [ent] = await sql`
+      SELECT starts_at, expires_at, renewal_count FROM public.digital_entitlements WHERE user_id = ${concUserId}
+    `;
+    const totalDays = (Date.parse(String(ent.expires_at)) - Date.parse(String(ent.starts_at))) / 86400_000;
+    assert.ok(totalDays >= 725, `Expected full 24-month entitlement (~730d), got ${totalDays.toFixed(1)}d`);
+    assert.equal(Number(ent.renewal_count), 1);
   });
 }
