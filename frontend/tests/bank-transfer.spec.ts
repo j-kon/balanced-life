@@ -366,6 +366,12 @@ test.describe("Direct Bank Transfer & Payment Verification E2E", () => {
             organizationName: "Cossy Teens Consult Enterprises",
             bankTransferEnabled: true,
           },
+          paymentsConfig: {
+            configured: false,
+            provider: "paystack",
+            mode: "unconfigured",
+            publicKey: null,
+          },
           paymentProvider: { configured: false, mode: "unconfigured" },
           emailProvider: { configured: false },
           adminSession: { idleTimeoutMinutes: 60 },
