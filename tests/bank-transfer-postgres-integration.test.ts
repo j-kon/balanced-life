@@ -1034,7 +1034,7 @@ if (!PG_URL) {
     const rejected = results.filter((r) => r.status === "rejected") as PromiseRejectedResult[];
     assert.equal(fulfilled.length, 1, "Exactly one concurrent receipt upload should fit within the encoded storage ceiling");
     assert.equal(rejected.length, 1, "Second concurrent upload must be rejected with 507");
-    assert.equal((rejected[0].reason as { status?: number })?.status, 507);
+    assert.equal((rejected[0].reason as { statusCode?: number })?.statusCode, 507);
   });
 
   test("7. Refunding an earlier subscription period while a subsequent paid period remains active locks the unpaid gap", async () => {
