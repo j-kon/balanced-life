@@ -8,6 +8,7 @@ import {
   requireUser,
 } from "../auth.ts";
 import { tokenHash } from "../crypto.ts";
+import { isBankTransferAllowedForEmail } from "../config.ts";
 import { getAppSettings } from "../settings.ts";
 import {
   formatBankAccount,
@@ -25,7 +26,7 @@ import {
 export function registerBankTransferRoutes(router: EdgeRouter, sql: SqlClient) {
   // --- Public / Customer Bank Transfer Configuration & Checkout ---
 
-  router.get("/api/v1/bank-transfers/config", async () => {
+  router.get("/api/v1/bank-transfers/config", async (ctx) => {
     const [settings, accounts] = await Promise.all([
       getAppSettings(sql),
       sql`
@@ -34,18 +35,28 @@ export function registerBankTransferRoutes(router: EdgeRouter, sql: SqlClient) {
         ORDER BY is_default DESC, id ASC
       `,
     ]);
+    const allowed = isBankTransferAllowedForEmail(ctx.config, ctx.user?.email);
+    const effectiveEnabled = Boolean(
+      settings.bankTransferEnabled && accounts.length > 0 && allowed,
+    );
     return {
-      enabled: Boolean(settings.bankTransferEnabled && accounts.length > 0),
-      bankTransferEnabled: Boolean(settings.bankTransferEnabled),
+      enabled: effectiveEnabled,
+      bankTransferEnabled: effectiveEnabled,
       digitalPriceKobo: settings.digitalEditionPriceKobo || 350000,
       printedPriceKobo: settings.hardcoverPriceKobo || 500000,
-      accounts: accounts.map(formatBankAccount),
+      accounts: effectiveEnabled ? accounts.map(formatBankAccount) : [],
       verificationNotice:
         "Bank transfer verification is not instant. Access or order fulfillment is activated once our finance team confirms cleared funds in our bank account.",
     };
   });
 
   router.post("/api/v1/bank-transfers/initiate", async (ctx) => {
+    if (!isBankTransferAllowedForEmail(ctx.config, ctx.user?.email)) {
+      throw new HttpError(
+        403,
+        "Direct bank transfer checkout is currently restricted to authorized test accounts.",
+      );
+    }
     const data = z
       .object({
         orderKind: z.enum(["digital_edition", "printed_order", "bulk_order"]),

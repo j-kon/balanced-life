@@ -16,6 +16,7 @@ export type EdgeEnvConfig = {
   workerSecret: string;
   opsMonitorSecret: string;
   cloudflareProxySecret: string;
+  bankTransferAllowedEmails?: Set<string>;
   email: {
     enabled: boolean;
     configured: boolean;
@@ -128,6 +129,12 @@ export function getEdgeConfig(): EdgeEnvConfig {
 
   const vapidPublicKey = env("VAPID_PUBLIC_KEY");
   const vapidPrivateKey = env("VAPID_PRIVATE_KEY");
+  const bankTransferAllowedEmails = new Set(
+    env("BANK_TRANSFER_ALLOWED_EMAILS")
+      .split(",")
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean),
+  );
 
   return {
     environment,
@@ -144,6 +151,7 @@ export function getEdgeConfig(): EdgeEnvConfig {
     workerSecret: env("WORKER_SECRET"),
     opsMonitorSecret: env("OPS_MONITOR_SECRET"),
     cloudflareProxySecret: env("CLOUDFLARE_PROXY_SECRET"),
+    bankTransferAllowedEmails,
     email: {
       enabled: emailEnabled || emailProvider === "capture",
       configured: emailConfigured,
@@ -170,5 +178,21 @@ export function getEdgeConfig(): EdgeEnvConfig {
       subject: env("VAPID_SUBJECT") || "mailto:cossyteensconsult@gmail.com",
     },
   };
+}
+
+/**
+ * When BANK_TRANSFER_ALLOWED_EMAILS is configured (controlled production pilot),
+ * only authenticated accounts whose email is in the allowlist may view bank
+ * transfer checkout as enabled or initiate payments. When unset/empty, checkout
+ * follows the global bankTransferEnabled + enabled receiving account state.
+ */
+export function isBankTransferAllowedForEmail(
+  config: EdgeEnvConfig,
+  email?: string | null,
+): boolean {
+  const allowlist = config.bankTransferAllowedEmails;
+  if (!allowlist || allowlist.size === 0) return true;
+  const normalized = (email || "").trim().toLowerCase();
+  return Boolean(normalized && allowlist.has(normalized));
 }
 

@@ -148,6 +148,7 @@ export default function App() {
     setUser(u.user);
     setAccess(u.access || defaultGuestAccess);
     setUnreadNotificationsCount(u.unreadNotificationsCount || 0);
+    api<AppConfig>("/config").then(setConfig).catch(() => {});
     return u.user;
   };
 

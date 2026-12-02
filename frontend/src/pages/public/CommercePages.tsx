@@ -384,7 +384,7 @@ export function DigitalEditionPage() {
               )}
 
               {(!data?.active && !isScheduled) || showRenewalCheckout ? (
-                config.payments.configured ? (
+                (data?.bankTransfer?.enabled ?? config.payments.configured) ? (
                   <BankTransferPanel
                     orderKind="digital_edition"
                     onCompleted={() => {
