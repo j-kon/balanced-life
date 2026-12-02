@@ -32,12 +32,14 @@ export function PaymentsPage({
   formError = "",
   setFormError,
   save,
+  onRefresh,
 }: {
   data: AdminOverviewData;
   busy: boolean;
   formError?: string;
   setFormError?: (msg: string) => void;
   save: AdminSaveFn;
+  onRefresh?: () => void;
 }) {
   const { hasPermission } = useAdminAuth();
   const canWriteDigital = hasPermission("digital_orders.write");
@@ -50,6 +52,17 @@ export function PaymentsPage({
   const [endDate, setEndDate] = useState("");
   const [page, setPage] = useState(1);
   const [rejectItem, setRejectItem] = useState<LedgerRow | null>(null);
+  const [reviewRequest, setReviewRequest] = useState<{
+    reference: string;
+    nonce: number;
+  } | null>(null);
+
+  const openBankTransferReview = (reference: string) => {
+    setReviewRequest({ reference, nonce: Date.now() });
+    document
+      .getElementById("bt-admin-heading")
+      ?.scrollIntoView({ behavior: "smooth", block: "start" });
+  };
 
   useEffect(() => {
     setPage(1);
@@ -141,7 +154,16 @@ export function PaymentsPage({
 
   const filtered = allLedger.filter((row) => {
     if (kindFilter !== "all" && row.kind !== kindFilter) return false;
-    if (statusFilter !== "all" && row.status !== statusFilter) return false;
+    if (statusFilter === "awaiting_transfer") {
+      if (
+        row.rawStatus !== "awaiting_transfer" &&
+        row.rawStatus !== "pending"
+      ) {
+        return false;
+      }
+    } else if (statusFilter !== "all" && row.status !== statusFilter) {
+      return false;
+    }
     const rowDate = (row.verifiedAt || row.createdAt).slice(0, 10);
     if (startDate && rowDate < startDate) return false;
     if (endDate && rowDate > endDate) return false;
@@ -189,7 +211,10 @@ export function PaymentsPage({
         </span>
       </div>
 
-      <BankTransferVerificationSection />
+      <BankTransferVerificationSection
+        onMutated={onRefresh}
+        reviewRequest={reviewRequest}
+      />
 
       {/* Financial Summary Cards */}
       <div className="metric-grid">
@@ -270,30 +295,43 @@ export function PaymentsPage({
                     <td>{money(item.amountKobo)}</td>
                     <td>
                       <div className="actions">
-                        {item.kind === "digital" && canWriteDigital && (
-                          <span className="muted" style={{ fontSize: "0.82rem" }}>
-                            Use Direct Bank Transfer Verification Queue above
-                          </span>
-                        )}
-                        {item.kind === "printed" && canWritePayments && (
+                        {item.kind === "digital" && (canWriteDigital || canWritePayments) && (
                           <button
                             type="button"
                             className="button small"
-                            disabled={busy}
-                            onClick={() =>
-                              save(
-                                `/admin/printed-orders/${item.entityId}`,
-                                {
-                                  paymentStatus: "paid",
-                                  fulfillmentStatus: "processing",
-                                },
-                                "PATCH",
-                                `Confirmed payment for order ${item.reference}.`,
-                              )
-                            }
+                            onClick={() => openBankTransferReview(item.reference)}
                           >
-                            Confirm Paid &amp; Process
+                            Review Payment
                           </button>
+                        )}
+                        {item.kind === "printed" && canWritePayments && (
+                          <>
+                            <button
+                              type="button"
+                              className="button outline small"
+                              onClick={() => openBankTransferReview(item.reference)}
+                            >
+                              Review Payment
+                            </button>
+                            <button
+                              type="button"
+                              className="button small"
+                              disabled={busy}
+                              onClick={() =>
+                                save(
+                                  `/admin/printed-orders/${item.entityId}`,
+                                  {
+                                    paymentStatus: "paid",
+                                    fulfillmentStatus: "processing",
+                                  },
+                                  "PATCH",
+                                  `Confirmed payment for order ${item.reference}.`,
+                                )
+                              }
+                            >
+                              Confirm Paid &amp; Process
+                            </button>
+                          </>
                         )}
                       </div>
                     </td>
@@ -332,6 +370,7 @@ export function PaymentsPage({
           onChange={(e) => setStatusFilter(e.target.value)}
         >
           <option value="all">All payment statuses</option>
+          <option value="awaiting_transfer">Awaiting Transfer</option>
           <option value="verified">Verified / Paid</option>
           <option value="pending">Pending / Awaiting Verification</option>
           <option value="failed">Failed</option>
@@ -365,6 +404,7 @@ export function PaymentsPage({
                 <th>Method</th>
                 <th>Amount</th>
                 <th>Status</th>
+                <th>Actions</th>
               </tr>
             </thead>
             <tbody>
@@ -400,6 +440,19 @@ export function PaymentsPage({
                   </td>
                   <td>
                     <span className="pill">{row.rawStatus}</span>
+                  </td>
+                  <td>
+                    {row.paymentMethod === "Bank Transfer" ? (
+                      <button
+                        type="button"
+                        className="button outline small"
+                        onClick={() => openBankTransferReview(row.reference)}
+                      >
+                        Review Payment
+                      </button>
+                    ) : (
+                      <span className="muted">—</span>
+                    )}
                   </td>
                 </tr>
               ))}

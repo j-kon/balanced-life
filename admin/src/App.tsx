@@ -155,6 +155,7 @@ function AdminWorkspace({ section }: { section: AdminSectionId }) {
                       formError={formError}
                       setFormError={setFormError}
                       save={save}
+                      onRefresh={reload}
                     />
                   ) : (
                     <PermissionDenied />

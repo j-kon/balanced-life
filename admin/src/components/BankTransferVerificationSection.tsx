@@ -2,12 +2,14 @@ import { useCallback, useEffect, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
+  Clock,
   Eye,
   FileSpreadsheet,
   History,
   Landmark,
   RefreshCw,
   ShieldCheck,
+  X,
   XCircle,
 } from "lucide-react";
 import { api as adminApi, money } from "../api";
@@ -73,10 +75,46 @@ type StatementLine = {
   allocated_payment_id?: number | null;
 };
 
+const VERIFIABLE_STATUSES = [
+  "submitted",
+  "under_verification",
+  "clarification_requested",
+  "partial_payment",
+  "overpayment_review",
+];
+
+function statusDescription(status: string): string {
+  switch (status) {
+    case "awaiting_transfer":
+      return "Customer generated a payment reference and has not yet submitted transfer proof. Funds cannot be approved until transfer evidence is submitted and confirmed.";
+    case "submitted":
+      return "Customer submitted transfer proof. Confirm cleared funds in the receiving bank statement before approving.";
+    case "under_verification":
+      return "Payment is actively under finance review. Verify the bank transaction reference and credited amount before activation.";
+    case "clarification_requested":
+      return "Additional clarification has been requested from the customer.";
+    case "partial_payment":
+      return "Partial payment recorded. Full expected amount must be confirmed before activating access.";
+    case "overpayment_review":
+      return "Credited amount exceeds expected total. Explicit overpayment acknowledgement and handling note are required.";
+    case "verified":
+    case "access_activated":
+      return "Payment has been verified against cleared bank funds and customer entitlement/order has been activated.";
+    case "rejected":
+      return "Transfer could not be verified and was rejected. No access was activated.";
+    case "refunded":
+      return "Payment was refunded. The original bank transaction reference remains permanently allocated.";
+    default:
+      return "Review payment details and audit history below.";
+  }
+}
+
 export function BankTransferVerificationSection({
   onMutated,
+  reviewRequest,
 }: {
   onMutated?: () => void;
+  reviewRequest?: { reference: string; nonce: number } | null;
 }) {
   const { admin, hasPermission } = useAdminAuth();
   const canWrite = hasPermission("payments.write");
@@ -121,14 +159,22 @@ export function BankTransferVerificationSection({
     limitBytes: number;
   } | null>(null);
 
-  // Receipt preview & audit modal state
-  const [receiptPreview, setReceiptPreview] = useState<{
+  // Dedicated Payment Details Drawer state
+  const [detailItem, setDetailItem] = useState<AdminBankTransferItem | null>(null);
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [detailAudit, setDetailAudit] = useState<Array<Record<string, unknown>>>([]);
+  const [detailReceipt, setDetailReceipt] = useState<{
     fileName: string;
     mimeType: string;
     dataUrl: string;
     sha256: string;
   } | null>(null);
-  const [auditEvents, setAuditEvents] = useState<Array<Record<string, unknown>> | null>(null);
+  const [clarifyMessage, setClarifyMessage] = useState(
+    "Please confirm your transfer reference and upload a clear receipt.",
+  );
+  const [rejectReason, setRejectReason] = useState(
+    "Funds could not be verified in the destination bank account.",
+  );
 
   // CSV statement import state
   const [csvAccountId, setCsvAccountId] = useState<number>(0);
@@ -172,6 +218,77 @@ export function BankTransferVerificationSection({
     void loadAll();
   }, [loadAll]);
 
+  const openPaymentDetails = useCallback(async (item: AdminBankTransferItem) => {
+    setDetailItem(item);
+    setDetailAudit([]);
+    setDetailReceipt(null);
+    setDetailLoading(true);
+    setError("");
+    try {
+      const [auditRes, receiptRes] = await Promise.all([
+        adminApi<{ events: Array<Record<string, unknown>> }>(
+          `/admin/bank-transfers/${item.id}/audit`,
+        ).catch(() => ({ events: [] })),
+        item.hasReceipt
+          ? adminApi<{
+              fileName: string;
+              mimeType: string;
+              dataUrl: string;
+              sha256: string;
+            }>(`/admin/bank-transfers/${item.id}/receipt-file`).catch(() => null)
+          : Promise.resolve(null),
+      ]);
+      setDetailAudit(auditRes.events || []);
+      setDetailReceipt(receiptRes);
+    } finally {
+      setDetailLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!reviewRequest?.reference) return;
+    let cancelled = false;
+    setTab("queue");
+    const targetRef = reviewRequest.reference.trim();
+    const localMatch = items.find(
+      (i) => i.paymentReference.toLowerCase() === targetRef.toLowerCase(),
+    );
+    if (localMatch) {
+      void openPaymentDetails(localMatch);
+      return;
+    }
+    adminApi<{ items: AdminBankTransferItem[] }>(
+      `/admin/bank-transfers?search=${encodeURIComponent(targetRef)}`,
+    )
+      .then((res) => {
+        if (cancelled) return;
+        const found =
+          (res.items || []).find(
+            (i) => i.paymentReference.toLowerCase() === targetRef.toLowerCase(),
+          ) || res.items?.[0];
+        if (found) {
+          void openPaymentDetails(found);
+        } else {
+          setError(`No bank transfer record found for reference ${targetRef}.`);
+        }
+      })
+      .catch((e) => {
+        if (!cancelled) setError((e as Error).message);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [items, openPaymentDetails, reviewRequest]);
+
+  useEffect(() => {
+    if (!detailItem) return;
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") setDetailItem(null);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [detailItem]);
+
   const handleVerifySubmit = async () => {
     if (!selectedForVerify || !fundsConfirmed) return;
     const parsedNaira = Number(verifiedAmountNaira);
@@ -205,6 +322,7 @@ export function BankTransferVerificationSection({
       });
       setNotice(`Payment ${selectedForVerify.paymentReference} verified and activated.`);
       setSelectedForVerify(null);
+      setDetailItem(null);
       setFundsConfirmed(false);
       setConfirmedBankTxRef("");
       setVerifiedAmountNaira("");
@@ -234,6 +352,7 @@ export function BankTransferVerificationSection({
       });
       setNotice(`Payment ${selectedForRefund.paymentReference} marked refunded (${refundReference.trim()}).`);
       setSelectedForRefund(null);
+      setDetailItem(null);
       setRefundTransferConfirmed(false);
       setRefundReference("");
       setRefundReason("");
@@ -280,39 +399,13 @@ export function BankTransferVerificationSection({
         message,
       });
       setNotice(`Payment #${paymentId} updated (${action.replace(/_/g, " ")}).`);
+      setDetailItem(null);
       await loadAll();
       onMutated?.();
     } catch (e) {
       setError((e as Error).message);
     } finally {
       setBusy(false);
-    }
-  };
-
-  const handlePreviewReceipt = async (paymentId: number) => {
-    setError("");
-    try {
-      const res = await adminApi<{
-        fileName: string;
-        mimeType: string;
-        dataUrl: string;
-        sha256: string;
-      }>(`/admin/bank-transfers/${paymentId}/receipt-file`);
-      setReceiptPreview(res);
-    } catch (e) {
-      setError((e as Error).message);
-    }
-  };
-
-  const handleViewAudit = async (paymentId: number) => {
-    setError("");
-    try {
-      const res = await adminApi<{ events: Array<Record<string, unknown>> }>(
-        `/admin/bank-transfers/${paymentId}/audit`,
-      );
-      setAuditEvents(res.events || []);
-    } catch (e) {
-      setError((e as Error).message);
     }
   };
 
@@ -466,6 +559,7 @@ export function BankTransferVerificationSection({
               aria-label="Filter bank transfers by status"
             >
               <option value="all">All statuses</option>
+              <option value="awaiting_transfer">Awaiting Transfer</option>
               <option value="submitted">Submitted</option>
               <option value="under_verification">Under Verification</option>
               <option value="partial_payment">Partial Payment</option>
@@ -534,92 +628,34 @@ export function BankTransferVerificationSection({
                         <span className="pill">{item.status.replace(/_/g, " ")}</span>
                       </td>
                       <td>
-                        <div style={{ display: "flex", gap: "0.35rem", flexWrap: "wrap" }}>
-                          {item.hasReceipt && (
-                            <button
-                              type="button"
-                              className="button outline small"
-                              onClick={() => void handlePreviewReceipt(item.id)}
-                            >
-                              <Eye size={13} aria-hidden="true" /> Receipt
-                            </button>
-                          )}
+                        <div className="bt-row-actions">
                           <button
                             type="button"
                             className="button outline small"
-                            onClick={() => void handleViewAudit(item.id)}
+                            onClick={() => void openPaymentDetails(item)}
                           >
-                            <History size={13} aria-hidden="true" /> Audit
+                            <Eye size={13} aria-hidden="true" /> Review Payment
                           </button>
-                          {canWrite &&
-                            !["verified", "access_activated", "refunded", "cancelled"].includes(
-                              item.status,
-                            ) && (
-                              <>
-                                <button
-                                  type="button"
-                                  className="button small"
-                                  disabled={busy}
-                                  onClick={() => {
-                                    setSelectedForVerify(item);
-                                    setFundsConfirmed(false);
-                                    setConfirmedBankTxRef("");
-                                    setVerifiedAmountNaira("");
-                                    setVerifiedCurrency(item.currency || "NGN");
-                                    setReceivingBankAccountId(item.bankAccountId);
-                                    setOverpaymentApproved(false);
-                                    setOverpaymentHandlingNote("");
-                                    setVerifyNotes("");
-                                  }}
-                                >
-                                  <CheckCircle2 size={13} aria-hidden="true" /> Verify
-                                </button>
-                                <button
-                                  type="button"
-                                  className="button outline small"
-                                  disabled={busy}
-                                  onClick={() =>
-                                    void handleReviewAction(
-                                      item.id,
-                                      "request_clarification",
-                                      "Please confirm your transfer reference and upload a clear receipt.",
-                                    )
-                                  }
-                                >
-                                  Clarify
-                                </button>
-                                <button
-                                  type="button"
-                                  className="button outline small"
-                                  disabled={busy}
-                                  onClick={() =>
-                                    void handleReviewAction(
-                                      item.id,
-                                      "reject",
-                                      "Funds could not be verified in the destination bank account.",
-                                    )
-                                  }
-                                >
-                                  <XCircle size={13} aria-hidden="true" /> Reject
-                                </button>
-                              </>
-                            )}
-                          {canWrite &&
-                            ["verified", "access_activated"].includes(item.status) && (
-                              <button
-                                type="button"
-                                className="button outline small"
-                                disabled={busy}
-                                onClick={() => {
-                                  setSelectedForRefund(item);
-                                  setRefundTransferConfirmed(false);
-                                  setRefundReference("");
-                                  setRefundReason("");
-                                }}
-                              >
-                                Refund
-                              </button>
-                            )}
+                          {canWrite && VERIFIABLE_STATUSES.includes(item.status) && (
+                            <button
+                              type="button"
+                              className="button small"
+                              disabled={busy}
+                              onClick={() => {
+                                setSelectedForVerify(item);
+                                setFundsConfirmed(false);
+                                setConfirmedBankTxRef("");
+                                setVerifiedAmountNaira("");
+                                setVerifiedCurrency(item.currency || "NGN");
+                                setReceivingBankAccountId(item.bankAccountId);
+                                setOverpaymentApproved(false);
+                                setOverpaymentHandlingNote("");
+                                setVerifyNotes("");
+                              }}
+                            >
+                              <CheckCircle2 size={13} aria-hidden="true" /> Verify
+                            </button>
+                          )}
                         </div>
                       </td>
                     </tr>
@@ -1027,38 +1063,300 @@ export function BankTransferVerificationSection({
         </div>
       )}
 
-      {receiptPreview && (
-        <div className="panel" style={{ marginTop: "1rem" }} role="dialog" aria-label="Receipt Preview">
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-            <h3>Receipt Preview: {receiptPreview.fileName}</h3>
-            <button type="button" className="button outline small" onClick={() => setReceiptPreview(null)}>
-              Close
-            </button>
-          </div>
-          <p className="muted mono">SHA-256: {receiptPreview.sha256}</p>
-          {receiptPreview.mimeType === "application/pdf" ? (
-            <iframe title="Payment receipt PDF" src={receiptPreview.dataUrl} style={{ width: "100%", height: "420px", border: "1px solid #ddd" }} />
-          ) : (
-            <img src={receiptPreview.dataUrl} alt="Uploaded bank transfer receipt" style={{ maxWidth: "100%", maxHeight: "480px", borderRadius: "8px" }} />
-          )}
-        </div>
-      )}
+      {detailItem && (
+        <div
+          className="bt-drawer-backdrop"
+          onClick={(ev) => {
+            if (ev.target === ev.currentTarget) setDetailItem(null);
+          }}
+        >
+          <aside
+            className="bt-drawer"
+            role="dialog"
+            aria-modal="true"
+            aria-label={`Payment Details ${detailItem.paymentReference}`}
+          >
+            <div className="bt-drawer-head">
+              <div>
+                <span className="pill">{detailItem.status.replace(/_/g, " ")}</span>
+                <h3 className="mono" style={{ margin: "0.35rem 0 0" }}>
+                  {detailItem.paymentReference}
+                </h3>
+                <p className="muted" style={{ margin: "0.2rem 0 0", fontSize: "0.85rem" }}>
+                  {detailItem.orderKind.replace(/_/g, " ")} · Created{" "}
+                  {new Date(detailItem.createdAt).toLocaleString("en-GB")}
+                </p>
+              </div>
+              <button
+                type="button"
+                className="button outline small"
+                onClick={() => setDetailItem(null)}
+                aria-label="Close payment details"
+              >
+                <X size={16} aria-hidden="true" /> Close
+              </button>
+            </div>
 
-      {auditEvents && (
-        <div className="panel" style={{ marginTop: "1rem" }} role="region" aria-label="Payment Audit History">
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-            <h3>Payment Audit History</h3>
-            <button type="button" className="button outline small" onClick={() => setAuditEvents(null)}>
-              Close
-            </button>
-          </div>
-          <ul>
-            {auditEvents.map((ev) => (
-              <li key={String(ev.id)}>
-                <strong>{String(ev.event_type)}</strong> ({String(ev.from_status || "—")} → {String(ev.to_status)}) · {String(ev.actor_label)} · {String(ev.detail)} [{String(ev.created_at)}]
-              </li>
-            ))}
-          </ul>
+            <div className="bt-drawer-body">
+              <div className="bt-status-banner" role="status">
+                <Clock size={16} aria-hidden="true" style={{ flexShrink: 0, marginTop: "2px" }} />
+                <span>{statusDescription(detailItem.status)}</span>
+              </div>
+
+              {(detailItem.duplicateTxRef || detailItem.duplicateReceipt) && (
+                <div className="bt-dup-alert" role="alert">
+                  <AlertTriangle size={16} aria-hidden="true" />
+                  <span>
+                    {detailItem.duplicateTxRef
+                      ? "Warning: Duplicate bank transaction reference detected."
+                      : "Warning: Duplicate receipt SHA-256 hash detected."}
+                  </span>
+                </div>
+              )}
+
+              <div className="bt-detail-grid">
+                <div>
+                  <span className="bt-detail-label">Customer</span>
+                  <strong>{detailItem.customerName}</strong>
+                  <div className="muted">{detailItem.customerEmail}</div>
+                </div>
+                <div>
+                  <span className="bt-detail-label">Expected Amount</span>
+                  <strong>
+                    {money(detailItem.expectedAmountKobo)} ({detailItem.currency})
+                  </strong>
+                  {detailItem.submittedAmountKobo !== null && (
+                    <div className="muted">
+                      Submitted: {money(detailItem.submittedAmountKobo)}
+                    </div>
+                  )}
+                  {detailItem.verifiedAmountKobo !== null && (
+                    <div className="muted">
+                      Verified: {money(detailItem.verifiedAmountKobo)}
+                    </div>
+                  )}
+                </div>
+                <div>
+                  <span className="bt-detail-label">Receiving Bank Account</span>
+                  {(() => {
+                    const acc = accounts.find((a) => a.id === detailItem.bankAccountId);
+                    return acc ? (
+                      <>
+                        <strong>{acc.bankName}</strong>
+                        <div className="muted">
+                          {acc.accountName} · <span className="mono">{acc.accountNumber}</span> ({acc.currency})
+                        </div>
+                      </>
+                    ) : (
+                      <span className="muted">Account #{detailItem.bankAccountId}</span>
+                    );
+                  })()}
+                </div>
+                <div>
+                  <span className="bt-detail-label">Transfer Reference &amp; Sender</span>
+                  <div className="mono">
+                    <strong>{detailItem.transactionReference || "Not submitted yet"}</strong>
+                  </div>
+                  <div className="muted">
+                    {detailItem.senderName || "—"}
+                    {detailItem.senderBank ? ` · ${detailItem.senderBank}` : ""}
+                    {detailItem.transferDate ? ` · ${detailItem.transferDate}` : ""}
+                  </div>
+                </div>
+                {detailItem.receiptNumber && (
+                  <div>
+                    <span className="bt-detail-label">Official Receipt Number</span>
+                    <strong className="mono">{detailItem.receiptNumber}</strong>
+                  </div>
+                )}
+                {detailItem.adminNotes && (
+                  <div>
+                    <span className="bt-detail-label">Administrator Notes</span>
+                    <div>{detailItem.adminNotes}</div>
+                  </div>
+                )}
+              </div>
+
+              <div className="bt-drawer-section">
+                <h4>
+                  <Eye size={15} aria-hidden="true" /> Payment Receipt
+                </h4>
+                {detailLoading ? (
+                  <p className="muted">Loading receipt &amp; audit details…</p>
+                ) : detailReceipt ? (
+                  <div className="stack" style={{ gap: "0.5rem" }}>
+                    <div className="muted mono" style={{ fontSize: "0.78rem", overflowWrap: "anywhere" }}>
+                      {detailReceipt.fileName} · SHA-256: {detailReceipt.sha256}
+                    </div>
+                    {detailReceipt.mimeType === "application/pdf" ? (
+                      <iframe
+                        title="Uploaded payment receipt PDF"
+                        src={detailReceipt.dataUrl}
+                        style={{ width: "100%", height: "360px", border: "1px solid var(--border)", borderRadius: "8px" }}
+                      />
+                    ) : (
+                      <img
+                        src={detailReceipt.dataUrl}
+                        alt="Uploaded bank transfer receipt"
+                        style={{ maxWidth: "100%", maxHeight: "380px", borderRadius: "8px", border: "1px solid var(--border)" }}
+                      />
+                    )}
+                  </div>
+                ) : (
+                  <p className="muted" style={{ margin: 0 }}>
+                    No payment receipt uploaded yet.
+                  </p>
+                )}
+              </div>
+
+              {canWrite && VERIFIABLE_STATUSES.includes(detailItem.status) && (
+                <div className="bt-drawer-section">
+                  <h4>Verification Actions</h4>
+                  <div className="bt-drawer-actions">
+                    <button
+                      type="button"
+                      className="button small"
+                      disabled={busy}
+                      onClick={() => {
+                        const target = detailItem;
+                        setDetailItem(null);
+                        setSelectedForVerify(target);
+                        setFundsConfirmed(false);
+                        setConfirmedBankTxRef("");
+                        setVerifiedAmountNaira("");
+                        setVerifiedCurrency(target.currency || "NGN");
+                        setReceivingBankAccountId(target.bankAccountId);
+                        setOverpaymentApproved(false);
+                        setOverpaymentHandlingNote("");
+                        setVerifyNotes("");
+                      }}
+                    >
+                      <CheckCircle2 size={14} aria-hidden="true" /> Verify &amp; Confirm Funds
+                    </button>
+                    {detailItem.status === "submitted" && (
+                      <button
+                        type="button"
+                        className="button outline small"
+                        disabled={busy}
+                        onClick={() =>
+                          void handleReviewAction(
+                            detailItem.id,
+                            "under_verification",
+                            "Finance review started.",
+                          )
+                        }
+                      >
+                        Mark Under Verification
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="bt-drawer-inline-form">
+                    <label>
+                      <span>Clarification Message</span>
+                      <input
+                        type="text"
+                        value={clarifyMessage}
+                        onChange={(e) => setClarifyMessage(e.target.value)}
+                      />
+                    </label>
+                    <button
+                      type="button"
+                      className="button outline small"
+                      disabled={busy || clarifyMessage.trim().length < 4}
+                      onClick={() =>
+                        void handleReviewAction(
+                          detailItem.id,
+                          "request_clarification",
+                          clarifyMessage.trim(),
+                        )
+                      }
+                    >
+                      Request Clarification
+                    </button>
+                  </div>
+
+                  <div className="bt-drawer-inline-form">
+                    <label>
+                      <span>Rejection Reason</span>
+                      <input
+                        type="text"
+                        value={rejectReason}
+                        onChange={(e) => setRejectReason(e.target.value)}
+                      />
+                    </label>
+                    <button
+                      type="button"
+                      className="button outline small"
+                      disabled={busy || rejectReason.trim().length < 4}
+                      onClick={() =>
+                        void handleReviewAction(
+                          detailItem.id,
+                          "reject",
+                          rejectReason.trim(),
+                        )
+                      }
+                    >
+                      <XCircle size={14} aria-hidden="true" /> Reject Payment
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {canWrite && ["verified", "access_activated"].includes(detailItem.status) && (
+                <div className="bt-drawer-section">
+                  <h4>Post-Verification Actions</h4>
+                  <button
+                    type="button"
+                    className="button outline small"
+                    disabled={busy}
+                    onClick={() => {
+                      const target = detailItem;
+                      setDetailItem(null);
+                      setSelectedForRefund(target);
+                      setRefundTransferConfirmed(false);
+                      setRefundReference("");
+                      setRefundReason("");
+                    }}
+                  >
+                    Initiate Refund
+                  </button>
+                </div>
+              )}
+
+              <div className="bt-drawer-section">
+                <h4>
+                  <History size={15} aria-hidden="true" /> Audit History ({detailAudit.length})
+                </h4>
+                {detailLoading ? (
+                  <p className="muted">Loading audit history…</p>
+                ) : detailAudit.length === 0 ? (
+                  <p className="muted" style={{ margin: 0 }}>
+                    No audit events recorded yet.
+                  </p>
+                ) : (
+                  <ul className="bt-audit-list">
+                    {detailAudit.map((ev) => (
+                      <li key={String(ev.id)}>
+                        <div>
+                          <strong>{String(ev.event_type)}</strong>{" "}
+                          <span className="muted">
+                            ({String(ev.from_status || "—")} → {String(ev.to_status)})
+                          </span>
+                        </div>
+                        <div className="muted" style={{ fontSize: "0.82rem" }}>
+                          {String(ev.actor_label)} · {String(ev.detail || "No note")}
+                        </div>
+                        <div className="muted mono" style={{ fontSize: "0.75rem" }}>
+                          {String(ev.created_at)}
+                        </div>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            </div>
+          </aside>
         </div>
       )}
     </section>

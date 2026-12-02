@@ -1292,7 +1292,11 @@ label small {
   text-align: left;
 }
 .table-wrap {
-  overflow: auto;
+  overflow-x: auto;
+  overflow-y: visible;
+  -webkit-overflow-scrolling: touch;
+  max-width: 100%;
+  min-width: 0;
   border: 1px solid var(--border);
   border-radius: 8px;
   background: white;
@@ -3703,5 +3707,161 @@ body {
   :focus-visible {
     outline: 3px solid Highlight;
     outline-offset: 2px;
+  }
+}
+
+/* --- Payments Table Anti-Clipping & Payment Details Drawer --- */
+.stack > *,
+.panel {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.bt-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  flex-wrap: nowrap;
+  white-space: nowrap;
+}
+
+.bt-drawer-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 120;
+  background: rgba(20, 12, 14, 0.56);
+  display: flex;
+  justify-content: flex-end;
+  align-items: stretch;
+}
+
+.bt-drawer {
+  width: min(640px, 100vw);
+  max-width: 100%;
+  height: 100%;
+  background: var(--bg-surface, #ffffff);
+  color: var(--text-primary, #302b29);
+  border-left: 1px solid var(--border);
+  box-shadow: -12px 0 36px rgba(0, 0, 0, 0.2);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.bt-drawer-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 0.75rem;
+  padding: 1.25rem 1.35rem;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-surface-soft, #fffdf9);
+}
+
+.bt-drawer-body {
+  padding: 1.25rem 1.35rem 2rem;
+  overflow-y: auto;
+  display: grid;
+  gap: 1.15rem;
+  align-content: start;
+}
+
+.bt-status-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.6rem;
+  padding: 0.85rem 1rem;
+  border-radius: 10px;
+  border: 1px solid var(--notice-border, #d8c6a5);
+  background: var(--notice-bg, #f3ecdf);
+  color: var(--notice-text, #5f471c);
+  font-size: 0.88rem;
+  line-height: 1.45;
+}
+
+.bt-dup-alert {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.75rem 1rem;
+  border-radius: 10px;
+  border: 1px solid var(--error-border, #e5a9a5);
+  background: var(--error-bg, #fcebea);
+  color: var(--error-text, #8c1d23);
+  font-weight: 600;
+  font-size: 0.86rem;
+}
+
+.bt-detail-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 0.9rem;
+  padding: 1rem;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface-alt, #f3ebdf);
+}
+
+.bt-detail-label {
+  display: block;
+  font-size: 0.74rem;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--muted);
+  margin-bottom: 0.25rem;
+}
+
+.bt-drawer-section {
+  display: grid;
+  gap: 0.65rem;
+  padding-top: 0.75rem;
+  border-top: 1px solid var(--border);
+}
+
+.bt-drawer-section h4 {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  margin: 0;
+  font-size: 0.95rem;
+}
+
+.bt-drawer-actions {
+  display: flex;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+.bt-drawer-inline-form {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 0.5rem;
+  align-items: end;
+}
+
+.bt-audit-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 0.6rem;
+}
+
+.bt-audit-list li {
+  padding: 0.7rem 0.85rem;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface-soft, #fffdf9);
+  display: grid;
+  gap: 0.2rem;
+}
+
+@media (max-width: 640px) {
+  .bt-drawer {
+    width: 100vw;
+    border-left: 0;
+  }
+  .bt-drawer-inline-form {
+    grid-template-columns: 1fr;
   }
 }
