@@ -63,7 +63,6 @@ if (!PG_URL) {
     workerSecret: "test-worker-secret-0123456789abcdef",
     opsMonitorSecret: "test-monitor-secret-0123456789abcdef",
     cloudflareProxySecret: "",
-    paystack: { configured: false, mode: "unconfigured", secretKey: "", publicKey: null, webhookSecret: "" },
     email: {
       enabled: false,
       configured: false,

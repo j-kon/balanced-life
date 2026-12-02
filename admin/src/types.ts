@@ -198,7 +198,7 @@ export type PaymentRecord = {
   amountKobo: number;
   currency: string;
   reference: string;
-  provider: "paystack";
+  provider: "bank_transfer" | "complimentary" | string;
   status: "pending" | "succeeded" | "failed" | "abandoned" | "refunded";
   renewalMode: "manual" | "automatic";
   verifiedAt: string | null;
@@ -245,7 +245,7 @@ export type DigitalPurchaseRecord = {
   editionYear?: number;
   amountKobo: number;
   currency: "NGN" | "USD" | "GBP";
-  paymentMethod: "paystack" | "bank_transfer" | "complimentary";
+  paymentMethod: "bank_transfer" | "complimentary";
   reference: string;
   authorizationUrl?: string | null;
   providerTransactionId?: string | null;
@@ -319,7 +319,7 @@ export type PrintedOrderRecord = {
   finalTotalKobo: number | null;
   customerApprovedQuoteAt: string | null;
   currency: "NGN" | "USD" | "GBP";
-  paymentMethod: "unselected" | "paystack" | "bank_transfer";
+  paymentMethod: "unselected" | "bank_transfer";
   paymentReference: string | null;
   authorizationUrl: string | null;
   providerTransactionId: string | null;

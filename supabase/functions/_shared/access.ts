@@ -215,8 +215,7 @@ export async function getReaderAccessSummary(
     ? {
       id: Number(pendingRow.id),
       reference: String(pendingRow.reference || ""),
-      paymentMethod: String(pendingRow.payment_method || "paystack") as
-        | "paystack"
+      paymentMethod: String(pendingRow.payment_method || "bank_transfer") as
         | "bank_transfer",
       status: String(pendingRow.status || "pending"),
       amountKobo: Number(pendingRow.amount_kobo || 0),

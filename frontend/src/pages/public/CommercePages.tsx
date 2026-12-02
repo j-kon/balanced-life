@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { Link, useLocation, useNavigate } from "react-router-dom";
+import { Link, useLocation } from "react-router-dom";
 import {
   AlertCircle,
   ArrowRight,
@@ -8,7 +8,6 @@ import {
   Building2,
   Check,
   CheckCircle2,
-  CreditCard,
   Globe,
   Mail,
   MapPin,
@@ -124,7 +123,7 @@ type DigitalEditionResponse = {
     note: string;
   };
   paymentProvider: {
-    name: "paystack";
+    name: "bank_transfer";
     configured: boolean;
     publicKey: string | null;
   };
@@ -136,13 +135,10 @@ type DigitalEditionResponse = {
 };
 
 export function DigitalEditionPage() {
-  const { user, config, toast } = useApp();
-  const location = useLocation();
-  const navigate = useNavigate();
+  const { user, config } = useApp();
   const [data, setData] = useState<DigitalEditionResponse | null>(null);
   const [loading, setLoading] = useState(Boolean(user));
   const [error, setError] = useState("");
-  const [busy, setBusy] = useState(false);
   const [showRenewalCheckout, setShowRenewalCheckout] = useState(false);
 
   const loadDigitalStatus = async () => {
@@ -165,26 +161,6 @@ export function DigitalEditionPage() {
   useEffect(() => {
     loadDigitalStatus();
   }, [user]);
-
-  const queryRef = new URLSearchParams(location.search).get("reference");
-
-  useEffect(() => {
-    if (!queryRef || !user) return;
-    setBusy(true);
-    setError("");
-    api("/digital-purchases/verify", { reference: queryRef })
-      .then(() => {
-        toast(
-          "Payment verified! Your 2027 Digital Edition access is now active.",
-        );
-        navigate("/digital-edition", { replace: true });
-        loadDigitalStatus();
-      })
-      .catch((e) => {
-        setError((e as Error).message);
-      })
-      .finally(() => setBusy(false));
-  }, [queryRef, user]);
 
   const priceKobo = config.settings.digitalEditionPriceKobo;
   const durationMonths =
@@ -408,94 +384,40 @@ export function DigitalEditionPage() {
               )}
 
               {(!data?.active && !isScheduled) || showRenewalCheckout ? (
-                <>
-                  {/* OPTION 1: PAYSTACK ONLINE CHECKOUT */}
+                config.settings.bankTransferEnabled ? (
+                  <BankTransferPanel
+                    orderKind="digital_edition"
+                    onCompleted={() => {
+                      setShowRenewalCheckout(false);
+                      void loadDigitalStatus();
+                    }}
+                  />
+                ) : (
                   <div className="panel stack">
                     <div className="section-title" style={{ margin: 0 }}>
                       <h3>
                         {data?.active
                           ? `Extend Online Access by ${durationMonths} Months`
-                          : "Secure payment"}
+                          : "Direct Bank Transfer Checkout"}
                       </h3>
-                      <CreditCard size={20} />
+                      <Building2 size={20} />
                     </div>
-                    {config.payments.configured ? (
-                      <>
+                    <div className="notice">
+                      <AlertCircle size={20} />
+                      <div>
+                        <strong>Direct bank transfer checkout is currently disabled</strong>
                         <p>
-                          Pay <strong>{money(priceKobo)}</strong> securely via
-                          Paystack using card, bank transfer, or USSD.{" "}
-                          {data?.active
-                            ? `Your new ${durationMonths}-month term will extend directly from your current expiration date.`
-                            : `Your ${durationMonths}-month 2027 Digital Edition access activates automatically as soon as Paystack verifies the transaction.`}
+                          Purchases are settled exclusively by direct bank
+                          transfer to official{" "}
+                          {config.settings.organizationName} accounts. Checkout
+                          will open once receiving bank accounts are activated.
+                          Existing paid and administrator-granted access remains
+                          active; no payment has been taken.
                         </p>
-                        <button
-                          className="button"
-                          disabled={busy || !available}
-                          onClick={async () => {
-                            setBusy(true);
-                            setError("");
-                            try {
-                              const res = await api<{
-                                reference: string;
-                                authorizationUrl: string | null;
-                              }>("/digital-purchases/checkout", {
-                                paymentMethod: "paystack",
-                                currency: "NGN",
-                              });
-                              if (
-                                res.authorizationUrl &&
-                                res.authorizationUrl.startsWith("http")
-                              ) {
-                                window.location.href = res.authorizationUrl;
-                              } else {
-                                toast("Digital Edition payment initialized.");
-                                navigate(
-                                  `/digital-edition?reference=${encodeURIComponent(res.reference)}`,
-                                );
-                              }
-                            } catch (e) {
-                              setError((e as Error).message);
-                            } finally {
-                              setBusy(false);
-                            }
-                          }}
-                        >
-                          {busy
-                            ? "Connecting to Paystack…"
-                            : data?.active
-                              ? `Renew ${durationMonths}-Month Access · ${money(priceKobo)}`
-                              : `Get online access · ${money(priceKobo)}`}{" "}
-                          <ArrowRight size={17} />
-                        </button>
-                      </>
-                    ) : (
-                      <div className="notice">
-                        <AlertCircle size={20} />
-                        <div>
-                          <strong>Online payments are coming soon</strong>
-                          <p>
-                            Online checkout is not available yet while we
-                            finalize live payment setup. Existing paid and
-                            administrator-granted access remains active. Please
-                            contact us for assistance; no payment has been
-                            taken.
-                          </p>
-                        </div>
                       </div>
-                    )}
+                    </div>
                   </div>
-
-                  {/* OPTION 2: MANUAL BANK TRANSFER (WHEN ENABLED BY ADMIN) */}
-                  {config.settings.bankTransferEnabled && (
-                    <BankTransferPanel
-                      orderKind="digital_edition"
-                      onCompleted={() => {
-                        setShowRenewalCheckout(false);
-                        void loadDigitalStatus();
-                      }}
-                    />
-                  )}
-                </>
+                )
               ) : null}
             </div>
           )}
@@ -522,8 +444,8 @@ export function DigitalEditionPage() {
                         </td>
                         <td className="reference">{dp.reference}</td>
                         <td>
-                          {dp.paymentMethod === "paystack"
-                            ? "Paystack"
+                          {dp.paymentMethod === "complimentary"
+                            ? "Complimentary"
                             : `Bank Transfer (${dp.currency})`}
                         </td>
                         <td>{money(dp.amountKobo)}</td>
@@ -571,7 +493,6 @@ function storeOrderToken(orderNumber: string, token?: string) {
 export function BookstorePage() {
   const { user, toast, config } = useApp();
   const location = useLocation();
-  const navigate = useNavigate();
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [quantity, setQuantity] = useState(1);
@@ -631,12 +552,11 @@ export function BookstorePage() {
   }, [user]);
 
   const searchParams = new URLSearchParams(location.search);
-  const queryRef = searchParams.get("reference");
   const queryOrder = searchParams.get("order");
   const queryToken = searchParams.get("token");
 
   useEffect(() => {
-    if (!queryOrder || queryRef) return;
+    if (!queryOrder) return;
     const resolvedToken = queryToken || readStoredOrderToken(queryOrder);
     if (!user && !resolvedToken) return;
     if (resolvedToken) {
@@ -656,28 +576,6 @@ export function BookstorePage() {
       })
       .finally(() => setBusy(false));
   }, [queryOrder, queryToken, user]);
-
-  useEffect(() => {
-    if (!queryRef) return;
-    const resolvedToken =
-      queryToken || orderAccessToken || readStoredOrderToken(queryOrder);
-    setBusy(true);
-    setError("");
-    api<{ order: PrintedOrderRecord }>("/printed-orders/verify", {
-      reference: queryRef,
-      ...(resolvedToken ? { orderAccessToken: resolvedToken } : {}),
-    })
-      .then((res) => {
-        toast("Payment verified! Your printed book order is now confirmed.");
-        setActiveOrder(res.order);
-        navigate("/bookstore", { replace: true });
-        loadMyOrders();
-      })
-      .catch((e) => {
-        setError((e as Error).message);
-      })
-      .finally(() => setBusy(false));
-  }, [queryRef]);
 
   async function submitOrder(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
@@ -992,75 +890,7 @@ export function BookstorePage() {
               activeOrder.deliveryQuoteStatus === "customer_approved" &&
               activeOrder.paymentStatus === "pending" && (
                 <div className="stack">
-                  <div className="panel stack">
-                    <div className="section-title" style={{ margin: 0 }}>
-                      <h4>
-                        {config.payments.configured
-                          ? "Pay Online via Paystack"
-                          : "Online Payments"}
-                      </h4>
-                      <CreditCard size={18} />
-                    </div>
-                    {config.payments.configured ? (
-                      <button
-                        type="button"
-                        className="button"
-                        disabled={busy}
-                        onClick={async () => {
-                          setBusy(true);
-                          setError("");
-                          try {
-                            const res = await api<{
-                              reference: string;
-                              authorizationUrl: string | null;
-                              order: PrintedOrderRecord;
-                            }>(`/printed-orders/${activeOrder.id}/pay`, {
-                              paymentMethod: "paystack",
-                              ...(activeOrderToken
-                                ? { orderAccessToken: activeOrderToken }
-                                : {}),
-                            });
-                            if (
-                              res.authorizationUrl &&
-                              res.authorizationUrl.startsWith("http")
-                            ) {
-                              window.location.href = res.authorizationUrl;
-                            } else {
-                              navigate(
-                                `/bookstore?order=${encodeURIComponent(activeOrder.orderNumber)}&reference=${encodeURIComponent(res.reference)}`,
-                              );
-                            }
-                          } catch (err) {
-                            setError((err as Error).message);
-                          } finally {
-                            setBusy(false);
-                          }
-                        }}
-                      >
-                        Pay{" "}
-                        {money(
-                          activeOrder.finalTotalKobo ??
-                            activeOrder.subtotalKobo,
-                        )}{" "}
-                        via Paystack <ArrowRight size={16} />
-                      </button>
-                    ) : (
-                      <div className="notice">
-                        <AlertCircle size={18} />
-                        <div>
-                          <strong>Online payments are coming soon</strong>
-                          <p>
-                            Online card checkout is temporarily unavailable
-                            while we finalize live payment setup. Please contact
-                            our team or use bank transfer when enabled; no
-                            payment has been taken.
-                          </p>
-                        </div>
-                      </div>
-                    )}
-                  </div>
-
-                  {config.settings.bankTransferEnabled && (
+                  {config.settings.bankTransferEnabled ? (
                     <BankTransferPanel
                       orderKind="printed_order"
                       printedOrderId={activeOrder.id}
@@ -1069,6 +899,26 @@ export function BookstorePage() {
                         void loadMyOrders();
                       }}
                     />
+                  ) : (
+                    <div className="panel stack">
+                      <div className="section-title" style={{ margin: 0 }}>
+                        <h4>Direct Bank Transfer Checkout</h4>
+                        <Building2 size={18} />
+                      </div>
+                      <div className="notice">
+                        <AlertCircle size={18} />
+                        <div>
+                          <strong>Direct bank transfer checkout is currently disabled</strong>
+                          <p>
+                            Printed book orders are settled exclusively by
+                            direct bank transfer to official{" "}
+                            {config.settings.organizationName} accounts.
+                            Checkout will open once receiving bank accounts are
+                            activated; no payment has been taken.
+                          </p>
+                        </div>
+                      </div>
+                    </div>
                   )}
                 </div>
               )}

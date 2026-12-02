@@ -52,7 +52,6 @@ import {
   updateBulkOrderAdmin,
   updatePrintedOrderAdmin,
 } from "../services/commerce.js";
-import type { PaymentProvider } from "../services/payments.js";
 import {
   LiveWebPushProvider,
   cancelAdminNotificationCampaign,
@@ -88,7 +87,6 @@ export function registerAdminRoutes(
   app: FastifyInstance,
   prefix: string,
   store: Store,
-  paymentProvider: PaymentProvider,
   pushProvider: WebPushProvider = new LiveWebPushProvider({}),
   emailOptions: {
     emailService?: EmailService;
@@ -660,7 +658,7 @@ export function registerAdminRoutes(
       .filter(
         (p) =>
           p.status === "succeeded" &&
-          p.provider === "paystack" &&
+          p.provider !== "complimentary" &&
           p.currency === "NGN",
       )
       .reduce((sum, p) => sum + p.amountKobo, 0);
@@ -709,7 +707,7 @@ export function registerAdminRoutes(
             .filter(
               (p) =>
                 p.status === "succeeded" &&
-                p.provider === "paystack" &&
+                p.provider !== "complimentary" &&
                 p.currency === "NGN",
             )
             .map((p) => ({
@@ -1303,8 +1301,8 @@ export function registerAdminRoutes(
       audit: auditRows,
       settings,
       paymentsConfig: {
-        configured: paymentProvider.configured,
-        provider: paymentProvider.name,
+        configured: Boolean(settings.bankTransferEnabled),
+        provider: "bank_transfer",
       },
     };
   });
@@ -1940,11 +1938,9 @@ export function registerAdminRoutes(
         customer: dp.userName,
         email: dp.email,
         method:
-          dp.paymentMethod === "paystack"
-            ? "Paystack"
-            : dp.paymentMethod === "bank_transfer"
-              ? "Bank Transfer"
-              : "Complimentary",
+          dp.paymentMethod === "bank_transfer"
+            ? "Bank Transfer"
+            : "Complimentary",
         amountKobo: dp.amountKobo,
         currency: dp.currency,
         status: dp.status,
@@ -1958,12 +1954,7 @@ export function registerAdminRoutes(
         transferRef: po.transferReference || po.paymentReference,
         customer: po.fullName,
         email: po.email,
-        method:
-          po.paymentMethod === "paystack"
-            ? "Paystack"
-            : po.paymentMethod === "bank_transfer"
-              ? "Bank Transfer"
-              : "Paystack",
+        method: "Bank Transfer",
         amountKobo: po.finalTotalKobo ?? po.subtotalKobo,
         currency: po.currency,
         status: po.paymentStatus,
@@ -1977,7 +1968,12 @@ export function registerAdminRoutes(
         transferRef: "",
         customer: p.userName,
         email: p.email,
-        method: p.provider === "paystack" ? "Paystack" : "Complimentary",
+        method:
+          p.provider === "bank_transfer"
+            ? "Bank Transfer"
+            : p.provider === "complimentary"
+              ? "Complimentary"
+              : "Legacy Payment",
         amountKobo: p.amountKobo,
         currency: p.currency,
         status: p.status,

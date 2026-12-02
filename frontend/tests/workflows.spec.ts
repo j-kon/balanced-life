@@ -465,7 +465,7 @@ test.describe("End-to-End Production Workflows", () => {
     await expect(page.locator(".public-nav.open")).toBeVisible();
   });
 
-  test("2. Real reader registration, free-tier gating, Paystack honest configuration state, profile & password update", async ({
+  test("2. Real reader registration, free-tier gating, direct bank transfer disabled state, profile & password update", async ({
     page,
   }) => {
     await page.setViewportSize({ width: 1440, height: 960 });
@@ -509,11 +509,11 @@ test.describe("End-to-End Production Workflows", () => {
       page.getByRole("link", { name: /Buy 2027 Digital Copy/i }),
     ).toBeVisible();
 
-    // Visit /checkout/1 -> redirects to /digital-edition and shows honest Paystack configuration state
+    // Visit /checkout/1 -> redirects to /digital-edition and shows honest direct bank transfer disabled state
     await page.goto("/checkout/1");
     await expect(page).toHaveURL(/\/digital-edition$/);
     await expect(
-      page.getByText(/Online checkout is not available yet/i),
+      page.getByText(/Direct bank transfer checkout is currently disabled/i),
     ).toBeVisible();
 
     // Update profile, password, and notification preferences + test notification on Account page

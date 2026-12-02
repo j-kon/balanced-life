@@ -86,7 +86,7 @@ npx wrangler pages secret put CLOUDFLARE_PROXY_SECRET --project-name balanced-li
 npx wrangler pages secret put CLOUDFLARE_PROXY_SECRET --project-name balanced-life-admin
 ```
 
-> **Note:** Paystack (`PAYSTACK_ENABLED=false`) and transactional/campaign email delivery remain intentionally disabled in production until payment keys and verified sender DNS records are configured.
+> **Note:** Direct bank transfer checkout (`bankTransferEnabled=false`, receiving bank accounts disabled) and transactional/campaign email delivery remain intentionally disabled in production until bank accounts are confirmed and verified sender DNS records are configured.
 
 ## Root Commands
 
@@ -138,7 +138,7 @@ There are only **two products** offered for sale:
   - Inventory count is explicitly unconfigured (`null`) until confirmed by the publisher/owner in admin settings.
   - Administrators manage quotes, bank-transfer confirmation, couriers, tracking references, printable packing slips, and fulfillment from the dedicated Admin Portal (`/printed-orders`), with an unpaid-dispatch guard blocking dispatch without verified payment or an audited exception reason.
 - **Bulk & Institutional Orders (`https://cossyteens.com/contact` -> Admin Portal `/bulk-orders`)**: Custom bulk quotation, discount, and order-conversion workflow for parents, schools, churches, and youth organizations (`bulk_orders`).
-- When `PAYSTACK_SECRET_KEY` is not configured, online payment initiation returns HTTP `503` and the UI displays an honest configuration state—no simulated or fabricated payment successes occur.
+- Direct bank transfer is the exclusive payment method across digital access, printed book orders, and bulk orders. When `bankTransferEnabled` is disabled, payment initiation returns HTTP `503` and the UI displays an honest disabled state—no simulated or fabricated payment successes occur.
 - Administrators can grant or revoke **Complimentary Online Access** (`access_type = 'complimentary'`) with an audit note via the Admin Portal (`/online-access` / `/readers`). Complimentary access unlocks reader access cleanly, is explicitly labeled in the UI, and is **never counted as verified payment revenue**.
 - **Separate Navigable Admin Dashboard (`admin/`)**: Desktop left sidebar & mobile navigation across `/dashboard` (12 KPIs & charts), `/online-access`, `/printed-orders`, `/readers`, `/devotionals`, `/bulk-orders`, `/payments`, `/notifications`, `/activity` (audit log + staff & MFA management), and `/settings`.
 
@@ -163,9 +163,6 @@ Copy `backend/.env.example` to `backend/.env` (and optionally `frontend/.env.exa
 | `ADMIN_MFA_ENCRYPTION_KEY` | *(dev file / required in prod)* | Secret key (16+ chars / 32 random bytes) encrypting TOTP MFA secrets at rest |
 | `ADMIN_SESSION_IDLE_MINUTES` | `30` | Idle session timeout in minutes for administrator sessions |
 | `ADMIN_SESSION_MAX_HOURS` | `8` | Absolute maximum lifetime in hours for administrator sessions |
-| `PAYSTACK_SECRET_KEY` | *(empty)* | Live or test `sk_...` key to enable Paystack checkout |
-| `PAYSTACK_PUBLIC_KEY` | *(empty)* | Optional `pk_...` public key exposed to the client |
-| `PAYSTACK_WEBHOOK_SECRET` | *(empty)* | Optional webhook signing secret (defaults to `PAYSTACK_SECRET_KEY`) |
 | `PASSWORD_RESET_WEBHOOK_URL` | *(empty)* | Transactional email webhook URL to enable password-reset emails |
 | `EMAIL_FROM` | `no-reply@cossyteens.org` | Sender address for transactional emails |
 | `VAPID_PUBLIC_KEY` | *(empty)* | URL-safe Base64 VAPID public key for Web Push subscriptions |

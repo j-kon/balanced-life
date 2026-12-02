@@ -14,10 +14,6 @@ import { and, desc, eq } from "drizzle-orm";
 import Database from "better-sqlite3";
 import { readFileSync, readdirSync } from "node:fs";
 import { resolve } from "node:path";
-import type {
-  PaymentInitializeInput,
-  PaymentProvider,
-} from "../src/services/payments.js";
 import {
   createEmailService,
   type EmailDeliveryResult,
@@ -63,47 +59,6 @@ import {
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-
-class MockPaystackProvider implements PaymentProvider {
-  readonly name = "paystack" as const;
-  readonly configured = true;
-  readonly publicKey = "pk_test_mock";
-  public initialized = new Map<string, number>();
-  public forceFailedReferences = new Set<string>();
-
-  async initializeTransaction(input: PaymentInitializeInput) {
-    this.initialized.set(input.reference, input.amountKobo);
-    return {
-      reference: input.reference,
-      authorizationUrl: `https://checkout.paystack.com/${input.reference}`,
-    };
-  }
-
-  async verifyTransaction(reference: string) {
-    const amountKobo = this.initialized.get(reference) || 100000;
-    if (this.forceFailedReferences.has(reference)) {
-      return {
-        reference,
-        status: "failed" as const,
-        amountKobo,
-        currency: "NGN",
-        providerTransactionId: "ps_failed_" + reference,
-      };
-    }
-    return {
-      reference,
-      status: "succeeded" as const,
-      amountKobo,
-      currency: "NGN",
-      providerTransactionId: "ps_tx_" + reference,
-      paidAt: new Date().toISOString(),
-    };
-  }
-
-  verifyWebhookSignature() {
-    return true;
-  }
-}
 
 class MockEmailService implements EmailService {
   readonly configured = true;
@@ -250,7 +205,6 @@ class MockWebPushProvider implements WebPushProvider {
 let folder = "";
 let databasePath = "";
 let app: Awaited<ReturnType<typeof buildApp>>;
-let paystackProvider: MockPaystackProvider;
 let emailService: MockEmailService;
 let pushProvider: MockWebPushProvider;
 let adminCookie = "";
@@ -309,12 +263,10 @@ before(async () => {
   ownerAdminId = insertedOwner.id;
   store.sqlite.close();
 
-  paystackProvider = new MockPaystackProvider();
   emailService = new MockEmailService();
   pushProvider = new MockWebPushProvider();
   app = await buildApp({
     databasePath,
-    paymentProvider: paystackProvider,
     emailService,
     pushProvider,
   });
@@ -929,7 +881,7 @@ test("5-step accountability check-in stores lessonLearned, reflection, actionSte
   assert.equal(sampleDetail.accountabilityEntry, null);
 });
 
-test("dedicated Digital Edition purchase (Paystack + webhook + failed verification + bank transfer reconciliation) grants persistent 2027 access", async () => {
+test("dedicated Digital Edition purchase (bank transfer exclusively + disabled state + admin reconciliation) grants persistent 2027 access", async () => {
   const buyerReg = await send("POST", "/auth/register", {
     name: "Digital Buyer",
     email: "digital-buyer@example.org",
@@ -953,68 +905,101 @@ test("dedicated Digital Edition purchase (Paystack + webhook + failed verificati
     403,
   );
 
-  // 1. Failed Paystack verification must NOT activate entitlement
-  const failedInit = await send(
+  // 1. While bankTransferEnabled is false, bank_transfer checkout is rejected (503) and gateway verify is retired (410)
+  assert.equal(
+    (
+      await send(
+        "POST",
+        "/digital-purchases/checkout",
+        { paymentMethod: "bank_transfer" },
+        buyerCookie,
+      )
+    ).statusCode,
+    503,
+  );
+  assert.equal(
+    (
+      await send(
+        "POST",
+        "/digital-purchases/verify",
+        { reference: "BLD_DIG_RETIRED" },
+        buyerCookie,
+      )
+    ).statusCode,
+    410,
+  );
+
+  // Enable bankTransferEnabled in admin settings
+  const currentSettings = (
+    await send("GET", "/admin/settings", undefined, adminCookie)
+  ).json();
+  const enableRes = await send(
+    "PUT",
+    "/admin/settings",
+    { ...currentSettings, bankTransferEnabled: true },
+    adminCookie,
+  );
+  assert.equal(enableRes.statusCode, 200);
+
+  // 2. Rejected bank transfer must NOT activate entitlement
+  const rejectedInit = await send(
     "POST",
     "/digital-purchases/checkout",
-    { paymentMethod: "paystack" },
+    { paymentMethod: "bank_transfer", currency: "NGN" },
     buyerCookie,
   );
-  assert.equal(failedInit.statusCode, 200);
-  const failedRef = failedInit.json().reference;
-  assert.ok(failedRef.startsWith("BLD_DIG_"));
-  paystackProvider.forceFailedReferences.add(failedRef);
+  assert.equal(rejectedInit.statusCode, 200);
+  const rejectedId = rejectedInit.json().purchase.id;
+  assert.ok(rejectedInit.json().purchase.reference.startsWith("BLD_DIG_"));
 
-  const failedVerify = await send(
+  const rejectRes = await send(
     "POST",
-    "/digital-purchases/verify",
-    { reference: failedRef },
-    buyerCookie,
+    `/admin/digital-purchases/${rejectedId}/reconcile`,
+    { action: "reject", adminNotes: "No matching credit on bank statement" },
+    adminCookie,
   );
-  assert.equal(failedVerify.statusCode, 400);
+  assert.equal(rejectRes.statusCode, 200);
   assert.equal(
     (await send("GET", "/me/digital-edition", undefined, buyerCookie)).json()
       .active,
     false,
   );
 
-  // 2. Successful Paystack checkout + webhook idempotency
+  // 3. Successful direct bank transfer checkout + proof submission + admin reconciliation
   const initRes = await send(
     "POST",
     "/digital-purchases/checkout",
-    { paymentMethod: "paystack" },
+    { paymentMethod: "bank_transfer", currency: "NGN" },
     buyerCookie,
   );
   assert.equal(initRes.statusCode, 200);
-  const reference = initRes.json().reference;
+  const purchaseId1 = initRes.json().purchase.id;
 
-  // Trigger Paystack webhook first
-  const webhookRes = await app.inject({
-    method: "POST",
-    url: "/api/v1/webhooks/paystack",
-    payload: {
-      event: "charge.success",
-      data: { reference },
-    },
-    headers: { "x-paystack-signature": "valid_mock_sig" },
-  });
-  assert.equal(webhookRes.statusCode, 200);
-  assert.equal(webhookRes.json().processed, true);
-
-  // Replaying verify after webhook is idempotent and does not duplicate revenue
-  const verifyRes = await send(
+  const proof1 = await send(
     "POST",
-    "/digital-purchases/verify",
-    { reference },
+    `/digital-purchases/${purchaseId1}/transfer-proof`,
+    { transferReference: "NIP-BUYER-001", payerNote: "Paid 3,500 NGN" },
     buyerCookie,
   );
-  assert.equal(verifyRes.statusCode, 200);
-  assert.equal(verifyRes.json().replayed, true);
+  assert.equal(proof1.statusCode, 200);
+
+  const approve1 = await send(
+    "POST",
+    `/admin/digital-purchases/${purchaseId1}/reconcile`,
+    { action: "approve", adminNotes: "Confirmed credit on Access Bank statement" },
+    adminCookie,
+  );
+  assert.equal(approve1.statusCode, 200);
+  assert.equal(approve1.json().status, "succeeded");
+
+  const digitalState = (
+    await send("GET", "/me/digital-edition", undefined, buyerCookie)
+  ).json();
   // Pre-2027 purchase starts 2027-01-01 and MUST NOT be active prematurely before start date
-  assert.equal(verifyRes.json().entitlement.status, "scheduled");
-  assert.equal(verifyRes.json().entitlement.active, false);
-  assert.equal(verifyRes.json().entitlement.startsAt, "2027-01-01T00:00:00.000Z");
-  assert.equal(verifyRes.json().entitlement.editionYear, 2027);
+  assert.equal(digitalState.entitlement.status, "scheduled");
+  assert.equal(digitalState.entitlement.active, false);
+  assert.equal(digitalState.entitlement.startsAt, "2027-01-01T00:00:00.000Z");
+  assert.equal(digitalState.entitlement.editionYear, 2027);
 
   // Premature digital access BEFORE start date is blocked (403)
   const prematureRes = await send(
@@ -1055,7 +1040,7 @@ test("dedicated Digital Edition purchase (Paystack + webhook + failed verificati
   assert.equal(unlockedRes.statusCode, 200);
   assert.equal(unlockedRes.json().reflection, entryFixture.reflection);
 
-  // 3. Bank-transfer workflow when enabled by admin
+  // 4. Second bank-transfer buyer verifies double-approve and post-settlement reject guards
   const transferBuyerReg = await send("POST", "/auth/register", {
     name: "Transfer Buyer",
     email: "transfer-buyer@example.org",
@@ -1064,31 +1049,6 @@ test("dedicated Digital Edition purchase (Paystack + webhook + failed verificati
   const transferCookie = String(transferBuyerReg.headers["set-cookie"]).split(
     ";",
   )[0];
-
-  // While bankTransferEnabled is false, bank_transfer checkout is rejected
-  assert.equal(
-    (
-      await send(
-        "POST",
-        "/digital-purchases/checkout",
-        { paymentMethod: "bank_transfer" },
-        transferCookie,
-      )
-    ).statusCode,
-    503,
-  );
-
-  // Enable bankTransferEnabled in admin settings
-  const currentSettings = (
-    await send("GET", "/admin/settings", undefined, adminCookie)
-  ).json();
-  const enableRes = await send(
-    "PUT",
-    "/admin/settings",
-    { ...currentSettings, bankTransferEnabled: true },
-    adminCookie,
-  );
-  assert.equal(enableRes.statusCode, 200);
 
   const btOrder = await send(
     "POST",
@@ -1493,20 +1453,22 @@ test("Product A: 12-month calendar calculation, pre-2027 start anchor, manual re
   const checkoutRes = await send(
     "POST",
     "/digital-purchases/checkout",
-    { paymentMethod: "paystack", currency: "NGN" },
+    { paymentMethod: "bank_transfer", currency: "NGN", transferReference: "NIP-TERM-001" },
     termCookie,
   );
   assert.equal(checkoutRes.statusCode, 200);
-  const ref = checkoutRes.json().reference;
+  const termPurchaseId = checkoutRes.json().purchase.id;
 
-  const verifyRes = await send(
+  const approveTermRes = await send(
     "POST",
-    "/digital-purchases/verify",
-    { reference: ref },
-    termCookie,
+    `/admin/digital-purchases/${termPurchaseId}/reconcile`,
+    { action: "approve", adminNotes: "Verified term transfer" },
+    adminCookie,
   );
-  assert.equal(verifyRes.statusCode, 200);
-  const ent = verifyRes.json().entitlement;
+  assert.equal(approveTermRes.statusCode, 200);
+  const ent = (
+    await send("GET", "/me/digital-edition", undefined, termCookie)
+  ).json().entitlement;
   assert.equal(ent.status, "scheduled");
   assert.equal(ent.active, false);
   assert.equal(ent.startsAt, "2027-01-01T00:00:00.000Z");
@@ -1669,20 +1631,23 @@ test("Product A: 12-month calendar calculation, pre-2027 start anchor, manual re
   const renewCheckout = await send(
     "POST",
     "/digital-purchases/checkout",
-    { paymentMethod: "paystack", currency: "NGN" },
+    { paymentMethod: "bank_transfer", currency: "NGN", transferReference: "NIP-RENEW-001" },
     termCookie,
   );
   assert.equal(renewCheckout.statusCode, 200);
-  const renewRef = renewCheckout.json().reference;
+  const renewPurchaseId = renewCheckout.json().purchase.id;
 
-  const renewVerify = await send(
+  const renewApprove = await send(
     "POST",
-    "/digital-purchases/verify",
-    { reference: renewRef },
-    termCookie,
+    `/admin/digital-purchases/${renewPurchaseId}/reconcile`,
+    { action: "approve", adminNotes: "Verified renewal transfer" },
+    adminCookie,
   );
-  assert.equal(renewVerify.statusCode, 200);
-  assert.equal(renewVerify.json().entitlement.renewalCount, 1);
+  assert.equal(renewApprove.statusCode, 200);
+  const renewedState = (
+    await send("GET", "/me/digital-edition", undefined, termCookie)
+  ).json();
+  assert.equal(renewedState.entitlement.renewalCount, 1);
 
   // Simulate active window starting for the renewed term -> access restored!
   const dbRestore = openDatabase(databasePath);
@@ -1876,7 +1841,7 @@ test("Product B: Printed Book orders, quantity & subtotal math, quotation approv
   const preApprovePay = await send(
     "POST",
     `/printed-orders/${order.id}/pay`,
-    { paymentMethod: "paystack", orderAccessToken: order.orderAccessToken },
+    { paymentMethod: "bank_transfer", transferReference: "NIP-PRT-PRE", orderAccessToken: order.orderAccessToken },
   );
   assert.equal(preApprovePay.statusCode, 400);
 
@@ -1910,7 +1875,7 @@ test("Product B: Printed Book orders, quantity & subtotal math, quotation approv
   const blockedPayAfterRevision = await send(
     "POST",
     `/printed-orders/${order.id}/pay`,
-    { paymentMethod: "paystack", orderAccessToken: order.orderAccessToken },
+    { paymentMethod: "bank_transfer", transferReference: "NIP-PRT-REV", orderAccessToken: order.orderAccessToken },
   );
   assert.equal(blockedPayAfterRevision.statusCode, 400);
 
@@ -1947,11 +1912,11 @@ test("Product B: Printed Book orders, quantity & subtotal math, quotation approv
   );
   assert.equal(guardRes2.statusCode, 400);
 
-  // 5. Unauthorized payment initiation fails (403); authorized initiation succeeds
+  // 5. Unauthorized payment initiation fails (403); authorized direct bank transfer succeeds
   const unauthPayInit = await send(
     "POST",
     `/printed-orders/${order.id}/pay`,
-    { paymentMethod: "paystack" },
+    { paymentMethod: "bank_transfer", transferReference: "NIP-UNAUTH" },
     imposterCookie,
   );
   assert.equal(unauthPayInit.statusCode, 403);
@@ -1959,28 +1924,35 @@ test("Product B: Printed Book orders, quantity & subtotal math, quotation approv
   const payInit = await send(
     "POST",
     `/printed-orders/${order.id}/pay`,
-    { paymentMethod: "paystack", orderAccessToken: order.orderAccessToken },
+    {
+      paymentMethod: "bank_transfer",
+      transferReference: "NIP-PRT-VALID-001",
+      orderAccessToken: order.orderAccessToken,
+    },
   );
   assert.equal(payInit.statusCode, 200);
   const payRef = payInit.json().reference;
   assert.ok(payRef.startsWith("BLD_PRT_"));
+  assert.equal(payInit.json().order.paymentStatus, "awaiting_verification");
 
-  // Unauthorized verify WITHOUT token or owner auth fails (403)
-  const unauthVerify = await send(
-    "POST",
-    "/printed-orders/verify",
-    { reference: payRef },
-  );
-  assert.equal(unauthVerify.statusCode, 403);
-
-  const verifyPay = await send(
+  // Legacy gateway verification route is retired (410)
+  const retiredVerify = await send(
     "POST",
     "/printed-orders/verify",
     { reference: payRef, orderAccessToken: order.orderAccessToken },
   );
-  assert.equal(verifyPay.statusCode, 200);
-  assert.equal(verifyPay.json().order.paymentStatus, "paid");
-  assert.equal(verifyPay.json().order.fulfillmentStatus, "processing");
+  assert.equal(retiredVerify.statusCode, 410);
+
+  // Admin confirms settled bank transfer payment -> order moves to paid & processing
+  const adminConfirmPay = await send(
+    "PATCH",
+    `/admin/printed-orders/${order.id}`,
+    { paymentStatus: "paid", fulfillmentStatus: "processing" },
+    adminCookie,
+  );
+  assert.equal(adminConfirmPay.statusCode, 200);
+  assert.equal(adminConfirmPay.json().paymentStatus, "paid");
+  assert.equal(adminConfirmPay.json().fulfillmentStatus, "processing");
 
   // Delivery fee cannot be modified after payment confirmation
   const modifyPaidFee = await send(
@@ -2191,7 +2163,7 @@ test("Security & Inventory Regression: authenticated printed-order ownership, ex
     { reference: btPay.json().reference },
     buyerCookie,
   );
-  assert.equal(verifyBtAttempt.statusCode, 400);
+  assert.equal(verifyBtAttempt.statusCode, 410);
 
   // 4. Cancelling the order restores the 2 copies back to confirmed inventory (1 -> 3), and cancelled order cannot be shipped
   const cancelRes = await send(
@@ -2258,32 +2230,7 @@ test("Admin Dashboard Overview: 12 KPIs, chart series, webhook idempotency, and 
   assert.ok(Array.isArray(overview.charts.registrationsByMonth));
   assert.ok(Array.isArray(overview.charts.ordersByFulfillmentStatus));
 
-  // 3. Webhook idempotency test for printed order and digital purchase references
-  const webhookKey = "mock-secret";
-  const printedOrder = overview.printedOrders.find(
-    (po: { paymentStatus: string }) => po.paymentStatus === "paid",
-  );
-  if (printedOrder && printedOrder.paymentReference) {
-    const replayPayload = {
-      event: "charge.success",
-      data: { reference: printedOrder.paymentReference },
-    };
-    const replayRes = await send(
-      "POST",
-      "/webhooks/paystack",
-      replayPayload,
-      undefined,
-      {
-        "x-paystack-signature": webhookKey,
-      },
-    );
-    assert.equal(replayRes.statusCode, 200);
-    assert.equal(replayRes.json().received, true);
-    assert.equal(replayRes.json().processed, true);
-    assert.equal(replayRes.json().kind, "printed_order");
-  }
-
-  // 4. Privacy integrity: overview payload NEVER leaks reader journal contents
+  // 3. Privacy integrity: overview payload NEVER leaks reader journal contents
   const overviewText = JSON.stringify(overview);
   assert.equal(overviewText.includes("My 12-Month Reflection"), false);
   assert.equal(
@@ -3022,11 +2969,12 @@ test("Authoritative reader access states, onboarding persistence, content gating
   const checkoutRes = await send(
     "POST",
     "/digital-purchases/checkout",
-    { paymentMethod: "paystack", currency: "NGN" },
+    { paymentMethod: "bank_transfer", currency: "NGN" },
     readerCookie,
   );
   assert.equal(checkoutRes.statusCode, 200);
-  const ref = checkoutRes.json().reference;
+  const purchaseId = checkoutRes.json().purchase.id;
+  const ref = checkoutRes.json().purchase.reference;
   const pendingDash = (
     await send("GET", "/me/dashboard", undefined, readerCookie)
   ).json();
@@ -3046,13 +2994,13 @@ test("Authoritative reader access states, onboarding persistence, content gating
   );
 
   // 4. Verified payment before 2027 -> scheduled state (still 403 on premium devotionals)
-  const verifyRes = await send(
+  const approveRes = await send(
     "POST",
-    "/digital-purchases/verify",
-    { reference: ref },
-    readerCookie,
+    `/admin/digital-purchases/${purchaseId}/reconcile`,
+    { action: "approve", adminNotes: "Verified bank transfer for dashboard reader" },
+    adminCookie,
   );
-  assert.equal(verifyRes.statusCode, 200);
+  assert.equal(approveRes.statusCode, 200);
   const schedDash = (
     await send("GET", "/me/dashboard", undefined, readerCookie)
   ).json();

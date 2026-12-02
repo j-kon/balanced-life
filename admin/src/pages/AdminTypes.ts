@@ -223,7 +223,7 @@ export type AdminOverviewData = {
   settings: AppSettings;
   paymentsConfig: {
     configured: boolean;
-    provider: "paystack";
+    provider: "bank_transfer";
   };
 };
 

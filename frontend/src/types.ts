@@ -23,7 +23,7 @@ export type ReaderAccessState =
 export type PendingPurchaseSummary = {
   id: number;
   reference: string;
-  paymentMethod: "paystack" | "bank_transfer";
+  paymentMethod: "bank_transfer";
   status: "pending" | "verifying_transfer";
   amountKobo: number;
   currency: string;
@@ -164,8 +164,8 @@ export type AppConfig = {
   settings: AppSettings;
   payments: {
     configured: boolean;
-    provider: "paystack";
-    mode?: "test" | "live" | "unconfigured";
+    provider: "bank_transfer";
+    mode?: "live" | "disabled";
     publicKey: string | null;
   };
   email: {
@@ -214,7 +214,7 @@ export type PaymentRecord = {
   amountKobo: number;
   currency: string;
   reference: string;
-  provider: "paystack";
+  provider: "bank_transfer" | "complimentary" | string;
   status: "pending" | "succeeded" | "failed" | "abandoned" | "refunded";
   renewalMode: "manual" | "automatic";
   verifiedAt: string | null;
@@ -261,7 +261,7 @@ export type DigitalPurchaseRecord = {
   editionYear?: number;
   amountKobo: number;
   currency: "NGN" | "USD" | "GBP";
-  paymentMethod: "paystack" | "bank_transfer" | "complimentary";
+  paymentMethod: "bank_transfer" | "complimentary";
   reference: string;
   authorizationUrl?: string | null;
   providerTransactionId?: string | null;
@@ -327,7 +327,7 @@ export type PrintedOrderRecord = {
   finalTotalKobo: number | null;
   customerApprovedQuoteAt: string | null;
   currency: "NGN" | "USD" | "GBP";
-  paymentMethod: "unselected" | "paystack" | "bank_transfer";
+  paymentMethod: "unselected" | "bank_transfer";
   paymentReference: string | null;
   authorizationUrl: string | null;
   providerTransactionId: string | null;

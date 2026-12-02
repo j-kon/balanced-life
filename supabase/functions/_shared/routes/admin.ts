@@ -246,8 +246,8 @@ export function registerAdminRoutes(router: EdgeRouter, sql: SqlClient) {
     return {
       settings,
       paymentsConfig: {
-        configured: ctx.config.paystack.configured,
-        provider: "paystack" as const,
+        configured: Boolean(settings.bankTransferEnabled),
+        provider: "bank_transfer" as const,
       },
       metrics: {
         readers: users.length,
@@ -845,7 +845,7 @@ export function registerAdminRoutes(router: EdgeRouter, sql: SqlClient) {
       },
       freeTierPolicy: {
         autoUpgradeDisabled: true,
-        paystackEnabled: ctx.config.paystack.configured,
+        bankTransferEnabled: Boolean((await getAppSettings(sql)).bankTransferEnabled),
         emailDeliveryEnabled: ctx.config.email.configured,
         thresholds: {
           supabaseDbWarningPercent: 70,

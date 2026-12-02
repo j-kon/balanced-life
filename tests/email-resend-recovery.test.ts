@@ -33,13 +33,6 @@ function makeConfig(overrides: Partial<EdgeEnvConfig["email"]> = {}, isProductio
     adminMfaEncryptionKey: "test-mfa-key-32-chars-minimum-length",
     workerSecret: "test-worker-secret",
     monitoringSecret: "test-monitoring-secret",
-    paystack: {
-      configured: false,
-      mode: "test",
-      secretKey: "",
-      publicKey: "",
-      webhookSecret: "",
-    },
     email: {
       enabled: false,
       configured: false,

@@ -208,7 +208,7 @@ export const checkoutVerifySchema = z.object({
 });
 
 export const digitalPurchaseInitiateSchema = z.object({
-  paymentMethod: z.enum(["paystack", "bank_transfer"]).default("paystack"),
+  paymentMethod: z.enum(["bank_transfer"]).default("bank_transfer"),
   currency: z.enum(["NGN", "USD", "GBP"]).default("NGN"),
   transferReference: z.string().trim().max(120).default(""),
   payerNote: z.string().trim().max(1000).default(""),
@@ -276,7 +276,7 @@ export const printedOrderQuoteApproveSchema = z.object({
 });
 
 export const printedOrderPayInitiateSchema = z.object({
-  paymentMethod: z.enum(["paystack", "bank_transfer"]).default("paystack"),
+  paymentMethod: z.enum(["bank_transfer"]).default("bank_transfer"),
   currency: z.enum(["NGN", "USD", "GBP"]).optional(),
   transferReference: z.string().trim().max(120).optional(),
   payerNote: z.string().trim().max(1000).optional(),

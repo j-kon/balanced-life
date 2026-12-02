@@ -375,9 +375,9 @@ test.describe("Direct Bank Transfer & Payment Verification E2E", () => {
             bankTransferEnabled: true,
           },
           paymentsConfig: {
-            configured: false,
-            provider: "paystack",
-            mode: "unconfigured",
+            configured: true,
+            provider: "bank_transfer",
+            mode: "live",
             publicKey: null,
           },
           paymentProvider: { configured: false, mode: "unconfigured" },

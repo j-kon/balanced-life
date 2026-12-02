@@ -5,7 +5,6 @@ import * as s from "../schema.js";
 import { requireUser } from "../auth.js";
 import { HttpError } from "../errors.js";
 import {
-  checkoutVerifySchema,
   digitalPurchaseInitiateSchema,
   digitalTransferProofSchema,
   idOf,
@@ -21,7 +20,6 @@ import {
   getUserPayments,
   hasPremiumAccess,
   hasSubscriptionAccess,
-  verifyAndActivatePayment,
 } from "../services/subscriptions.js";
 import {
   getUserDigitalEntitlement,
@@ -30,7 +28,6 @@ import {
   hasActiveDigitalEntitlement,
   initiateDigitalPurchase,
   submitBankTransferProof,
-  verifyAndActivateDigitalPurchase,
 } from "../services/commerce.js";
 import {
   SUPPORTED_TIMEZONES,
@@ -52,9 +49,7 @@ import {
   computeReadingStreakDays,
   getReaderAccessSummary,
 } from "../services/access.js";
-import type { PaymentProvider } from "../services/payments.js";
 import type { EmailService } from "../services/email.js";
-import { processEmailQueueBatch } from "../services/emailQueue.js";
 import { formatEntryMetadata, getAuthorizedEntry } from "./public.js";
 import { z } from "zod";
 
@@ -62,10 +57,9 @@ export function registerReaderRoutes(
   app: FastifyInstance,
   prefix: string,
   store: Store,
-  paymentProvider: PaymentProvider,
-  appOrigin: string,
+  _appOrigin: string,
   pushProvider: WebPushProvider,
-  emailService?: EmailService,
+  _emailService?: EmailService,
 ) {
   const { db } = store;
 
@@ -462,9 +456,9 @@ export function registerReaderRoutes(
       active: hasPremiumAccess(store, user),
       payments: getUserPayments(store, user.id),
       paymentProvider: {
-        name: paymentProvider.name,
-        configured: paymentProvider.configured,
-        publicKey: paymentProvider.publicKey,
+        name: "bank_transfer",
+        configured: Boolean(settings.bankTransferEnabled),
+        publicKey: null,
         enableAutoRenewal: settings.enableAutoRenewal,
       },
     };
@@ -521,13 +515,10 @@ export function registerReaderRoutes(
     prefix + "/subscriptions/verify",
     { config: { rateLimit: { max: 30, timeWindow: "15 minutes" } } },
     async (req) => {
-      const user = requireUser(req);
-      const { reference } = checkoutVerifySchema.parse(req.body);
-      return verifyAndActivatePayment(
-        store,
-        reference,
-        paymentProvider,
-        user.id,
+      requireUser(req);
+      throw new HttpError(
+        410,
+        "Recurring memberships and online gateway verification are no longer offered. Use direct bank transfer for 2027 online access.",
       );
     },
   );
@@ -549,9 +540,9 @@ export function registerReaderRoutes(
         note: settings.digitalEditionNote,
       },
       paymentProvider: {
-        name: paymentProvider.name,
-        configured: paymentProvider.configured,
-        publicKey: paymentProvider.publicKey,
+        name: "bank_transfer",
+        configured: Boolean(settings.bankTransferEnabled),
+        publicKey: null,
       },
       bankTransfer: {
         enabled: settings.bankTransferEnabled,
@@ -567,13 +558,7 @@ export function registerReaderRoutes(
     async (req) => {
       const user = requireUser(req);
       const input = digitalPurchaseInitiateSchema.parse(req.body || {});
-      return initiateDigitalPurchase(
-        store,
-        user,
-        input,
-        paymentProvider,
-        appOrigin,
-      );
+      return initiateDigitalPurchase(store, user, input);
     },
   );
 
@@ -581,21 +566,11 @@ export function registerReaderRoutes(
     prefix + "/digital-purchases/verify",
     { config: { rateLimit: { max: 30, timeWindow: "15 minutes" } } },
     async (req) => {
-      const user = requireUser(req);
-      const { reference } = checkoutVerifySchema.parse(req.body);
-      const result = await verifyAndActivateDigitalPurchase(
-        store,
-        reference,
-        paymentProvider,
-        user.id,
+      requireUser(req);
+      throw new HttpError(
+        410,
+        "Online gateway verification is no longer used. Digital purchases are paid exclusively via direct bank transfer and verified by an administrator.",
       );
-      if (emailService?.configured) {
-        await processEmailQueueBatch(store, emailService, {
-          batchSize: 5,
-          defaultAppBaseUrl: appOrigin,
-        }).catch(() => undefined);
-      }
-      return result;
     },
   );
 

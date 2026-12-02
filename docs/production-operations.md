@@ -11,7 +11,7 @@
 | Scheduler | Supabase `pg_cron` + `pg_net` + Vault | Every 5 minutes (`notifications`-only mode) | \$0 |
 | Uptime Monitoring | GitHub Actions (`ops-monitor.yml`) | Every 30 minutes (`scripts/ops/monitor-health.mjs`) | \$0 |
 
-> **Current Feature Flags**: Online payments (`PAYSTACK_ENABLED=false`) and transactional email delivery remain disabled. Automatic upgrades to paid plans are **never** enabled.
+> **Current Feature Flags**: Direct bank transfer checkout (`bankTransferEnabled=false`, all receiving bank accounts disabled) and transactional email delivery remain disabled. Automatic upgrades to paid plans are **never** enabled.
 
 ---
 

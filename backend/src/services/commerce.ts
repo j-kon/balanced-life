@@ -3,7 +3,6 @@ import { randomBytes } from "node:crypto";
 import type { Store } from "../db.js";
 import * as s from "../schema.js";
 import { HttpError } from "../errors.js";
-import type { PaymentProvider } from "./payments.js";
 import {
   logAdminAudit,
   newToken,
@@ -288,14 +287,12 @@ export async function initiateDigitalPurchase(
   store: Store,
   user: PublicUser,
   input: {
-    paymentMethod: "paystack" | "bank_transfer";
+    paymentMethod?: "bank_transfer";
     currency?: "NGN" | "USD" | "GBP";
     transferReference?: string;
     payerNote?: string;
     isRenewal?: boolean;
   },
-  provider: PaymentProvider,
-  appOrigin: string,
 ) {
   const settings = getAppSettings(store);
   if (settings.digitalEditionAvailability !== "available") {
@@ -312,78 +309,17 @@ export async function initiateDigitalPurchase(
   const now = new Date().toISOString();
   const reference = `BLD_DIG_${Date.now()}_${randomBytes(8).toString("hex")}`;
 
-  if (input.paymentMethod === "bank_transfer") {
-    if (!settings.bankTransferEnabled) {
-      throw new HttpError(
-        503,
-        "Direct bank-transfer checkout is not currently enabled. Please use Paystack online checkout when available or contact Cossy Teens Consult Enterprises.",
-      );
-    }
-
-    const currency = input.currency || "NGN";
-    const status = input.transferReference?.trim()
-      ? "verifying_transfer"
-      : "pending";
-
-    const purchase = store.db
-      .insert(s.digitalPurchases)
-      .values({
-        userId: user.id,
-        productCode: "digital_2027",
-        productName: isRenewal
-          ? "The Balanced Life Devotional — 2027 Online Access (12-Month Renewal)"
-          : "The Balanced Life Devotional — 2027 Digital Edition (12-Month Access)",
-        amountKobo,
-        currency,
-        paymentMethod: "bank_transfer",
-        reference,
-        transferReference: input.transferReference?.trim() || "",
-        payerNote: input.payerNote?.trim() || "",
-        status,
-        durationMonths,
-        isRenewal,
-        createdAt: now,
-        updatedAt: now,
-      })
-      .returning()
-      .get();
-
-    createNotificationEvent(store, {
-      userId: user.id,
-      category: "digital_purchase",
-      title: "Bank-Transfer Order Created (Pending Verification)",
-      body: `Order ${reference} for 12-month 2027 Online Access (₦${(amountKobo / 100).toLocaleString("en-NG")}) is awaiting administrator confirmation of settled funds.`,
-      actionUrl: "/digital-edition",
-      dedupeKey: `dig_order_pending_${purchase.id}`,
-    });
-
-    return {
-      purchase,
-      authorizationUrl: null,
-      bankAccounts: settings.bankAccounts,
-    };
-  }
-
-  // Paystack instant checkout
-  if (!provider.configured) {
+  if (!settings.bankTransferEnabled) {
     throw new HttpError(
       503,
-      "Online payment processing via Paystack is not configured in this environment. Set PAYSTACK_SECRET_KEY to enable live or test digital purchases.",
+      "Direct bank-transfer checkout is not currently enabled. Please contact Cossy Teens Consult Enterprises.",
     );
   }
 
-  const initialized = await provider.initializeTransaction({
-    email: user.email,
-    amountKobo,
-    reference,
-    callbackUrl: `${appOrigin}/digital-edition?reference=${encodeURIComponent(reference)}`,
-    metadata: {
-      purchaseType: "digital_edition",
-      productCode: "digital_2027",
-      userId: user.id,
-      isRenewal,
-    },
-  });
+  const currency = input.currency || "NGN";
+  const status = input.transferReference?.trim()
+    ? "verifying_transfer"
+    : "pending";
 
   const purchase = store.db
     .insert(s.digitalPurchases)
@@ -394,11 +330,12 @@ export async function initiateDigitalPurchase(
         ? "The Balanced Life Devotional — 2027 Online Access (12-Month Renewal)"
         : "The Balanced Life Devotional — 2027 Digital Edition (12-Month Access)",
       amountKobo,
-      currency: "NGN",
-      paymentMethod: "paystack",
-      reference: initialized.reference,
-      authorizationUrl: initialized.authorizationUrl,
-      status: "pending",
+      currency,
+      paymentMethod: "bank_transfer",
+      reference,
+      transferReference: input.transferReference?.trim() || "",
+      payerNote: input.payerNote?.trim() || "",
+      status,
       durationMonths,
       isRenewal,
       createdAt: now,
@@ -407,11 +344,19 @@ export async function initiateDigitalPurchase(
     .returning()
     .get();
 
+  createNotificationEvent(store, {
+    userId: user.id,
+    category: "digital_purchase",
+    title: "Bank-Transfer Order Created (Pending Verification)",
+    body: `Order ${reference} for 12-month 2027 Online Access (₦${(amountKobo / 100).toLocaleString("en-NG")}) is awaiting administrator confirmation of settled funds.`,
+    actionUrl: "/digital-edition",
+    dedupeKey: `dig_order_pending_${purchase.id}`,
+  });
+
   return {
     purchase,
-    reference: initialized.reference,
-    authorizationUrl: initialized.authorizationUrl,
-    amountKobo,
+    authorizationUrl: null,
+    bankAccounts: settings.bankAccounts,
   };
 }
 
@@ -580,94 +525,6 @@ function activateDigitalEntitlementForPurchase(
     purchase,
     entitlement: getUserDigitalEntitlement(store, existingPurchase.userId, 2027),
   };
-}
-
-export async function verifyAndActivateDigitalPurchase(
-  store: Store,
-  reference: string,
-  provider: PaymentProvider,
-  requestingUserId?: number,
-) {
-  const { db } = store;
-  const existing = db
-    .select()
-    .from(s.digitalPurchases)
-    .where(eq(s.digitalPurchases.reference, reference))
-    .get();
-
-  if (!existing) {
-    throw new HttpError(404, "Digital purchase reference not found.");
-  }
-
-  if (requestingUserId !== undefined && existing.userId !== requestingUserId) {
-    throw new HttpError(
-      403,
-      "This digital purchase reference belongs to another account.",
-    );
-  }
-
-  if (existing.paymentMethod !== "paystack") {
-    throw new HttpError(
-      400,
-      "Bank-transfer orders must be verified and reconciled by an administrator after confirming settled funds.",
-    );
-  }
-
-  if (existing.status === "succeeded") {
-    return {
-      purchase: existing,
-      entitlement: getUserDigitalEntitlement(store, existing.userId, 2027),
-      replayed: true,
-    };
-  }
-
-  const verification = await provider.verifyTransaction(reference);
-  const now = new Date().toISOString();
-
-  if (verification.status !== "succeeded") {
-    const failedStatus =
-      verification.status === "failed" || verification.status === "abandoned"
-        ? "failed"
-        : "pending";
-    const updated = db
-      .update(s.digitalPurchases)
-      .set({
-        status: failedStatus,
-        providerTransactionId: verification.providerTransactionId || null,
-        updatedAt: now,
-      })
-      .where(eq(s.digitalPurchases.id, existing.id))
-      .returning()
-      .get();
-
-    throw new HttpError(
-      400,
-      `Payment verification returned status: ${verification.status}. Digital Edition entitlement was not activated (${updated.reference}).`,
-    );
-  }
-
-  if (
-    verification.currency !== "NGN" ||
-    verification.amountKobo < existing.amountKobo
-  ) {
-    throw new HttpError(
-      400,
-      "Verified payment amount or currency did not match the 2027 Digital Edition price.",
-    );
-  }
-
-  return store.sqlite.transaction(() => {
-    const activated = activateDigitalEntitlementForPurchase(
-      store,
-      existing,
-      verification.paidAt || now,
-      { providerTransactionId: verification.providerTransactionId },
-    );
-    return {
-      ...activated,
-      replayed: false,
-    };
-  })();
 }
 
 export function submitBankTransferProof(
@@ -1512,13 +1369,11 @@ export async function initiatePrintedOrderPayment(
   store: Store,
   orderId: number,
   input: {
-    paymentMethod: "paystack" | "bank_transfer";
+    paymentMethod?: "bank_transfer";
     currency?: "NGN" | "USD" | "GBP";
     transferReference?: string;
     payerNote?: string;
   },
-  provider: PaymentProvider,
-  appOrigin: string,
   authContext: { user?: PublicUser | null; token?: string | null },
 ) {
   const existing = getPrintedOrderById(store, orderId);
@@ -1551,71 +1406,30 @@ export async function initiatePrintedOrderPayment(
   const now = new Date().toISOString();
   const reference = `BLD_PRT_${Date.now()}_${randomBytes(6).toString("hex")}`;
 
-  if (input.paymentMethod === "bank_transfer") {
-    if (!settings.bankTransferEnabled) {
-      throw new HttpError(
-        503,
-        "Direct bank-transfer checkout is not currently enabled. Please use Paystack online checkout when available or contact Cossy Teens Consult Enterprises.",
-      );
-    }
-
-    const transferRef = input.transferReference?.trim() || "";
-    if (transferRef.length < 3) {
-      throw new HttpError(
-        400,
-        "Please provide your bank transfer reference or session ID.",
-      );
-    }
-
-    store.db
-      .update(s.printedOrders)
-      .set({
-        paymentMethod: "bank_transfer",
-        currency: input.currency || "NGN",
-        paymentReference: existing.paymentReference || reference,
-        transferReference: transferRef,
-        payerNote: input.payerNote?.trim() || existing.payerNote,
-        paymentStatus: "awaiting_verification",
-        fulfillmentStatus: "awaiting_payment",
-        updatedAt: now,
-      })
-      .where(eq(s.printedOrders.id, orderId))
-      .run();
-
-    return {
-      order: getPrintedOrderById(store, orderId)!,
-      authorizationUrl: null,
-      reference: existing.paymentReference || reference,
-    };
-  }
-
-  if (!provider.configured) {
+  if (!settings.bankTransferEnabled) {
     throw new HttpError(
       503,
-      "Online payment processing via Paystack is not configured in this environment. Set PAYSTACK_SECRET_KEY to enable live or test checkout.",
+      "Direct bank-transfer checkout is not currently enabled. Please contact Cossy Teens Consult Enterprises.",
     );
   }
 
-  const initialized = await provider.initializeTransaction({
-    email: existing.email,
-    amountKobo: existing.finalTotalKobo,
-    reference,
-    callbackUrl: `${appOrigin}/bookstore?order=${encodeURIComponent(existing.orderNumber)}&reference=${encodeURIComponent(reference)}`,
-    metadata: {
-      purchaseType: "printed_book_order",
-      orderId: existing.id,
-      orderNumber: existing.orderNumber,
-      quantity: existing.quantity,
-    },
-  });
+  const transferRef = input.transferReference?.trim() || "";
+  if (transferRef.length < 3) {
+    throw new HttpError(
+      400,
+      "Please provide your bank transfer reference or session ID.",
+    );
+  }
 
   store.db
     .update(s.printedOrders)
     .set({
-      paymentMethod: "paystack",
-      paymentReference: initialized.reference,
-      authorizationUrl: initialized.authorizationUrl,
-      paymentStatus: "pending",
+      paymentMethod: "bank_transfer",
+      currency: input.currency || "NGN",
+      paymentReference: existing.paymentReference || reference,
+      transferReference: transferRef,
+      payerNote: input.payerNote?.trim() || existing.payerNote,
+      paymentStatus: "awaiting_verification",
       fulfillmentStatus: "awaiting_payment",
       updatedAt: now,
     })
@@ -1624,146 +1438,9 @@ export async function initiatePrintedOrderPayment(
 
   return {
     order: getPrintedOrderById(store, orderId)!,
-    reference: initialized.reference,
-    authorizationUrl: initialized.authorizationUrl,
+    authorizationUrl: null,
+    reference: existing.paymentReference || reference,
   };
-}
-
-export async function verifyPrintedOrderPayment(
-  store: Store,
-  reference: string,
-  provider: PaymentProvider,
-  authContext?: {
-    user?: PublicUser | null;
-    token?: string | null;
-    isWebhook?: boolean;
-  },
-) {
-  const existing = store.db
-    .select()
-    .from(s.printedOrders)
-    .where(eq(s.printedOrders.paymentReference, reference))
-    .get();
-
-  if (!existing) {
-    if (authContext && !authContext.isWebhook && !authContext.user && !authContext.token) {
-      throw new HttpError(
-        403,
-        "You are not authorized to verify this printed order payment.",
-      );
-    }
-    throw new HttpError(404, "Printed book payment reference not found.");
-  }
-
-  if (!authContext?.isWebhook) {
-    authorizePrintedOrderAccess(store, existing, {
-      user: authContext?.user,
-      token: authContext?.token,
-    });
-  }
-
-  if (existing.paymentMethod !== "paystack") {
-    throw new HttpError(
-      400,
-      "Bank-transfer printed orders must be verified by an administrator after confirming settled funds.",
-    );
-  }
-
-  if (existing.paymentStatus === "paid") {
-    return {
-      order: getPrintedOrderById(store, existing.id)!,
-      replayed: true,
-    };
-  }
-
-  const verification = await provider.verifyTransaction(reference);
-  const now = new Date().toISOString();
-
-  if (verification.status !== "succeeded") {
-    const nextPaymentStatus =
-      verification.status === "failed" || verification.status === "abandoned"
-        ? "failed"
-        : "pending";
-    store.db
-      .update(s.printedOrders)
-      .set({
-        paymentStatus: nextPaymentStatus,
-        providerTransactionId: verification.providerTransactionId || null,
-        updatedAt: now,
-      })
-      .where(eq(s.printedOrders.id, existing.id))
-      .run();
-
-    throw new HttpError(
-      400,
-      `Payment verification returned status: ${verification.status}. Printed order ${existing.orderNumber} was not marked paid.`,
-    );
-  }
-
-  const expectedAmount = existing.finalTotalKobo ?? existing.subtotalKobo;
-  if (
-    verification.currency !== "NGN" ||
-    verification.amountKobo < expectedAmount
-  ) {
-    throw new HttpError(
-      400,
-      "Verified payment amount or currency did not match the approved printed order total.",
-    );
-  }
-
-  return store.sqlite.transaction(() => {
-    const paidAt = verification.paidAt || now;
-    store.db
-      .update(s.printedOrders)
-      .set({
-        paymentStatus: "paid",
-        providerTransactionId: verification.providerTransactionId,
-        paidAt,
-        fulfillmentStatus:
-          existing.fulfillmentStatus === "new" ||
-          existing.fulfillmentStatus === "awaiting_delivery_quotation" ||
-          existing.fulfillmentStatus === "awaiting_payment"
-            ? "processing"
-            : existing.fulfillmentStatus,
-        updatedAt: now,
-      })
-      .where(eq(s.printedOrders.id, existing.id))
-      .run();
-
-    if (existing.userId) {
-      createNotificationEvent(store, {
-        userId: existing.userId,
-        category: "printed_order",
-        title: `Payment Confirmed · Order ${existing.orderNumber}`,
-        body: `Your payment of ₦${(expectedAmount / 100).toLocaleString("en-NG")} for ${existing.quantity} printed copy/copies has been verified. Your order is now being processed for dispatch.`,
-        actionUrl: `/bookstore?order=${encodeURIComponent(existing.orderNumber)}`,
-        dedupeKey: `printed_order_paid_${existing.id}`,
-      });
-    }
-
-    const appBaseUrl = getEnvConfig().appOrigin;
-    enqueueEmail(store, {
-      userId: existing.userId ?? null,
-      recipientEmail: existing.email,
-      recipientName: existing.fullName,
-      templateId: "printed_payment_confirmed",
-      category: "transactional",
-      dedupeKey: `email_printed_paid_${existing.id}`,
-      payload: {
-        recipientName: existing.fullName,
-        reference: existing.orderNumber,
-        quantity: existing.quantity,
-        finalTotalKobo: expectedAmount,
-        trackingUrl: `${appBaseUrl}/bookstore?order=${encodeURIComponent(existing.orderNumber)}`,
-        appBaseUrl,
-      },
-    });
-
-    return {
-      order: getPrintedOrderById(store, existing.id)!,
-      replayed: false,
-    };
-  })();
 }
 
 export function updatePrintedOrderAdmin(

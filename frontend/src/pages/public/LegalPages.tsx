@@ -63,13 +63,14 @@ export function PrivacyPage() {
         readings, and personal journal reflections are never cached in browser
         service worker storage.
       </p>
-      <h2>4. Payments, Bank Transfers &amp; Bulk Inquiries</h2>
+      <h2>4. Direct Bank Transfers &amp; Bulk Inquiries</h2>
       <p>
-        Online card and bank payments are processed through Paystack; your card
-        credentials never touch our servers. When manual bank-transfer orders or
-        bulk order inquiries are submitted, we store only the contact and
-        transfer reference details required for administrator reconciliation and
-        delivery fulfillment.
+        All payments on this platform are processed exclusively via direct bank
+        transfer to official {config.settings.organizationName} bank accounts.
+        We never collect or store payment card credentials. When bank-transfer
+        orders, payment receipts, or bulk order inquiries are submitted, we
+        store only the contact, reference, and receipt details required for
+        administrator verification and delivery fulfillment.
       </p>
       <h2>5. Contact &amp; Data Requests</h2>
       <p>
@@ -124,12 +125,12 @@ export function TermsPage() {
       <p><strong>b) Printed book ({money(config.settings.hardcoverPriceKobo)}):</strong> One physical copy, ordered separately from online reading access. Delivery arrangements are confirmed by {config.settings.organizationName}.</p>
       <h2>3. Payment Verification, Refunds &amp; Access Revocation</h2>
       <p>
-        Online Paystack transactions activate entitlements only after cryptographic
-        webhook or server-side transaction verification. Manual bank-transfer
-        orders remain pending until an administrator confirms settled funds in
-        the official {config.settings.organizationName} bank accounts. If a
-        payment is refunded, reversed, or found to be fraudulent, the associated
-        2027 online access entitlement will be revoked.
+        All digital, printed book, and bulk order payments are settled
+        exclusively by direct bank transfer. Bank-transfer orders remain pending
+        until an administrator confirms settled funds in the official{" "}
+        {config.settings.organizationName} bank accounts. If a payment is
+        refunded, reversed, or found to be fraudulent, the associated 2027
+        online access entitlement will be revoked.
       </p>
       <h2>4. Young Readers &amp; Account Conduct</h2>
       <p>

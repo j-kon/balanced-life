@@ -16,13 +16,6 @@ export type EdgeEnvConfig = {
   workerSecret: string;
   opsMonitorSecret: string;
   cloudflareProxySecret: string;
-  paystack: {
-    configured: boolean;
-    mode: "test" | "live" | "unconfigured";
-    secretKey: string;
-    publicKey: string | null;
-    webhookSecret: string;
-  };
   email: {
     enabled: boolean;
     configured: boolean;
@@ -95,17 +88,6 @@ export function getEdgeConfig(): EdgeEnvConfig {
       : [...adminOrigins, "http://localhost:5174", "http://127.0.0.1:5174"],
   );
 
-  const paystackSecretKey = env("PAYSTACK_SECRET_KEY");
-  const paystackPublicKey = env("PAYSTACK_PUBLIC_KEY");
-  const paystackWebhookSecret = env("PAYSTACK_WEBHOOK_SECRET") || paystackSecretKey;
-  const paystackExplicitlyDisabled = env("PAYSTACK_ENABLED").toLowerCase() === "false";
-  const paystackConfigured = !paystackExplicitlyDisabled && Boolean(paystackSecretKey);
-  const paystackMode = !paystackConfigured
-    ? "unconfigured"
-    : paystackSecretKey.startsWith("sk_live_")
-      ? "live"
-      : "test";
-
   const emailApiKey =
     env("EMAIL_API_KEY") || env("RESEND_API_KEY") || env("POSTMARK_SERVER_TOKEN");
   const emailWebhookUrl =
@@ -162,13 +144,6 @@ export function getEdgeConfig(): EdgeEnvConfig {
     workerSecret: env("WORKER_SECRET"),
     opsMonitorSecret: env("OPS_MONITOR_SECRET"),
     cloudflareProxySecret: env("CLOUDFLARE_PROXY_SECRET"),
-    paystack: {
-      configured: paystackConfigured,
-      mode: paystackMode,
-      secretKey: paystackSecretKey,
-      publicKey: paystackPublicKey || null,
-      webhookSecret: paystackWebhookSecret,
-    },
     email: {
       enabled: emailEnabled || emailProvider === "capture",
       configured: emailConfigured,

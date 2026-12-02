@@ -87,7 +87,7 @@ Database backups intentionally do **not** contain Edge Function or Cloudflare ru
    - `CLOUDFLARE_PROXY_SECRET` (shared with Cloudflare Pages Functions)
    - `APP_ORIGIN` (`https://balanced-life-reader.pages.dev`) and `ADMIN_ORIGIN` (`https://balanced-life-admin.pages.dev`)
    - `WEB_PUSH_VAPID_PUBLIC_KEY`, `WEB_PUSH_VAPID_PRIVATE_KEY`, `WEB_PUSH_SUBJECT` (must match original VAPID pair to keep existing browser push subscriptions valid)
-   - `PAYSTACK_ENABLED=false` (keep disabled until explicitly launched)
+   - Keep `bankTransferEnabled=false` and receiving bank accounts disabled in database settings until explicitly launched
 2. **Supabase Vault & Scheduler (`pg_cron`)**:
    - Store `balanced_life_worker_secret` in Supabase Vault and re-apply `20261130070152_enable_notification_cron_and_vault_helper.sql` only in the live production project (never in staging/DR test targets).
 3. **Cloudflare Pages Secrets**:
