@@ -45,7 +45,7 @@ npx supabase secrets set --project-ref aoymshvnjqdpdyyisqxy \
   EMAIL_MONTHLY_LIMIT=3000 \
   EMAIL_TRANSACTIONAL_RESERVE=20
 ```
-*(Keep `PAYSTACK_SECRET_KEY` unset or test-mode `sk_test_...` until staging parity is verified; do not enable live payments or bulk email campaigns during testing.)*
+*(Keep `bankTransferEnabled=false` and receiving bank accounts disabled until staging parity and client account verification are complete; do not enable live payments or bulk email campaigns during testing.)*
 
 ## 4. Deploy Edge Functions
 ```bash

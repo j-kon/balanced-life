@@ -17,7 +17,6 @@ import {
   printedOrderLookupSchema,
   printedOrderPayInitiateSchema,
   printedOrderQuoteApproveSchema,
-  printedOrderVerifySchema,
 } from "../validation.js";
 import { timingSafeEqual } from "node:crypto";
 import { getEnvConfig } from "../config.js";
@@ -30,10 +29,7 @@ import {
 } from "../services/emailQueue.js";
 import { getNotificationPreferences } from "../services/notifications.js";
 import { getAppSettings } from "../services/settings.js";
-import {
-  hasPremiumAccess,
-  verifyAndActivatePayment,
-} from "../services/subscriptions.js";
+import { hasPremiumAccess } from "../services/subscriptions.js";
 import {
   approvePrintedOrderQuoteCustomer,
   createBulkOrder,
@@ -41,10 +37,7 @@ import {
   initiatePrintedOrderPayment,
   issuePrintedOrderAccessToken,
   lookupPrintedOrderAuthorized,
-  verifyAndActivateDigitalPurchase,
-  verifyPrintedOrderPayment,
 } from "../services/commerce.js";
-import type { PaymentProvider } from "../services/payments.js";
 import type { EmailService } from "../services/email.js";
 import type { WebPushProvider } from "../services/notifications.js";
 
@@ -119,7 +112,6 @@ export function registerPublicRoutes(
   app: FastifyInstance,
   prefix: string,
   store: Store,
-  paymentProvider: PaymentProvider,
   emailService: EmailService,
   pushProvider?: WebPushProvider,
   appOrigin = "http://localhost:5173",
@@ -164,12 +156,10 @@ export function registerPublicRoutes(
         bankAccounts: settings.bankTransferEnabled ? settings.bankAccounts : [],
       },
       payments: {
-        configured: paymentProvider.configured,
-        mode:
-          paymentProvider.mode ||
-          (paymentProvider.configured ? "test" : "unconfigured"),
-        provider: paymentProvider.name,
-        publicKey: paymentProvider.publicKey,
+        configured: Boolean(settings.bankTransferEnabled),
+        mode: settings.bankTransferEnabled ? "live" : "disabled",
+        provider: "bank_transfer",
+        publicKey: null,
       },
       email: {
         configured: emailService.configured,
@@ -445,8 +435,6 @@ export function registerPublicRoutes(
         store,
         orderId,
         input,
-        paymentProvider,
-        appOrigin,
         {
           user: req.user,
           token: input.orderAccessToken || input.token || headerToken,
@@ -458,30 +446,11 @@ export function registerPublicRoutes(
   app.post(
     prefix + "/printed-orders/verify",
     { config: { rateLimit: { max: 30, timeWindow: "15 minutes" } } },
-    async (req) => {
-      const { reference, token, orderAccessToken } =
-        printedOrderVerifySchema.parse(req.body);
-      const headerToken =
-        (req.headers["x-order-token"] as string | undefined) ||
-        (req.headers["x-order-access-token"] as string | undefined) ||
-        null;
-      const result = await verifyPrintedOrderPayment(
-        store,
-        reference,
-        paymentProvider,
-        {
-          user: req.user,
-          token: orderAccessToken || token || headerToken,
-          isWebhook: false,
-        },
+    async () => {
+      throw new HttpError(
+        410,
+        "Online gateway verification is no longer used. Printed book orders are paid exclusively by direct bank transfer and verified by an administrator.",
       );
-      if (emailService.configured) {
-        await processEmailQueueBatch(store, emailService, {
-          batchSize: 5,
-          defaultAppBaseUrl: appOrigin,
-        }).catch(() => undefined);
-      }
-      return result;
     },
   );
 
@@ -554,79 +523,6 @@ export function registerPublicRoutes(
       }
       const parsed = emailWebhookEventSchema.parse(req.body || {});
       return processEmailWebhookEvent(store, parsed);
-    },
-  );
-
-  app.post(
-    prefix + "/webhooks/paystack",
-    { config: { rateLimit: { max: 60, timeWindow: "1 minute" } } },
-    async (req) => {
-      const signature = String(req.headers["x-paystack-signature"] || "");
-      const rawBody =
-        (req as { rawBody?: string }).rawBody ||
-        JSON.stringify(req.body || {});
-      if (!paymentProvider.verifyWebhookSignature(rawBody, signature)) {
-        throw new HttpError(401, "Invalid Paystack webhook signature.");
-      }
-
-      const payload = (req.body || {}) as {
-        event?: string;
-        data?: { reference?: string };
-      };
-      const reference = String(payload.data?.reference || "").trim();
-      if (payload.event !== "charge.success" || !reference) {
-        return { received: true, processed: false };
-      }
-
-      const digitalPurchase = db
-        .select()
-        .from(s.digitalPurchases)
-        .where(eq(s.digitalPurchases.reference, reference))
-        .get();
-      if (digitalPurchase) {
-        await verifyAndActivateDigitalPurchase(
-          store,
-          reference,
-          paymentProvider,
-        );
-        if (emailService.configured) {
-          await processEmailQueueBatch(store, emailService, {
-            batchSize: 5,
-            defaultAppBaseUrl: appOrigin,
-          }).catch(() => undefined);
-        }
-        return { received: true, processed: true, kind: "digital_edition" };
-      }
-
-      const printedOrder = db
-        .select()
-        .from(s.printedOrders)
-        .where(eq(s.printedOrders.paymentReference, reference))
-        .get();
-      if (printedOrder) {
-        await verifyPrintedOrderPayment(store, reference, paymentProvider, {
-          isWebhook: true,
-        });
-        if (emailService.configured) {
-          await processEmailQueueBatch(store, emailService, {
-            batchSize: 5,
-            defaultAppBaseUrl: appOrigin,
-          }).catch(() => undefined);
-        }
-        return { received: true, processed: true, kind: "printed_order" };
-      }
-
-      const subscriptionPayment = db
-        .select()
-        .from(s.payments)
-        .where(eq(s.payments.reference, reference))
-        .get();
-      if (subscriptionPayment) {
-        await verifyAndActivatePayment(store, reference, paymentProvider);
-        return { received: true, processed: true, kind: "subscription" };
-      }
-
-      return { received: true, processed: false };
     },
   );
 }

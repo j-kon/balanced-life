@@ -1,11 +1,10 @@
-import { useEffect, useState } from "react";
-import { Link, useLocation, useNavigate } from "react-router-dom";
+import { Link } from "react-router-dom";
 import { ArrowRight, CheckCircle2, CreditCard, ShoppingBag } from "lucide-react";
 import { useApp } from "../../context/AppContext";
 import { useData } from "../../hooks/useData";
 import { Empty, ErrorBox, Loading } from "../../components/Common";
 import { BankTransferPanel } from "../../components/BankTransferCheckout";
-import { api, money } from "../../api";
+import { money } from "../../api";
 import type {
   SubscriptionDetails,
   PaymentRecord,
@@ -15,9 +14,7 @@ import type {
 } from "../../types";
 
 export function SubscriptionPage() {
-  const { config, toast } = useApp();
-  const location = useLocation();
-  const navigate = useNavigate();
+  const { config } = useApp();
   const digital = useData<{
     active: boolean;
     entitlement: DigitalEntitlementRecord | null;
@@ -28,30 +25,7 @@ export function SubscriptionPage() {
     payments: PaymentRecord[];
     printedOrders?: PrintedOrderRecord[];
   }>("/me/subscription");
-  const [verificationError, setVerificationError] = useState("");
-  const reference = new URLSearchParams(location.search).get("reference");
-
-  useEffect(() => {
-    if (!reference) return;
-    let live = true;
-    const verifyEndpoint = reference.startsWith("BLD_DIG_")
-      ? "/digital-purchases/verify"
-      : "/subscriptions/verify";
-    api(verifyEndpoint, { reference })
-      .then(() => {
-        if (live) {
-          toast("Your earlier payment has been verified.");
-          navigate("/subscription", { replace: true });
-          window.location.reload();
-        }
-      })
-      .catch((e) => {
-        if (live) setVerificationError(e.message);
-      });
-    return () => {
-      live = false;
-    };
-  }, [reference]);
+  const verificationError = "";
 
   const active = digital.data?.active || legacy.data?.subscription?.active;
   const ent = digital.data?.entitlement;
@@ -264,8 +238,8 @@ export function SubscriptionPage() {
                       </td>
                       <td className="reference">{p.reference}</td>
                       <td>
-                        {p.paymentMethod === "paystack"
-                          ? "Paystack"
+                        {p.paymentMethod === "complimentary"
+                          ? "Complimentary"
                           : "Bank Transfer"}
                       </td>
                       <td>{money(p.amountKobo)}</td>

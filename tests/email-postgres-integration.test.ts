@@ -56,13 +56,6 @@ if (!PG_URL) {
       workerSecret: "pg-integration-worker-secret",
       opsMonitorSecret: "pg-integration-ops-secret",
       cloudflareProxySecret: "",
-      paystack: {
-        configured: false,
-        mode: "unconfigured",
-        secretKey: "",
-        publicKey: null,
-        webhookSecret: "",
-      },
       email: {
         enabled: true,
         configured: true,

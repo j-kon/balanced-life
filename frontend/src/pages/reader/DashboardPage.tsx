@@ -296,24 +296,14 @@ export function DashboardPage() {
     reload();
   }
 
-  async function checkPendingPayment(reference: string, method: string) {
-    if (method !== "paystack") {
+  async function checkPendingPayment() {
+    setVerifyBusy(true);
+    try {
       await refresh();
       reload();
       toast(
         "Bank transfers remain pending until an administrator confirms settled funds.",
       );
-      return;
-    }
-    setVerifyBusy(true);
-    try {
-      await api("/digital-purchases/verify", { reference });
-      await refresh();
-      reload();
-      toast("Payment verified! Your 2027 online access has been updated.");
-    } catch (e) {
-      toast((e as Error).message);
-      reload();
     } finally {
       setVerifyBusy(false);
     }
@@ -780,12 +770,7 @@ export function DashboardPage() {
                   <Clock size={22} />
                   <div>
                     <strong className="notice-heading">
-                      Payment Not Yet Verified (
-                      {data.access.pendingPurchase?.paymentMethod ===
-                      "bank_transfer"
-                        ? "Manual Bank Transfer"
-                        : "Paystack Checkout"}
-                      )
+                      Payment Not Yet Verified (Direct Bank Transfer)
                     </strong>
                     <p>
                       Reference:{" "}
@@ -794,8 +779,8 @@ export function DashboardPage() {
                       <strong>
                         {money(data.access.pendingPurchase?.amountKobo || priceKobo)}
                       </strong>
-                      . Online access does not unlock until payment verification
-                      is confirmed by Paystack or an administrator.
+                      . Online access does not unlock until an administrator
+                      verifies your settled bank transfer.
                     </p>
                     <div className="actions" style={{ marginTop: "10px" }}>
                       {data.access.pendingPurchase && (
@@ -803,12 +788,7 @@ export function DashboardPage() {
                           type="button"
                           className="button small"
                           disabled={verifyBusy}
-                          onClick={() =>
-                            checkPendingPayment(
-                              data.access.pendingPurchase!.reference,
-                              data.access.pendingPurchase!.paymentMethod,
-                            )
-                          }
+                          onClick={() => checkPendingPayment()}
                         >
                           <RefreshCw size={14} />{" "}
                           {verifyBusy

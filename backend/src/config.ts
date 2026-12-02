@@ -21,10 +21,6 @@ export const getEnvConfig = () => {
     1,
     Number(process.env.ADMIN_SESSION_MAX_HOURS) || 8,
   );
-  const paystackSecretKey = process.env.PAYSTACK_SECRET_KEY?.trim() || "";
-  const paystackPublicKey = process.env.PAYSTACK_PUBLIC_KEY?.trim() || "";
-  const paystackWebhookSecret =
-    process.env.PAYSTACK_WEBHOOK_SECRET?.trim() || "";
   const emailWebhookUrl =
     (
       process.env.EMAIL_WEBHOOK_URL || process.env.PASSWORD_RESET_WEBHOOK_URL
@@ -124,12 +120,6 @@ export const getEnvConfig = () => {
     adminMfaEncryptionKey,
     adminSessionIdleMinutes,
     adminSessionMaxHours,
-    paystack: {
-      configured: Boolean(paystackSecretKey),
-      secretKey: paystackSecretKey,
-      publicKey: paystackPublicKey || null,
-      webhookSecret: paystackWebhookSecret || null,
-    },
     email: {
       configured: emailConfigured,
       provider: emailProvider,

@@ -70,8 +70,8 @@ export const defaultConfig: AppConfig = {
   },
   payments: {
     configured: false,
-    provider: "paystack",
-    mode: "unconfigured",
+    provider: "bank_transfer",
+    mode: "disabled",
     publicKey: null,
   },
   email: {

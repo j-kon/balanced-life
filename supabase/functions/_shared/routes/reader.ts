@@ -6,11 +6,6 @@ import { computeReadingStreakDays, getReaderAccessSummary } from "../access.ts";
 import { getAppSettings } from "../settings.ts";
 import { newToken } from "../crypto.ts";
 import {
-  initializePaystackTransaction,
-  settleDigitalPurchaseTransactionally,
-  verifyPaystackTransaction,
-} from "../payments.ts";
-import {
   createNotificationEvent,
   deriveDeviceLabel,
   dispatchPendingPushNotifications,
@@ -44,7 +39,7 @@ function formatPrintedOrder(row: Record<string, unknown>) {
     deliveryFeeKobo: row.delivery_fee_kobo !== null && row.delivery_fee_kobo !== undefined ? Number(row.delivery_fee_kobo) : null,
     deliveryFeeStatus: String(row.delivery_fee_status || "pending_quote"),
     finalTotalKobo: row.final_total_kobo !== null && row.final_total_kobo !== undefined ? Number(row.final_total_kobo) : null,
-    paymentMethod: String(row.payment_method || "paystack"),
+    paymentMethod: String(row.payment_method || "bank_transfer"),
     paymentStatus: String(row.payment_status || "unpaid"),
     paymentReference: String(row.payment_reference || ""),
     fulfillmentStatus: String(row.fulfillment_status || "pending"),
@@ -509,7 +504,7 @@ export function registerReaderRoutes(router: EdgeRouter, sql: SqlClient) {
       amountKobo: Number(p.amount_kobo || 0),
       currency: String(p.currency || "NGN"),
       reference: String(p.reference || ""),
-      provider: "paystack" as const,
+      provider: String(p.provider || "bank_transfer"),
       status: String(p.status || "pending"),
       renewalMode: String(p.renewal_mode || "manual"),
       verifiedAt: p.verified_at ? String(p.verified_at) : null,
@@ -545,54 +540,21 @@ export function registerReaderRoutes(router: EdgeRouter, sql: SqlClient) {
     return { subscription: updated || null };
   });
 
-  // Canonical digital-purchases routes (matching original Fastify paths)
-  router.post("/api/v1/digital-purchases/checkout", async (ctx) => {
-    const user = requireUser(ctx);
-    const data = z.object({
-      paymentMethod: z.enum(["paystack", "bank_transfer"]).default("paystack"),
-      currency: z.enum(["NGN", "USD", "GBP"]).default("NGN"),
-      transferReference: z.string().trim().max(120).default(""),
-      payerNote: z.string().trim().max(1000).default(""),
-    }).parse(ctx.body || {});
-    const settings = await getAppSettings(sql);
-    const nowIso = new Date().toISOString();
-    const reference = `BLD_${user.id}_${newToken(6)}`;
-
-    if (data.paymentMethod === "bank_transfer") {
-      throw new HttpError(
-        410,
-        "Legacy bank transfer checkout has been retired. Use POST /api/v1/bank-transfers/initiate for verified direct bank transfers.",
-      );
-    }
-
-    const init = await initializePaystackTransaction(ctx.config, {
-      email: user.email,
-      amountKobo: settings.digitalEditionPriceKobo,
-      reference,
-      callbackUrl: `${ctx.config.appOrigin}/online-access?reference=${encodeURIComponent(reference)}`,
-      metadata: { kind: "digital_2027", userId: user.id },
-    });
-
-    const [purchase] = await sql`
-      INSERT INTO public.digital_purchases (
-        user_id, product_code, product_name, amount_kobo, currency,
-        payment_method, reference, authorization_url, status,
-        duration_months, is_renewal, created_at, updated_at
-      ) VALUES (
-        ${user.id}, 'digital_2027', 'The Balanced Life Devotional — 2027 Digital Edition',
-        ${settings.digitalEditionPriceKobo}, 'NGN',
-        'paystack', ${init.reference}, ${init.authorizationUrl}, 'pending',
-        ${settings.digitalAccessDurationMonths}, false, ${nowIso}, ${nowIso}
-      )
-      RETURNING *
-    `;
-    return { purchase, reference: init.reference, authorizationUrl: init.authorizationUrl };
+  // Retired legacy digital checkout routes — Direct Bank Transfer (/api/v1/bank-transfers/initiate) is exclusive
+  router.post("/api/v1/digital-purchases/checkout", (ctx) => {
+    requireUser(ctx);
+    throw new HttpError(
+      410,
+      "Direct bank transfer is the exclusive payment method. Use POST /api/v1/bank-transfers/initiate.",
+    );
   });
 
-  router.post("/api/v1/digital-purchases/verify", async (ctx) => {
+  router.post("/api/v1/digital-purchases/verify", (ctx) => {
     requireUser(ctx);
-    const { reference } = z.object({ reference: z.string().trim().min(6).max(120) }).parse(ctx.body);
-    return await settleDigitalPurchaseTransactionally(sql, reference, await verifyPaystackTransaction(ctx.config, reference));
+    throw new HttpError(
+      410,
+      "Online gateway verification has been removed. Bank transfer payments are verified through the Direct Bank Transfer Verification Ledger.",
+    );
   });
 
   router.post("/api/v1/digital-purchases/:id/transfer-proof", async (ctx) => {
@@ -605,12 +567,16 @@ export function registerReaderRoutes(router: EdgeRouter, sql: SqlClient) {
 
   router.get("/api/v1/me/digital-edition", async (ctx) => {
     const user = requireUser(ctx);
-    const [access, purchases, entitlements, settings] = await Promise.all([
+    const [access, purchases, entitlements, settings, enabledAccounts] = await Promise.all([
       getReaderAccessSummary(sql, user.id),
       sql`SELECT * FROM public.digital_purchases WHERE user_id = ${user.id} ORDER BY id DESC LIMIT 10`,
       sql`SELECT * FROM public.digital_entitlements WHERE user_id = ${user.id} ORDER BY id DESC LIMIT 1`,
       getAppSettings(sql),
+      sql`SELECT COUNT(*)::int AS enabled_count FROM public.bank_accounts WHERE enabled = true AND currency = 'NGN'`,
     ]);
+    const bankTransferAvailable = Boolean(
+      settings.bankTransferEnabled && Number(enabledAccounts[0]?.enabled_count || 0) > 0,
+    );
     const latestEnt = entitlements[0] ?? null;
     const nowMs = Date.now();
     const expiresMs = latestEnt?.expires_at ? Date.parse(String(latestEnt.expires_at)) : NaN;
@@ -624,7 +590,7 @@ export function registerReaderRoutes(router: EdgeRouter, sql: SqlClient) {
           editionYear: Number(latestEnt.edition_year || 2027),
           accessScope: String(latestEnt.access_scope || settings.digitalEditionScope || "edition_2027"),
           status: String(latestEnt.status || "active"),
-          source: String(latestEnt.source || "paystack"),
+          source: String(latestEnt.source || "bank_transfer"),
           startsAt: latestEnt.starts_at ? String(latestEnt.starts_at) : null,
           expiresAt: latestEnt.expires_at ? String(latestEnt.expires_at) : null,
           grantedAt: String(latestEnt.granted_at || latestEnt.created_at),
@@ -647,12 +613,12 @@ export function registerReaderRoutes(router: EdgeRouter, sql: SqlClient) {
         note: settings.digitalEditionNote || "",
       },
       paymentProvider: {
-        name: "paystack",
-        configured: ctx.config.paystack.configured,
-        publicKey: ctx.config.paystack.publicKey,
+        name: "bank_transfer",
+        configured: bankTransferAvailable,
+        publicKey: null,
       },
       bankTransfer: {
-        enabled: Boolean(settings.bankTransferEnabled),
+        enabled: bankTransferAvailable,
         instructions: settings.bankTransferInstructions || "",
         accounts: settings.bankAccounts || [],
       },
@@ -663,56 +629,20 @@ export function registerReaderRoutes(router: EdgeRouter, sql: SqlClient) {
     };
   });
 
-  router.post("/api/v1/me/digital-edition/purchase", async (ctx) => {
-    const user = requireUser(ctx);
-    const data = z
-      .object({
-        paymentMethod: z.enum(["paystack", "bank_transfer"]).default("paystack"),
-        currency: z.enum(["NGN", "USD", "GBP"]).default("NGN"),
-        transferReference: z.string().trim().max(120).default(""),
-        payerNote: z.string().trim().max(1000).default(""),
-      })
-      .parse(ctx.body);
-    const settings = await getAppSettings(sql);
-    const nowIso = new Date().toISOString();
-    const reference = `BLD_${user.id}_${newToken(6)}`;
-
-    if (data.paymentMethod === "bank_transfer") {
-      throw new HttpError(
-        410,
-        "Legacy bank transfer checkout has been retired. Use POST /api/v1/bank-transfers/initiate for verified direct bank transfers.",
-      );
-    }
-
-    const init = await initializePaystackTransaction(ctx.config, {
-      email: user.email,
-      amountKobo: settings.digitalEditionPriceKobo,
-      reference,
-      callbackUrl: `${ctx.config.appOrigin}/online-access?reference=${encodeURIComponent(reference)}`,
-      metadata: { kind: "digital_2027", userId: user.id },
-    });
-
-    const [purchase] = await sql`
-      INSERT INTO public.digital_purchases (
-        user_id, product_code, product_name, amount_kobo, currency,
-        payment_method, reference, authorization_url, status,
-        duration_months, is_renewal, created_at, updated_at
-      ) VALUES (
-        ${user.id}, 'digital_2027', 'The Balanced Life Devotional — 2027 Digital Edition',
-        ${settings.digitalEditionPriceKobo}, 'NGN',
-        'paystack', ${init.reference}, ${init.authorizationUrl}, 'pending',
-        ${settings.digitalAccessDurationMonths}, false, ${nowIso}, ${nowIso}
-      )
-      RETURNING *
-    `;
-    return { purchase, reference: init.reference, authorizationUrl: init.authorizationUrl };
+  router.post("/api/v1/me/digital-edition/purchase", (ctx) => {
+    requireUser(ctx);
+    throw new HttpError(
+      410,
+      "Direct bank transfer is the exclusive payment method. Use POST /api/v1/bank-transfers/initiate.",
+    );
   });
 
-  router.post("/api/v1/me/digital-edition/verify", async (ctx) => {
+  router.post("/api/v1/me/digital-edition/verify", (ctx) => {
     requireUser(ctx);
-    const { reference } = z.object({ reference: z.string().trim().min(6).max(120) }).parse(ctx.body);
-    const verification = await verifyPaystackTransaction(ctx.config, reference);
-    return await settleDigitalPurchaseTransactionally(sql, reference, verification);
+    throw new HttpError(
+      410,
+      "Online gateway verification has been removed. Bank transfer payments are verified through the Direct Bank Transfer Verification Ledger.",
+    );
   });
 
   router.get("/api/v1/me/notifications", async (ctx) => {

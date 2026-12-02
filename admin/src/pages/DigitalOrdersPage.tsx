@@ -382,11 +382,9 @@ export function DigitalOrdersPage({
                       : "Complimentary"}
                   </td>
                   <td>
-                    {dp.paymentMethod === "paystack"
-                      ? "Paystack"
-                      : dp.paymentMethod === "complimentary"
-                        ? "Complimentary"
-                        : `Bank Transfer (${dp.currency})`}
+                    {dp.paymentMethod === "complimentary"
+                      ? "Complimentary"
+                      : `Bank Transfer (${dp.currency})`}
                   </td>
                   <td>
                     <span className="pill">{dp.status}</span>
@@ -450,8 +448,8 @@ export function DigitalOrdersPage({
         </div>
       ) : (
         <Empty title="No Online Access records match this filter">
-          Verified Paystack purchases, bank-transfer orders, and complimentary
-          entitlements will appear here.
+          Verified direct bank-transfer orders and complimentary entitlements
+          will appear here.
         </Empty>
       )}
 

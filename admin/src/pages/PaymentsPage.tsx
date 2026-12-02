@@ -64,7 +64,7 @@ export function PaymentsPage({
     reference: dp.reference,
     transferReference: dp.transferReference || "",
     paymentMethod:
-      dp.paymentMethod === "paystack" ? "Paystack" : "Bank Transfer",
+      dp.paymentMethod === "complimentary" ? "Complimentary" : "Bank Transfer",
     amountKobo: dp.amountKobo,
     currency: dp.currency,
     status:
@@ -90,11 +90,9 @@ export function PaymentsPage({
     reference: po.paymentReference || po.orderNumber,
     transferReference: po.transferReference || "",
     paymentMethod:
-      po.paymentMethod === "paystack"
-        ? "Paystack"
-        : po.paymentMethod === "bank_transfer"
-          ? "Bank Transfer"
-          : "Unselected",
+      po.paymentMethod === "bank_transfer"
+        ? "Bank Transfer"
+        : "Unselected",
     amountKobo: po.finalTotalKobo ?? po.subtotalKobo,
     currency: po.currency,
     status:
@@ -119,7 +117,8 @@ export function PaymentsPage({
     email: p.email || "",
     reference: p.reference,
     transferReference: "",
-    paymentMethod: "Paystack",
+    paymentMethod:
+      p.provider === "complimentary" ? "Complimentary" : "Bank Transfer",
     amountKobo: p.amountKobo,
     currency: p.currency,
     status:
@@ -177,16 +176,16 @@ export function PaymentsPage({
         <div>
           <h2>Payments &amp; Financial Administration</h2>
           <p className="muted" style={{ margin: 0 }}>
-            Verified revenue includes only settled Paystack transactions and
-            administrator-verified bank transfers. Pending, failed, or refunded
-            transactions are never counted as revenue.
+            Verified revenue includes only administrator-verified direct bank
+            transfers. Pending, failed, or refunded transactions are never
+            counted as revenue.
           </p>
         </div>
         <span className="pill">
-          Paystack:{" "}
+          Direct Bank Transfer:{" "}
           {data.paymentsConfig.configured
-            ? "Configured"
-            : "Not configured (safe mode)"}
+            ? "Enabled"
+            : "Disabled (safe mode)"}
         </span>
       </div>
 

@@ -10,7 +10,6 @@ const FORWARDED_REQUEST_HEADERS = [
   "user-agent",
   "x-requested-with",
   "x-request-id",
-  "x-paystack-signature",
   "x-email-webhook-secret",
 ];
 

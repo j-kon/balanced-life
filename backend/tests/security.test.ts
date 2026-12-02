@@ -16,7 +16,7 @@ test("password derivation is salted and rejects a wrong password", async () => {
   assert.equal(await verifyPassword("wrong", a), false);
 });
 
-test("expired memberships and sessions are denied; unconfigured Paystack safely blocks checkout without fabricating payments", async () => {
+test("expired memberships and sessions are denied; disabled bank transfer safely blocks checkout without fabricating payments", async () => {
   const folder = mkdtempSync(join(tmpdir(), "balanced-security-"));
   const databasePath = join(folder, "test.sqlite");
   const app = await buildApp({ databasePath });
@@ -56,7 +56,7 @@ test("expired memberships and sessions are denied; unconfigured Paystack safely 
       403,
     );
 
-    // Retired recurring checkout returns 410; unconfigured Paystack on digital purchase returns 503 and records 0 purchases
+    // Retired recurring checkout returns 410; disabled bank transfer on digital purchase returns 503 and records 0 purchases
     assert.equal(
       (
         await app.inject({
@@ -78,7 +78,7 @@ test("expired memberships and sessions are denied; unconfigured Paystack safely 
           url: "/api/v1/digital-purchases/checkout",
           headers,
           payload: {
-            paymentMethod: "paystack",
+            paymentMethod: "bank_transfer",
           },
         })
       ).statusCode,

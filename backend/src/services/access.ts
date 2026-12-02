@@ -35,7 +35,7 @@ export type ReaderAudienceSegment =
 export type PendingPurchaseSummary = {
   id: number;
   reference: string;
-  paymentMethod: "paystack" | "bank_transfer";
+  paymentMethod: "bank_transfer";
   status: "pending" | "verifying_transfer";
   amountKobo: number;
   currency: string;
@@ -110,10 +110,7 @@ export function getReaderAccessSummary(
     ? {
         id: rawPending.id,
         reference: rawPending.reference,
-        paymentMethod:
-          rawPending.paymentMethod === "bank_transfer"
-            ? "bank_transfer"
-            : "paystack",
+        paymentMethod: "bank_transfer",
         status:
           rawPending.status === "verifying_transfer"
             ? "verifying_transfer"

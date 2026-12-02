@@ -42,7 +42,7 @@ export function formatAdminPayment(row: Record<string, unknown>) {
     amountKobo: Number(row.amount_kobo || 0),
     currency: String(row.currency || "NGN"),
     reference: String(row.reference || ""),
-    provider: "paystack" as const,
+    provider: String(row.provider || "bank_transfer"),
     status: String(row.status || "pending"),
     renewalMode: String(row.renewal_mode || "manual"),
     verifiedAt: row.verified_at ? String(row.verified_at) : null,
@@ -60,7 +60,7 @@ export function formatAdminDigitalPurchase(row: Record<string, unknown>) {
     productName: String(row.product_name || "The Balanced Life Devotional — 2027 Digital Edition"),
     amountKobo: Number(row.amount_kobo || 0),
     currency: String(row.currency || "NGN"),
-    paymentMethod: String(row.payment_method || "paystack"),
+    paymentMethod: String(row.payment_method || "bank_transfer"),
     reference: String(row.reference || ""),
     authorizationUrl: row.authorization_url ? String(row.authorization_url) : null,
     status: String(row.status || "pending"),
@@ -102,7 +102,7 @@ export function formatAdminPrintedOrder(row: Record<string, unknown>) {
       row.final_total_kobo !== null && row.final_total_kobo !== undefined
         ? Number(row.final_total_kobo)
         : null,
-    paymentMethod: String(row.payment_method || "paystack"),
+    paymentMethod: String(row.payment_method || "bank_transfer"),
     paymentStatus: String(row.payment_status || "pending"),
     paymentReference: String(row.payment_reference || ""),
     fulfillmentStatus: String(row.fulfillment_status || "new"),

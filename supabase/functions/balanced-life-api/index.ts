@@ -106,7 +106,6 @@ Deno.serve(async (req: Request): Promise<Response> => {
     }
 
     const isExternalWebhook =
-      pathname.startsWith("/api/v1/webhooks/paystack") ||
       pathname.startsWith("/api/v1/webhooks/email");
     const isHealthCheck =
       pathname === "/api/v1/health" ||

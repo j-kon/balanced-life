@@ -14,10 +14,6 @@ import {
   tokenHash,
 } from "./auth.js";
 import { HttpError, handleError } from "./errors.js";
-import {
-  PaystackPaymentProvider,
-  type PaymentProvider,
-} from "./services/payments.js";
 import { createEmailService, type EmailService } from "./services/email.js";
 import { runEmailWorkerCycle } from "./services/emailQueue.js";
 import {
@@ -35,7 +31,6 @@ import { assertMfaConfiguration } from "./services/mfa.js";
 export type BuildAppOptions = {
   databasePath?: string;
   environment?: string;
-  paymentProvider?: PaymentProvider;
   emailService?: EmailService;
   pushProvider?: WebPushProvider;
 };
@@ -56,14 +51,6 @@ export async function buildApp(options: BuildAppOptions = {}) {
 
   const store = openDatabase(options.databasePath);
   const { db, sqlite } = store;
-
-  const paymentProvider =
-    options.paymentProvider ||
-    new PaystackPaymentProvider({
-      secretKey: env.paystack.secretKey,
-      publicKey: env.paystack.publicKey,
-      webhookSecret: env.paystack.webhookSecret,
-    });
 
   const emailService = options.emailService || createEmailService(env.email);
 
@@ -139,7 +126,6 @@ export async function buildApp(options: BuildAppOptions = {}) {
     reply.header("Cache-Control", "no-store");
     const pathname = req.url.split("?")[0] || "";
     const isExternalWebhook =
-      pathname.startsWith("/api/v1/webhooks/paystack") ||
       pathname.startsWith("/api/v1/webhooks/email");
     const isAdminRoute =
       pathname === "/api/v1/admin" || pathname.startsWith("/api/v1/admin/");
@@ -225,7 +211,6 @@ export async function buildApp(options: BuildAppOptions = {}) {
     app,
     prefix,
     store,
-    paymentProvider,
     emailService,
     pushProvider,
     env.appOrigin,
@@ -238,7 +223,6 @@ export async function buildApp(options: BuildAppOptions = {}) {
     app,
     prefix,
     store,
-    paymentProvider,
     env.appOrigin,
     pushProvider,
     emailService,
@@ -250,7 +234,7 @@ export async function buildApp(options: BuildAppOptions = {}) {
     adminSessionIdleMinutes: env.adminSessionIdleMinutes,
     adminSessionMaxHours: env.adminSessionMaxHours,
   });
-  registerAdminRoutes(app, prefix, store, paymentProvider, pushProvider, {
+  registerAdminRoutes(app, prefix, store, pushProvider, {
     emailService,
     appOrigin: env.appOrigin,
   });

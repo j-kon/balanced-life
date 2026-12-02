@@ -10,13 +10,6 @@ import {
   verifyResendWebhookRequest,
   verifyUnsubscribeToken,
 } from "../email.ts";
-import {
-  initializePaystackTransaction,
-  settleDigitalPurchaseTransactionally,
-  settlePrintedOrderTransactionally,
-  verifyPaystackTransaction,
-  verifyPaystackWebhookSignature,
-} from "../payments.ts";
 
 const inquirySchema = z.object({
   name: z.string().trim().min(2).max(100),
@@ -87,7 +80,7 @@ export function registerPublicRoutes(router: EdgeRouter, sql: SqlClient) {
   router.get("/api/v1/ready", readinessHandler);
 
   router.get("/api/v1/config", async (ctx) => {
-    const [settings, themes, counts] = await Promise.all([
+    const [settings, themes, counts, enabledAccounts] = await Promise.all([
       getAppSettings(sql),
       sql`SELECT month, title, description FROM public.monthly_themes ORDER BY month ASC`,
       sql`
@@ -96,8 +89,16 @@ export function registerPublicRoutes(router: EdgeRouter, sql: SqlClient) {
           COUNT(*) FILTER (WHERE published = true)::int AS published_count
         FROM public.devotionals
       `,
+      sql`
+        SELECT COUNT(*)::int AS enabled_count
+        FROM public.bank_accounts
+        WHERE enabled = true AND currency = 'NGN'
+      `,
     ]);
     const currentDate = new Date().toISOString().slice(0, 10);
+    const paymentsAvailable = Boolean(
+      settings.bankTransferEnabled && Number(enabledAccounts[0]?.enabled_count || 0) > 0,
+    );
     return {
       currentDate,
       isUpcomingYear: currentDate < "2027-01-01",
@@ -108,10 +109,10 @@ export function registerPublicRoutes(router: EdgeRouter, sql: SqlClient) {
       themes,
       settings,
       payments: {
-        configured: ctx.config.paystack.configured,
-        mode: ctx.config.paystack.mode,
-        provider: "paystack",
-        publicKey: ctx.config.paystack.publicKey,
+        configured: paymentsAvailable,
+        mode: paymentsAvailable ? "live" : "disabled",
+        provider: "bank_transfer",
+        publicKey: null,
       },
       email: {
         configured: ctx.config.email.configured,
@@ -488,52 +489,18 @@ export function registerPublicRoutes(router: EdgeRouter, sql: SqlClient) {
     return { order: updated };
   });
 
-  router.post("/api/v1/printed-orders/:id/pay", async (ctx) => {
-    const orderId = z.coerce.number().int().positive().parse(ctx.params.id);
-    const body = z.object({
-      paymentMethod: z.enum(["paystack", "bank_transfer"]).default("paystack"),
-      transferReference: z.string().trim().max(120).optional(),
-      payerNote: z.string().trim().max(1000).optional(),
-      token: z.string().trim().max(200).optional(),
-      orderAccessToken: z.string().trim().max(200).optional(),
-    }).parse(ctx.body || {});
-    const token = String(body.token || body.orderAccessToken || "").trim();
-    const [order] = await sql`SELECT * FROM public.printed_orders WHERE id = ${orderId} LIMIT 1`;
-    if (!order) throw new HttpError(404, "Printed order not found.");
-    const isOwner = ctx.user && Number(order.user_id) === ctx.user.id;
-    const validToken = token
-      ? (await sql`SELECT 1 FROM public.printed_order_access_tokens WHERE token_hash = ${tokenHash(token)} AND order_id = ${orderId} AND expires_at > ${new Date().toISOString()} LIMIT 1`).length > 0
-      : false;
-    if (!isOwner && !validToken) throw new HttpError(403, "Order access verification is required.");
-    if (order.final_total_kobo === null || !["customer_approved", "not_required"].includes(String(order.delivery_quote_status))) {
-      throw new HttpError(400, "Delivery quotation must be approved before payment.");
-    }
-    const nowIso = new Date().toISOString();
-    if (body.paymentMethod === "bank_transfer") {
-      throw new HttpError(
-        410,
-        "Legacy printed-order bank transfer submission has been retired. Use POST /api/v1/bank-transfers/initiate.",
-      );
-    }
-    const reference = `BLP_${orderId}_${newToken(6)}`;
-    const init = await initializePaystackTransaction(ctx.config, {
-      email: String(order.email),
-      amountKobo: Number(order.final_total_kobo),
-      reference,
-      callbackUrl: `${ctx.config.appOrigin}/order-printed?order=${encodeURIComponent(String(order.order_number))}&reference=${encodeURIComponent(reference)}`,
-      metadata: { kind: "printed_order", orderId, orderNumber: String(order.order_number) },
-    });
-    await sql`
-      UPDATE public.printed_orders
-      SET payment_method = 'paystack', payment_reference = ${init.reference}, authorization_url = ${init.authorizationUrl}, updated_at = ${nowIso}
-      WHERE id = ${orderId}
-    `;
-    return init;
+  router.post("/api/v1/printed-orders/:id/pay", () => {
+    throw new HttpError(
+      410,
+      "Direct bank transfer is the exclusive payment method. Use POST /api/v1/bank-transfers/initiate.",
+    );
   });
 
-  router.post("/api/v1/printed-orders/verify", async (ctx) => {
-    const { reference } = z.object({ reference: z.string().trim().min(6).max(120) }).parse(ctx.body);
-    return await settlePrintedOrderTransactionally(sql, reference, await verifyPaystackTransaction(ctx.config, reference));
+  router.post("/api/v1/printed-orders/verify", () => {
+    throw new HttpError(
+      410,
+      "Online gateway verification has been removed. Bank transfer payments are verified through the Direct Bank Transfer Verification Ledger.",
+    );
   });
 
   router.get("/api/v1/email/unsubscribe", async (ctx) => {
@@ -596,95 +563,18 @@ export function registerPublicRoutes(router: EdgeRouter, sql: SqlClient) {
     return { order };
   });
 
-  router.post("/api/v1/printed-orders/:orderNumber/pay", async (ctx) => {
-    const orderNumber = ctx.params.orderNumber.trim();
-    const body = (ctx.body || {}) as Record<string, unknown>;
-    const token = String(body.token || body.orderAccessToken || "").trim();
-    const rows = await sql`
-      SELECT * FROM public.printed_orders WHERE order_number = ${orderNumber} LIMIT 1
-    `;
-    const order = rows[0];
-    if (!order) throw new HttpError(404, "Printed order not found.");
-
-    const isOwner = ctx.user && Number(order.user_id) === ctx.user.id;
-    if (!isOwner && token) {
-      const tRows = await sql`
-        SELECT 1 FROM public.printed_order_access_tokens
-        WHERE token_hash = ${tokenHash(token)} AND order_id = ${Number(order.id)}
-          AND expires_at > ${new Date().toISOString()}
-        LIMIT 1
-      `;
-      if (tRows.length === 0) throw new HttpError(403, "Order access token is invalid or expired.");
-    } else if (!isOwner) {
-      throw new HttpError(403, "Order access verification is required.");
-    }
-
-    if (order.final_total_kobo === null || order.delivery_quote_status !== "customer_approved") {
-      throw new HttpError(400, "Delivery quotation must be approved before payment.");
-    }
-
-    const reference = `BLP_${Number(order.id)}_${newToken(6)}`;
-    const init = await initializePaystackTransaction(ctx.config, {
-      email: String(order.email),
-      amountKobo: Number(order.final_total_kobo),
-      reference,
-      callbackUrl: `${ctx.config.appOrigin}/order-printed?order=${encodeURIComponent(orderNumber)}&reference=${encodeURIComponent(reference)}`,
-      metadata: { kind: "printed_order", orderId: Number(order.id), orderNumber },
-    });
-
-    await sql`
-      UPDATE public.printed_orders
-      SET payment_method = 'paystack',
-          payment_reference = ${init.reference},
-          authorization_url = ${init.authorizationUrl},
-          updated_at = ${new Date().toISOString()}
-      WHERE id = ${Number(order.id)}
-    `;
-    return init;
+  router.post("/api/v1/printed-orders/:orderNumber/pay", () => {
+    throw new HttpError(
+      410,
+      "Direct bank transfer is the exclusive payment method. Use POST /api/v1/bank-transfers/initiate.",
+    );
   });
 
-  router.post("/api/v1/printed-orders/:orderNumber/verify", async (ctx) => {
-    const body = z
-      .object({ reference: z.string().trim().min(6).max(120) })
-      .parse(ctx.body);
-    const verification = await verifyPaystackTransaction(ctx.config, body.reference);
-    return await settlePrintedOrderTransactionally(sql, body.reference, verification);
-  });
-
-  router.post("/api/v1/webhooks/paystack", async (ctx) => {
-    const signature = ctx.req.headers.get("x-paystack-signature");
-    if (!verifyPaystackWebhookSignature(ctx.config, ctx.rawBody, signature)) {
-      throw new HttpError(401, "Invalid Paystack webhook signature.");
-    }
-    const event = (ctx.body || {}) as {
-      event?: string;
-      data?: { reference?: string; amount?: number; currency?: string; id?: string | number; paid_at?: string; status?: string };
-    };
-    const reference = String(event.data?.reference || "").trim();
-    if (!reference || event.event !== "charge.success") {
-      return { processed: true, ignored: true };
-    }
-
-    const verification = {
-      reference,
-      status: "succeeded" as const,
-      amountKobo: Number(event.data?.amount) || 0,
-      currency: String(event.data?.currency || "NGN").toUpperCase(),
-      providerTransactionId: String(event.data?.id || ""),
-      paidAt: event.data?.paid_at || new Date().toISOString(),
-    };
-
-    const dig = await sql`SELECT id FROM public.digital_purchases WHERE reference = ${reference} LIMIT 1`;
-    if (dig.length > 0) {
-      const res = await settleDigitalPurchaseTransactionally(sql, reference, verification);
-      return { processed: true, kind: "digital", replayed: res.replayed };
-    }
-    const pr = await sql`SELECT id FROM public.printed_orders WHERE payment_reference = ${reference} LIMIT 1`;
-    if (pr.length > 0) {
-      const res = await settlePrintedOrderTransactionally(sql, reference, verification);
-      return { processed: true, kind: "printed", replayed: res.replayed };
-    }
-    return { processed: true, matched: false };
+  router.post("/api/v1/printed-orders/:orderNumber/verify", () => {
+    throw new HttpError(
+      410,
+      "Online gateway verification has been removed. Bank transfer payments are verified through the Direct Bank Transfer Verification Ledger.",
+    );
   });
 
   router.post("/api/v1/webhooks/email", async (ctx) => {
