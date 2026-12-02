@@ -115,7 +115,7 @@ export function AboutDevotionalPage() {
 
       <div className="actions about-access-actions">
         <Link to="/sample" className="button">
-          Read the free sample <ArrowRight size={18} />
+          Read the Jan 14 free sample <ArrowRight size={18} />
         </Link>
         <Link to="/digital-edition" className="button outline">
           Get Digital Access ({money(settings.digitalEditionPriceKobo)}){" "}

@@ -81,7 +81,7 @@ export function registerPublicRoutes(router: EdgeRouter, sql: SqlClient) {
   router.get("/api/v1/ready", readinessHandler);
 
   router.get("/api/v1/config", async (ctx) => {
-    const [settings, themes, counts, enabledAccounts] = await Promise.all([
+    const [settings, themes, counts, enabledAccounts, sampleRows] = await Promise.all([
       getAppSettings(sql),
       sql`SELECT month, title, description FROM public.monthly_themes ORDER BY month ASC`,
       sql`
@@ -95,6 +95,13 @@ export function registerPublicRoutes(router: EdgeRouter, sql: SqlClient) {
         FROM public.bank_accounts
         WHERE enabled = true AND currency = 'NGN'
       `,
+      sql`
+        SELECT id, date, title
+        FROM public.devotionals
+        WHERE sample = true AND published = true
+        ORDER BY date ASC
+        LIMIT 1
+      `,
     ]);
     const currentDate = new Date().toISOString().slice(0, 10);
     const paymentsAvailable = Boolean(
@@ -102,6 +109,7 @@ export function registerPublicRoutes(router: EdgeRouter, sql: SqlClient) {
         Number(enabledAccounts[0]?.enabled_count || 0) > 0 &&
         isBankTransferAllowedForUser(ctx.config, ctx.user),
     );
+    const sampleRow = sampleRows[0];
     return {
       currentDate,
       isUpcomingYear: currentDate < "2027-01-01",
@@ -109,6 +117,13 @@ export function registerPublicRoutes(router: EdgeRouter, sql: SqlClient) {
       authorPortrait: "/brand/author-profile.png",
       publishedCount: Number(counts[0]?.published_count || 0),
       totalEntriesCount: Number(counts[0]?.total_entries || 0),
+      sampleDevotional: sampleRow
+        ? {
+            id: Number(sampleRow.id),
+            date: String(sampleRow.date),
+            title: String(sampleRow.title),
+          }
+        : null,
       themes,
       settings,
       payments: {

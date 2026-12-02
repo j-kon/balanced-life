@@ -175,6 +175,14 @@ function ensureSeededE2EDevotionals(sqlite: Database.Database, now: string) {
     {
       date: "2027-01-01",
       title: "THANK GOD, WE MADE IT.",
+      sample: 0,
+      published: 1,
+      reviewStatus: "approved",
+      reviewedAt: now,
+    },
+    {
+      date: "2027-01-14",
+      title: "GROWTH REQUIRES COURAGE.",
       sample: 1,
       published: 1,
       reviewStatus: "approved",
@@ -498,13 +506,18 @@ test.describe("End-to-End Production Workflows", () => {
       }),
     ).toHaveCount(0);
 
-    // Check library shows Jan 1 free sample and locked Jan 2 entry
+    // Check /sample opens January 14 free sample publicly, while January 1 & January 2 are premium-locked
+    await page.goto("/sample");
+    await expect(
+      page.getByRole("heading", { name: /GROWTH REQUIRES COURAGE\./i }),
+    ).toBeVisible();
+
     await page.goto("/library");
     await expect(
       page.getByRole("heading", { name: /A year in the Word/i }),
     ).toBeVisible();
-    await expect(page.getByText(/THANK GOD, WE MADE IT\./i)).toBeVisible();
-    await page.getByRole("link", { name: /2 January 2027/i }).click();
+    await expect(page.getByText(/GROWTH REQUIRES COURAGE\./i)).toBeVisible();
+    await page.getByRole("link", { name: /1 January 2027/i }).click();
     await expect(
       page.getByRole("link", { name: /Buy 2027 Digital Copy/i }),
     ).toBeVisible();

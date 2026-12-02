@@ -132,6 +132,16 @@ export function registerPublicRoutes(
       .select({ count: sql<number>`count(*)` })
       .from(s.devotionals)
       .get()!.count;
+    const sampleRow = db
+      .select({
+        id: s.devotionals.id,
+        date: s.devotionals.date,
+        title: s.devotionals.title,
+      })
+      .from(s.devotionals)
+      .where(and(eq(s.devotionals.sample, true), eq(s.devotionals.published, true)))
+      .orderBy(asc(s.devotionals.date))
+      .get();
 
     return {
       currentDate,
@@ -146,6 +156,7 @@ export function registerPublicRoutes(
         : null,
       publishedCount,
       totalEntriesCount,
+      sampleDevotional: sampleRow || null,
       themes: db
         .select()
         .from(s.monthlyThemes)

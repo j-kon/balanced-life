@@ -116,9 +116,9 @@ npm run import:manuscript -- --write  # Import missing manuscript entries as unr
 
 ### 2. 2027 Devotional Content & Editorial Workflow
 - Covers **January 1 through December 31, 2027** (365 entries).
-- **7 entries** (`2027-01-01` through `2027-01-07`) are editorially verified and published; `2027-01-01` serves as the open sample devotional.
-- **358 entries** remain stored as `draft` until reviewed and approved by an administrator in the Admin Portal (`https://admin.cossyteens.com/devotionals`, including `2027-02-13`, which is flagged `needs_revision` with editorial notes).
-- Uses the real system clock. Before January 1, 2027, the application displays upcoming-year messaging while allowing readers to preview the January 1 sample and eligible subscribers to read published archive entries.
+- **8 entries** (`2027-01-01` through `2027-01-07`, plus `2027-01-14`) are editorially verified and published; `2027-01-14` serves as the exclusive open sample devotional while `2027-01-01` is premium-only.
+- **357 entries** remain stored as `draft` until reviewed and approved by an administrator in the Admin Portal (`https://admin.cossyteens.com/devotionals`, including `2027-02-13`, which is flagged `needs_revision` with editorial notes).
+- Uses the real system clock. Before January 1, 2027, the application displays upcoming-year messaging while allowing readers to preview the January 14 sample and eligible subscribers to read published archive entries.
 - Full devotional content (`reflection`, `thinkAbout`, `prayer`, `challenge`) is stripped on the server for locked entries.
 - The original PDF (`private/manuscript/devotional-2027.pdf`) is never copied to public assets or exposed over HTTP.
 

@@ -260,7 +260,7 @@ export function UpcomingYearNotice() {
         </strong>
         <p>
           You are exploring the 2027 edition ahead of the new year. Read the
-          free January 1 sample or unlock {months} calendar months of 2027
+          free January 14 sample or unlock {months} calendar months of 2027
           online access with a one-time payment and no automatic recurring
           charge.
         </p>

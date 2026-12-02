@@ -51,16 +51,16 @@ const PUBLIC_SEO_ROUTES: Record<string, RouteSeoMeta> = {
     ogType: "website",
   },
   "/library": {
-    title: `Devotional Library & Free Samples · ${SITE_NAME}`,
+    title: `Devotional Library & Free Sample · ${SITE_NAME}`,
     description:
-      "Browse published readings and free sample devotionals from the 2027 Balanced Life Devotional.",
+      "Browse published readings and the free January 14, 2027 sample devotional from The Balanced Life Devotional.",
     indexable: true,
     ogType: "website",
   },
   "/sample": {
-    title: `Read a Free Sample Devotional · ${SITE_NAME}`,
+    title: `Read the January 14 Free Sample Devotional · ${SITE_NAME}`,
     description:
-      "Experience a full sample day of Scripture, reflection, prayer, and practical challenge from The Balanced Life Devotional.",
+      "Read the free January 14, 2027 sample devotional — Scripture, reflection, prayer, and practical challenge from The Balanced Life Devotional.",
     indexable: true,
     ogType: "article",
   },

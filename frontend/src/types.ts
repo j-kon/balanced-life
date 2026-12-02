@@ -160,6 +160,11 @@ export type AppConfig = {
   authorPortrait: string | null;
   publishedCount: number;
   totalEntriesCount: number;
+  sampleDevotional?: {
+    id: number;
+    date: string;
+    title: string;
+  } | null;
   themes: MonthlyTheme[];
   settings: AppSettings;
   payments: {

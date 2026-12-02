@@ -36,7 +36,7 @@ export function HomePage() {
               Read online · ₦3,500 <ArrowRight size={18} aria-hidden="true" />
             </Link>
             <Link className="button outline" to="/sample">
-              Read free sample <ArrowUpRight size={16} aria-hidden="true" />
+              Read Jan 14 free sample <ArrowUpRight size={16} aria-hidden="true" />
             </Link>
             {!user && (
               <Link className="text-link" to="/register">
