@@ -4494,13 +4494,14 @@ main[tabindex="-1"]:focus {
 .bt-panel {
   display: grid;
   gap: 1.25rem;
+  color: var(--text-primary);
 }
 .bt-notice {
   display: flex;
   align-items: flex-start;
   gap: 0.5rem;
   font-size: 0.92rem;
-  color: var(--muted);
+  color: var(--text-muted);
   margin: 0.35rem 0 0;
 }
 .bt-disabled-note,
@@ -4511,15 +4512,18 @@ main[tabindex="-1"]:focus {
   padding: 1rem 1.15rem;
   border-radius: 12px;
   border: 1px solid var(--border);
-  background: var(--surface-soft, rgba(87, 0, 8, 0.04));
+  background: var(--bg-surface-alt);
+  color: var(--text-primary);
 }
 .bt-alert.warning {
-  border-color: #d5a52b;
-  background: rgba(213, 165, 43, 0.1);
+  border-color: var(--notice-border);
+  background: var(--notice-bg);
+  color: var(--notice-text);
 }
 .bt-alert.error {
-  border-color: #b42318;
-  background: rgba(180, 35, 24, 0.08);
+  border-color: var(--error-border);
+  background: var(--error-bg);
+  color: var(--error-text);
 }
 .bt-timeline {
   display: grid;
@@ -4536,7 +4540,7 @@ main[tabindex="-1"]:focus {
   text-align: center;
   gap: 0.35rem;
   font-size: 0.78rem;
-  color: var(--muted);
+  color: var(--text-muted);
 }
 .bt-step-dot {
   width: 28px;
@@ -4544,23 +4548,25 @@ main[tabindex="-1"]:focus {
   border-radius: 999px;
   display: grid;
   place-items: center;
-  border: 2px solid var(--border);
+  border: 2px solid var(--border-strong);
+  background: var(--bg-surface);
+  color: var(--text-muted);
   font-weight: 700;
   font-size: 0.78rem;
 }
 .bt-step.done .bt-step-dot {
-  background: #570008;
-  border-color: #570008;
-  color: #faf5ed;
+  background: var(--wine);
+  border-color: var(--wine);
+  color: var(--wine-contrast);
 }
 .bt-step.current .bt-step-dot {
-  border-color: #d5a52b;
-  color: #570008;
-  background: rgba(213, 165, 43, 0.18);
+  border-color: var(--gold);
+  color: var(--wine-ink);
+  background: var(--pill-bg);
 }
 .bt-step.done .bt-step-label,
 .bt-step.current .bt-step-label {
-  color: var(--ink);
+  color: var(--text-primary);
   font-weight: 600;
 }
 .bt-bank-card,
@@ -4569,8 +4575,9 @@ main[tabindex="-1"]:focus {
   gap: 0.75rem;
   padding: 1.15rem;
   border-radius: 14px;
-  border: 1px solid rgba(213, 165, 43, 0.45);
-  background: var(--surface-soft, #faf5ed);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface-alt);
+  color: var(--text-primary);
 }
 .bt-kv {
   display: flex;
@@ -4581,6 +4588,13 @@ main[tabindex="-1"]:focus {
   padding-bottom: 0.6rem;
   border-bottom: 1px solid var(--border);
 }
+.bt-kv > span {
+  color: var(--text-muted);
+  font-size: 0.9rem;
+}
+.bt-kv strong {
+  color: var(--text-primary);
+}
 .bt-kv:last-child {
   border-bottom: 0;
   padding-bottom: 0;
@@ -4589,6 +4603,7 @@ main[tabindex="-1"]:focus {
   display: flex;
   align-items: center;
   gap: 0.5rem;
+  flex-wrap: wrap;
 }
 .bt-form {
   display: grid;
@@ -4598,6 +4613,16 @@ main[tabindex="-1"]:focus {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
   gap: 0.85rem;
+}
+.bt-file-input {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.55rem 0.75rem;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-input);
+  color: var(--text-primary);
 }
 .bt-history-list {
   display: grid;
@@ -4611,6 +4636,8 @@ main[tabindex="-1"]:focus {
   padding: 0.85rem 1rem;
   border-radius: 10px;
   border: 1px solid var(--border);
+  background: var(--bg-surface-soft);
+  color: var(--text-primary);
 }
 .bt-receipt-head {
   display: flex;
