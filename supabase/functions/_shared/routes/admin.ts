@@ -242,11 +242,19 @@ export function registerAdminRoutes(router: EdgeRouter, sql: SqlClient) {
     const formattedCampaigns = await Promise.all(
       notifCampaigns.map((c) => formatCampaignSummary(sql, c)),
     );
+    const enabledAccountRows = await sql`
+      SELECT COUNT(*)::int AS enabled_count
+      FROM public.bank_accounts
+      WHERE enabled = true AND currency = 'NGN'
+    `;
+    const paymentsAvailable = Boolean(
+      settings.bankTransferEnabled && Number(enabledAccountRows[0]?.enabled_count || 0) > 0,
+    );
 
     return {
       settings,
       paymentsConfig: {
-        configured: Boolean(settings.bankTransferEnabled),
+        configured: paymentsAvailable,
         provider: "bank_transfer" as const,
       },
       metrics: {
@@ -845,7 +853,18 @@ export function registerAdminRoutes(router: EdgeRouter, sql: SqlClient) {
       },
       freeTierPolicy: {
         autoUpgradeDisabled: true,
-        bankTransferEnabled: Boolean((await getAppSettings(sql)).bankTransferEnabled),
+        bankTransferEnabled: Boolean(
+          (await getAppSettings(sql)).bankTransferEnabled &&
+            Number(
+              (
+                await sql`
+                  SELECT COUNT(*)::int AS enabled_count
+                  FROM public.bank_accounts
+                  WHERE enabled = true AND currency = 'NGN'
+                `
+              )[0]?.enabled_count || 0,
+            ) > 0,
+        ),
         emailDeliveryEnabled: ctx.config.email.configured,
         thresholds: {
           supabaseDbWarningPercent: 70,

@@ -567,12 +567,16 @@ export function registerReaderRoutes(router: EdgeRouter, sql: SqlClient) {
 
   router.get("/api/v1/me/digital-edition", async (ctx) => {
     const user = requireUser(ctx);
-    const [access, purchases, entitlements, settings] = await Promise.all([
+    const [access, purchases, entitlements, settings, enabledAccounts] = await Promise.all([
       getReaderAccessSummary(sql, user.id),
       sql`SELECT * FROM public.digital_purchases WHERE user_id = ${user.id} ORDER BY id DESC LIMIT 10`,
       sql`SELECT * FROM public.digital_entitlements WHERE user_id = ${user.id} ORDER BY id DESC LIMIT 1`,
       getAppSettings(sql),
+      sql`SELECT COUNT(*)::int AS enabled_count FROM public.bank_accounts WHERE enabled = true AND currency = 'NGN'`,
     ]);
+    const bankTransferAvailable = Boolean(
+      settings.bankTransferEnabled && Number(enabledAccounts[0]?.enabled_count || 0) > 0,
+    );
     const latestEnt = entitlements[0] ?? null;
     const nowMs = Date.now();
     const expiresMs = latestEnt?.expires_at ? Date.parse(String(latestEnt.expires_at)) : NaN;
@@ -610,11 +614,11 @@ export function registerReaderRoutes(router: EdgeRouter, sql: SqlClient) {
       },
       paymentProvider: {
         name: "bank_transfer",
-        configured: Boolean(settings.bankTransferEnabled),
+        configured: bankTransferAvailable,
         publicKey: null,
       },
       bankTransfer: {
-        enabled: Boolean(settings.bankTransferEnabled),
+        enabled: bankTransferAvailable,
         instructions: settings.bankTransferInstructions || "",
         accounts: settings.bankAccounts || [],
       },

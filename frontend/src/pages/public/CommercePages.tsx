@@ -384,7 +384,7 @@ export function DigitalEditionPage() {
               )}
 
               {(!data?.active && !isScheduled) || showRenewalCheckout ? (
-                config.settings.bankTransferEnabled ? (
+                config.payments.configured ? (
                   <BankTransferPanel
                     orderKind="digital_edition"
                     onCompleted={() => {
@@ -890,7 +890,7 @@ export function BookstorePage() {
               activeOrder.deliveryQuoteStatus === "customer_approved" &&
               activeOrder.paymentStatus === "pending" && (
                 <div className="stack">
-                  {config.settings.bankTransferEnabled ? (
+                  {config.payments.configured ? (
                     <BankTransferPanel
                       orderKind="printed_order"
                       printedOrderId={activeOrder.id}

@@ -65,6 +65,12 @@ test.describe("Direct Bank Transfer & Payment Verification E2E", () => {
         digitalEditionPriceKobo: 350000,
         hardcoverPriceKobo: 500000,
       };
+      json.payments = {
+        configured: true,
+        mode: "live",
+        provider: "bank_transfer",
+        publicKey: null,
+      };
       await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(json) });
     });
 

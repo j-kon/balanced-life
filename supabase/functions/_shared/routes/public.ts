@@ -80,7 +80,7 @@ export function registerPublicRoutes(router: EdgeRouter, sql: SqlClient) {
   router.get("/api/v1/ready", readinessHandler);
 
   router.get("/api/v1/config", async (ctx) => {
-    const [settings, themes, counts] = await Promise.all([
+    const [settings, themes, counts, enabledAccounts] = await Promise.all([
       getAppSettings(sql),
       sql`SELECT month, title, description FROM public.monthly_themes ORDER BY month ASC`,
       sql`
@@ -89,8 +89,16 @@ export function registerPublicRoutes(router: EdgeRouter, sql: SqlClient) {
           COUNT(*) FILTER (WHERE published = true)::int AS published_count
         FROM public.devotionals
       `,
+      sql`
+        SELECT COUNT(*)::int AS enabled_count
+        FROM public.bank_accounts
+        WHERE enabled = true AND currency = 'NGN'
+      `,
     ]);
     const currentDate = new Date().toISOString().slice(0, 10);
+    const paymentsAvailable = Boolean(
+      settings.bankTransferEnabled && Number(enabledAccounts[0]?.enabled_count || 0) > 0,
+    );
     return {
       currentDate,
       isUpcomingYear: currentDate < "2027-01-01",
@@ -101,8 +109,8 @@ export function registerPublicRoutes(router: EdgeRouter, sql: SqlClient) {
       themes,
       settings,
       payments: {
-        configured: Boolean(settings.bankTransferEnabled),
-        mode: settings.bankTransferEnabled ? "live" : "disabled",
+        configured: paymentsAvailable,
+        mode: paymentsAvailable ? "live" : "disabled",
         provider: "bank_transfer",
         publicKey: null,
       },
