@@ -2,7 +2,7 @@ import { z } from "zod";
 import type { SqlClient } from "../db.ts";
 import { EdgeRouter, HttpError } from "../http.ts";
 import { getAppSettings } from "../settings.ts";
-import { isBankTransferAllowedForEmail } from "../config.ts";
+import { isBankTransferAllowedForUser } from "../config.ts";
 import { getReaderAccessSummary } from "../access.ts";
 import { newToken, tokenHash } from "../crypto.ts";
 import {
@@ -100,7 +100,7 @@ export function registerPublicRoutes(router: EdgeRouter, sql: SqlClient) {
     const paymentsAvailable = Boolean(
       settings.bankTransferEnabled &&
         Number(enabledAccounts[0]?.enabled_count || 0) > 0 &&
-        isBankTransferAllowedForEmail(ctx.config, ctx.user?.email),
+        isBankTransferAllowedForUser(ctx.config, ctx.user),
     );
     return {
       currentDate,

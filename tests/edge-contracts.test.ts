@@ -164,3 +164,90 @@ test("AES-256-GCM backup crypto round-trips cleanly and rejects tampered ciphert
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("Controlled pilot bank transfer authorization fails closed on empty allowlist and binds to authenticated user ID", async () => {
+  const { isBankTransferAllowedForUser } = await import(
+    "../supabase/functions/_shared/config.ts"
+  );
+  const baseConfig = {
+    environment: "production",
+    isProduction: true,
+    appOrigin: "https://balanced-life-reader.pages.dev",
+    adminOrigin: "https://balanced-life-admin.pages.dev",
+    allowedReaderOrigins: new Set(["https://balanced-life-reader.pages.dev"]),
+    allowedAdminOrigins: new Set(["https://balanced-life-admin.pages.dev"]),
+    supabaseUrl: "https://example.supabase.co",
+    supabaseDbUrl: "",
+    adminMfaEncryptionKey: "",
+    adminSessionIdleMinutes: 30,
+    adminSessionMaxHours: 8,
+    workerSecret: "",
+    opsMonitorSecret: "",
+    cloudflareProxySecret: "",
+    email: {
+      enabled: false,
+      configured: false,
+      provider: "none" as const,
+      apiKey: "",
+      webhookUrl: "",
+      webhookSecret: "",
+      from: "",
+      fromName: "",
+      replyTo: "",
+      domainVerified: false,
+      dailyLimit: 100,
+      monthlyLimit: 3000,
+      transactionalReserve: 20,
+    },
+    security: { passwordResetHmacKey: "", unsubscribeHmacKey: "" },
+    webPush: { configured: false, publicKey: null, privateKey: "", subject: "" },
+  };
+
+  // Pilot mode enabled + missing/empty allowlist MUST fail closed
+  assert.equal(
+    isBankTransferAllowedForUser(
+      { ...baseConfig, bankTransferPilotMode: true, bankTransferAllowedUserIds: new Set() },
+      { id: 160, email: "payment-test@cossyteens.com" },
+    ),
+    false,
+  );
+  assert.equal(
+    isBankTransferAllowedForUser(
+      { ...baseConfig, bankTransferPilotMode: true },
+      { id: 160, email: "payment-test@cossyteens.com" },
+    ),
+    false,
+  );
+
+  // Pilot mode enabled + user ID allowlist binds strictly to authenticated user ID
+  const pilotConfig = {
+    ...baseConfig,
+    bankTransferPilotMode: true,
+    bankTransferAllowedUserIds: new Set([160]),
+    bankTransferAllowedEmails: new Set(["payment-test@cossyteens.com"]),
+  };
+  assert.equal(isBankTransferAllowedForUser(pilotConfig, null), false);
+  assert.equal(
+    isBankTransferAllowedForUser(pilotConfig, { id: 160, email: "payment-test@cossyteens.com" }),
+    true,
+  );
+  // Different user ID with same email MUST be denied
+  assert.equal(
+    isBankTransferAllowedForUser(pilotConfig, { id: 161, email: "payment-test@cossyteens.com" }),
+    false,
+  );
+  // Same user ID with mismatched email MUST be denied when email allowlist is also set
+  assert.equal(
+    isBankTransferAllowedForUser(pilotConfig, { id: 160, email: "other@example.com" }),
+    false,
+  );
+
+  // Non-pilot mode with empty allowlists opens checkout
+  assert.equal(
+    isBankTransferAllowedForUser(
+      { ...baseConfig, bankTransferPilotMode: false, bankTransferAllowedUserIds: new Set(), bankTransferAllowedEmails: new Set() },
+      null,
+    ),
+    true,
+  );
+});

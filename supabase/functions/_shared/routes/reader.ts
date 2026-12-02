@@ -4,7 +4,7 @@ import { EdgeRouter, HttpError } from "../http.ts";
 import { requireUser } from "../auth.ts";
 import { computeReadingStreakDays, getReaderAccessSummary } from "../access.ts";
 import { getAppSettings } from "../settings.ts";
-import { isBankTransferAllowedForEmail } from "../config.ts";
+import { isBankTransferAllowedForUser } from "../config.ts";
 import { newToken } from "../crypto.ts";
 import {
   createNotificationEvent,
@@ -578,7 +578,7 @@ export function registerReaderRoutes(router: EdgeRouter, sql: SqlClient) {
     const bankTransferAvailable = Boolean(
       settings.bankTransferEnabled &&
         Number(enabledAccounts[0]?.enabled_count || 0) > 0 &&
-        isBankTransferAllowedForEmail(ctx.config, user.email),
+        isBankTransferAllowedForUser(ctx.config, user),
     );
     const latestEnt = entitlements[0] ?? null;
     const nowMs = Date.now();

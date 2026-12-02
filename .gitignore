@@ -22,3 +22,4 @@ supabase/.temp/
 *.sha256
 *.key
 private/backups/**
+private/pilot-credentials/

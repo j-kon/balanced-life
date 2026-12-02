@@ -16,6 +16,8 @@ export type EdgeEnvConfig = {
   workerSecret: string;
   opsMonitorSecret: string;
   cloudflareProxySecret: string;
+  bankTransferPilotMode?: boolean;
+  bankTransferAllowedUserIds?: Set<number>;
   bankTransferAllowedEmails?: Set<string>;
   email: {
     enabled: boolean;
@@ -129,6 +131,13 @@ export function getEdgeConfig(): EdgeEnvConfig {
 
   const vapidPublicKey = env("VAPID_PUBLIC_KEY");
   const vapidPrivateKey = env("VAPID_PRIVATE_KEY");
+  const bankTransferPilotMode = env("BANK_TRANSFER_PILOT_MODE").toLowerCase() === "true";
+  const bankTransferAllowedUserIds = new Set(
+    env("BANK_TRANSFER_ALLOWED_USER_IDS")
+      .split(",")
+      .map((s) => Number(s.trim()))
+      .filter((n) => Number.isInteger(n) && n > 0),
+  );
   const bankTransferAllowedEmails = new Set(
     env("BANK_TRANSFER_ALLOWED_EMAILS")
       .split(",")
@@ -151,6 +160,8 @@ export function getEdgeConfig(): EdgeEnvConfig {
     workerSecret: env("WORKER_SECRET"),
     opsMonitorSecret: env("OPS_MONITOR_SECRET"),
     cloudflareProxySecret: env("CLOUDFLARE_PROXY_SECRET"),
+    bankTransferPilotMode,
+    bankTransferAllowedUserIds,
     bankTransferAllowedEmails,
     email: {
       enabled: emailEnabled || emailProvider === "capture",
@@ -181,18 +192,47 @@ export function getEdgeConfig(): EdgeEnvConfig {
 }
 
 /**
- * When BANK_TRANSFER_ALLOWED_EMAILS is configured (controlled production pilot),
- * only authenticated accounts whose email is in the allowlist may view bank
- * transfer checkout as enabled or initiate payments. When unset/empty, checkout
- * follows the global bankTransferEnabled + enabled receiving account state.
+ * Controlled pilot authorization for direct bank transfer checkout.
+ *
+ * Security invariants:
+ * - When `bankTransferPilotMode` is true, authorization FAILS CLOSED if the
+ *   authenticated user is missing OR if `bankTransferAllowedUserIds` is missing/empty.
+ * - Pilot access is strictly bound to the authenticated user's numeric `id`
+ *   (and, when `bankTransferAllowedEmails` is also configured, requires both
+ *   user ID and email to match).
+ * - Even if `bankTransferPilotMode` is false/unset, any non-empty allowlist
+ *   (`bankTransferAllowedUserIds` or `bankTransferAllowedEmails`) is strictly enforced.
  */
-export function isBankTransferAllowedForEmail(
+export function isBankTransferAllowedForUser(
   config: EdgeEnvConfig,
-  email?: string | null,
+  user?: { id: number; email: string } | null,
 ): boolean {
-  const allowlist = config.bankTransferAllowedEmails;
-  if (!allowlist || allowlist.size === 0) return true;
-  const normalized = (email || "").trim().toLowerCase();
-  return Boolean(normalized && allowlist.has(normalized));
+  const pilotMode = Boolean(config.bankTransferPilotMode);
+  const allowedIds = config.bankTransferAllowedUserIds;
+  const allowedEmails = config.bankTransferAllowedEmails;
+  const hasIdAllowlist = Boolean(allowedIds && allowedIds.size > 0);
+  const hasEmailAllowlist = Boolean(allowedEmails && allowedEmails.size > 0);
+
+  if (pilotMode) {
+    // Fail closed when pilot mode is enabled without an explicit user-ID allowlist
+    if (!user || !Number.isInteger(user.id) || user.id <= 0 || !hasIdAllowlist) {
+      return false;
+    }
+    if (!allowedIds!.has(user.id)) return false;
+    if (hasEmailAllowlist) {
+      const normalized = (user.email || "").trim().toLowerCase();
+      if (!normalized || !allowedEmails!.has(normalized)) return false;
+    }
+    return true;
+  }
+
+  if (!hasIdAllowlist && !hasEmailAllowlist) return true;
+  if (!user || !Number.isInteger(user.id) || user.id <= 0) return false;
+  if (hasIdAllowlist && !allowedIds!.has(user.id)) return false;
+  if (hasEmailAllowlist) {
+    const normalized = (user.email || "").trim().toLowerCase();
+    if (!normalized || !allowedEmails!.has(normalized)) return false;
+  }
+  return true;
 }
 

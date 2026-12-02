@@ -8,7 +8,7 @@ import {
   requireUser,
 } from "../auth.ts";
 import { tokenHash } from "../crypto.ts";
-import { isBankTransferAllowedForEmail } from "../config.ts";
+import { isBankTransferAllowedForUser } from "../config.ts";
 import { getAppSettings } from "../settings.ts";
 import {
   formatBankAccount,
@@ -35,7 +35,7 @@ export function registerBankTransferRoutes(router: EdgeRouter, sql: SqlClient) {
         ORDER BY is_default DESC, id ASC
       `,
     ]);
-    const allowed = isBankTransferAllowedForEmail(ctx.config, ctx.user?.email);
+    const allowed = isBankTransferAllowedForUser(ctx.config, ctx.user);
     const effectiveEnabled = Boolean(
       settings.bankTransferEnabled && accounts.length > 0 && allowed,
     );
@@ -51,7 +51,7 @@ export function registerBankTransferRoutes(router: EdgeRouter, sql: SqlClient) {
   });
 
   router.post("/api/v1/bank-transfers/initiate", async (ctx) => {
-    if (!isBankTransferAllowedForEmail(ctx.config, ctx.user?.email)) {
+    if (!isBankTransferAllowedForUser(ctx.config, ctx.user)) {
       throw new HttpError(
         403,
         "Direct bank transfer checkout is currently restricted to authorized test accounts.",
@@ -84,6 +84,12 @@ export function registerBankTransferRoutes(router: EdgeRouter, sql: SqlClient) {
   });
 
   router.post("/api/v1/bank-transfers/:id/submit", async (ctx) => {
+    if (!isBankTransferAllowedForUser(ctx.config, ctx.user)) {
+      throw new HttpError(
+        403,
+        "Direct bank transfer checkout is currently restricted to authorized test accounts.",
+      );
+    }
     const paymentId = z.coerce.number().int().positive().parse(ctx.params.id);
     const data = z
       .object({
