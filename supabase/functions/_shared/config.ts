@@ -73,7 +73,7 @@ export function getEdgeConfig(): EdgeEnvConfig {
 
   const readerOrigins = parseOriginList(
     env("APP_ORIGIN"),
-    "https://balanced-life-reader.pages.dev",
+    "https://devotional.cossyteens.com",
   );
   const adminOrigins = parseOriginList(
     env("ADMIN_ORIGIN"),

@@ -5,7 +5,7 @@
 const viteEnv = (import.meta as ImportMeta & { env?: Record<string, string | undefined> }).env;
 
 export const SITE_ORIGIN = (
-  viteEnv?.VITE_SITE_ORIGIN || "https://balanced-life-reader.pages.dev"
+  viteEnv?.VITE_SITE_ORIGIN || "https://devotional.cossyteens.com"
 ).replace(/\/+$/, "");
 
 export const SITE_NAME = "The Balanced Life Devotional";

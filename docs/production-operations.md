@@ -4,7 +4,7 @@
 
 | Component | Hosting / Tier | Production URL / Reference | Monthly Cost |
 | --- | --- | --- | --- |
-| Reader PWA | Cloudflare Pages (Free) | `https://balanced-life-reader.pages.dev` | \$0 |
+| Reader PWA | Cloudflare Pages (Free) | `https://devotional.cossyteens.com` (fallback: `https://balanced-life-reader.pages.dev`) | \$0 |
 | Administrator Portal | Cloudflare Pages (Free) | `https://balanced-life-admin.pages.dev` | \$0 |
 | Edge API & Worker | Supabase Edge Functions (Free) | Project ref `aoymshvnjqdpdyyisqxy` (`balanced-life-api`, `balanced-life-worker`) | \$0 |
 | Primary Database | Supabase PostgreSQL 16 (Free) | 38 public tables, RLS enabled on all 38, zero `anon`/`authenticated` grants | \$0 |

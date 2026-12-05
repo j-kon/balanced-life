@@ -6,7 +6,7 @@ Built with **React 19, Vite, TypeScript, and Tailwind CSS** on the frontend, hos
 
 ## Production Architecture & Live URLs
 
-- **Reader PWA (Cloudflare Pages Free)**: `https://balanced-life-reader.pages.dev` (`frontend/`)
+- **Reader PWA (Cloudflare Pages Free)**: `https://devotional.cossyteens.com` (fallback: `https://balanced-life-reader.pages.dev`, `frontend/`)
 - **Administration Portal (Cloudflare Pages Free)**: `https://balanced-life-admin.pages.dev` (`admin/`)
 - **Database & Serverless API (Supabase Free)**: Project `balanced-life` (`aoymshvnjqdpdyyisqxy`), PostgreSQL 17 with RLS enabled and zero direct client privileges across all 38 tables, plus `balanced-life-api` and `balanced-life-worker` Edge Functions.
 - **Same-Origin Authenticated API Proxy**: Both Cloudflare Pages apps proxy `/api/v1/*` exclusively via Pages Functions (`frontend/functions/api/v1/[[path]].ts` and `admin/functions/api/v1/[[path]].ts`), scoped by `_routes.json` to conserve the free-tier Workers allowance. Each proxy authenticates to `balanced-life-api` using a shared encrypted secret (`CLOUDFLARE_PROXY_SECRET`) and forwards only Cloudflare's authoritative `cf-connecting-ip` (`X-Balanced-Client-IP`) so sensitive PostgreSQL auth rate limits cannot be bypassed with spoofed `X-Forwarded-For` headers.

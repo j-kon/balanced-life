@@ -85,7 +85,7 @@ Database backups intentionally do **not** contain Edge Function or Cloudflare ru
 1. **Supabase Edge Function Secrets** (`npx supabase secrets set ... --project-ref <new-ref>`):
    - `ADMIN_MFA_ENCRYPTION_KEY` (required to decrypt existing admin TOTP MFA secrets — **must match the original production key** or admins must re-enroll MFA)
    - `CLOUDFLARE_PROXY_SECRET` (shared with Cloudflare Pages Functions)
-   - `APP_ORIGIN` (`https://balanced-life-reader.pages.dev`) and `ADMIN_ORIGIN` (`https://balanced-life-admin.pages.dev`)
+   - `APP_ORIGIN` (`https://devotional.cossyteens.com,https://balanced-life-reader.pages.dev`) and `ADMIN_ORIGIN` (`https://balanced-life-admin.pages.dev`)
    - `WEB_PUSH_VAPID_PUBLIC_KEY`, `WEB_PUSH_VAPID_PRIVATE_KEY`, `WEB_PUSH_SUBJECT` (must match original VAPID pair to keep existing browser push subscriptions valid)
    - Keep `bankTransferEnabled=false` and receiving bank accounts disabled in database settings until explicitly launched
 2. **Supabase Vault & Scheduler (`pg_cron`)**:

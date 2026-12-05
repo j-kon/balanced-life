@@ -5,7 +5,7 @@ import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 import { fileURLToPath } from "node:url";
 
-const DEFAULT_SITE_ORIGIN = "https://balanced-life-reader.pages.dev";
+const DEFAULT_SITE_ORIGIN = "https://devotional.cossyteens.com";
 
 function siteOriginMetaPlugin(): Plugin {
   const siteOrigin = (process.env.VITE_SITE_ORIGIN || DEFAULT_SITE_ORIGIN).replace(/\/+$/, "");

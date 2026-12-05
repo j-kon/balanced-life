@@ -18,7 +18,7 @@
 import { fileURLToPath } from "node:url";
 
 const READER_URL =
-  process.env.MONITOR_READER_URL || "https://balanced-life-reader.pages.dev";
+  process.env.MONITOR_READER_URL || "https://devotional.cossyteens.com";
 const ADMIN_URL =
   process.env.MONITOR_ADMIN_URL || "https://balanced-life-admin.pages.dev";
 const API_BASE =

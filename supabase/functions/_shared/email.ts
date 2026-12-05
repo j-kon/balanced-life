@@ -154,7 +154,7 @@ export function renderEmailTemplate(
   const appUrl = (
     vars.appUrl ||
     appOrigin ||
-    "https://balanced-life-reader.pages.dev"
+    "https://devotional.cossyteens.com"
   ).replace(/\/$/, "");
   const isOptional =
     templateId === "online_access_expiry_reminder" ||
