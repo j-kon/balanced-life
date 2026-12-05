@@ -181,7 +181,7 @@ export async function evaluateScheduledEmailReminders(
         name: String(row.name || "Reader"),
         expiresAt: expiryDate,
         daysRemaining: String(daysLeft),
-        actionUrl: `${config.appOrigin}/access`,
+        actionUrl: `${config.appOrigin}/subscription`,
         unsubscribeUrl,
       },
       config.appOrigin,

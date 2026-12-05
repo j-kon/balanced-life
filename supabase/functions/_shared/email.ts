@@ -235,21 +235,24 @@ export function renderEmailTemplate(
     },
     online_access_confirmed: {
       subject: "Online Reading Access Confirmed — 2027 Edition",
-      eyebrow: "Digital Access Confirmed",
+      eyebrow: "Digital Access & Official Receipt",
       heading: "Your 12-Month Online Access Is Active",
-      preheader: "Your 2027 Digital Edition access has been confirmed.",
+      preheader: "Your 2027 Digital Edition payment and official receipt are confirmed.",
       paragraphs: [
         `Hello ${name},`,
-        "Your one-time digital edition access has been confirmed. You have 12 calendar months of online reading access with no automatic recurring charges.",
+        "Your one-time digital edition payment has been confirmed. You now have 12 calendar months of online reading access with no automatic recurring charges. You can view or print your Official Digital Receipt anytime from your Access & Payments page.",
       ],
       details: [
         ["Edition", "2027 Digital Edition (12 Months)"],
-        ["Amount", vars.amount || "₦3,500"],
-        ["Reference", vars.reference || "Confirmed"],
+        ["Amount Paid", vars.amount || "₦3,500"],
+        ["Payment Method", vars.paymentMethod || "Direct Bank Transfer"],
+        ["Official Receipt", vars.receiptNumber || ""],
+        ["Payment Reference", vars.reference || "Confirmed"],
         ["Valid Until", vars.expiresAt || "12 months from activation"],
       ],
       ctaLabel: "Open Reading Library",
       ctaUrl: `${appUrl}/library`,
+      note: `View or print your official digital receipt anytime at ${appUrl}/subscription.`,
     },
     online_access_expiry_reminder: {
       subject: "Reminder: Your Balanced Life Online Access Expires Soon",
@@ -269,19 +272,24 @@ export function renderEmailTemplate(
     },
     online_access_renewed: {
       subject: "Online Reading Access Renewed for 12 Months",
-      eyebrow: "Renewal Confirmed",
+      eyebrow: "Renewal & Official Receipt",
       heading: "Your 12-Month Renewal Is Confirmed",
       preheader: "Thank you for continuing your devotional journey.",
       paragraphs: [
         `Hello ${name},`,
-        "Your manual 12-month renewal for The Balanced Life Devotional has been confirmed and applied to your account.",
+        "Your manual 12-month renewal for The Balanced Life Devotional has been confirmed and applied to your account. You can view or print your Official Digital Receipt anytime from your Access & Payments page.",
       ],
       details: [
         ["Renewal Term", "12 Calendar Months"],
+        ["Amount Paid", vars.amount || ""],
+        ["Payment Method", vars.paymentMethod || "Direct Bank Transfer"],
+        ["Official Receipt", vars.receiptNumber || ""],
+        ["Payment Reference", vars.reference || ""],
         ["New Expiry Date", vars.expiresAt || "Extended by 12 months"],
       ],
       ctaLabel: "Continue Reading",
       ctaUrl: `${appUrl}/library`,
+      note: `View or print your official digital receipt anytime at ${appUrl}/subscription.`,
     },
     printed_order_received: {
       subject: `Printed Order Received ${vars.orderNumber ? `(${vars.orderNumber})` : ""}`.trim(),
@@ -319,18 +327,22 @@ export function renderEmailTemplate(
     },
     printed_payment_confirmed: {
       subject: `Payment Confirmed for Printed Order ${vars.orderNumber ? `(${vars.orderNumber})` : ""}`.trim(),
-      eyebrow: "Order Confirmed",
+      eyebrow: "Order Confirmed & Official Receipt",
       heading: "Printed Order Payment Confirmed",
-      preheader: "Your printed devotional order is now being prepared for dispatch.",
+      preheader: "Your printed devotional order payment and official receipt are confirmed.",
       paragraphs: [
         `Hello ${name},`,
         "Your payment has been confirmed. Our fulfillment team in Abuja is preparing your printed devotional copies for dispatch.",
       ],
       details: [
         ["Order Number", vars.orderNumber || ""],
-        ["Amount Paid", vars.totalAmount || ""],
+        ["Official Receipt", vars.receiptNumber || ""],
+        ["Amount Paid", vars.totalAmount || vars.amount || ""],
+        ["Payment Method", vars.paymentMethod || "Direct Bank Transfer"],
         ["Status", "Preparing for Dispatch"],
       ],
+      ctaLabel: "View Order & Receipt",
+      ctaUrl: vars.actionUrl || `${appUrl}/bookstore`,
     },
     order_dispatched: {
       subject: `Printed Order Dispatched ${vars.orderNumber ? `(${vars.orderNumber})` : ""}`.trim(),
@@ -716,8 +728,8 @@ export async function enqueueEmail(
 ) {
   const normalizedEmail = params.recipientEmail.trim().toLowerCase();
 
-  // Respect bounce/complaint suppression before queuing optional emails
-  if (params.channelKind === "optional") {
+  // Respect bounce/complaint suppression before queuing any optional email channel
+  if (params.channelKind.startsWith("optional")) {
     const suppressedRows = params.userId
       ? await sql`
           SELECT email_suppressed_at FROM public.notification_preferences

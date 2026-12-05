@@ -1251,8 +1251,10 @@ export async function verifyAndActivateBankTransfer(
         {
           name: String(settled.payment.customer_name || "Reader"),
           expiresAt: String(settled.entitlement?.expires_at || "").slice(0, 10),
-          reference: String(settled.payment.receipt_number || settled.payment.payment_reference),
+          receiptNumber: String(settled.payment.receipt_number || ""),
+          reference: String(settled.payment.payment_reference || ""),
           amount: fmtAmount,
+          paymentMethod: "Direct Bank Transfer",
         },
         config.appOrigin,
       );
@@ -1272,7 +1274,9 @@ export async function verifyAndActivateBankTransfer(
         "printed_payment_confirmed",
         {
           name: String(settled.payment.customer_name || "Reader"),
-          orderNumber: String(settled.payment.receipt_number || settled.payment.payment_reference),
+          orderNumber: String(settled.payment.payment_reference || ""),
+          receiptNumber: String(settled.payment.receipt_number || ""),
+          totalAmount: fmtAmount,
           amount: fmtAmount,
           paymentMethod: "Direct Bank Transfer",
         },

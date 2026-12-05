@@ -103,75 +103,190 @@ VERIFIED_AT_ISO="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 RECORD_BACKUP_TIMESTAMP="${RECORD_BACKUP_TIMESTAMP:-false}"
 
 if [[ "$BACKUP_UPLOAD_ENABLED" == "true" ]]; then
-  if [[ -z "${R2_BUCKET:-}" || -z "${R2_ENDPOINT:-}" ]]; then
-    echo "ERROR: BACKUP_UPLOAD_ENABLED=true requires R2_BUCKET and R2_ENDPOINT." >&2
-    exit 1
-  fi
-  if ! command -v aws >/dev/null 2>&1; then
-    echo "ERROR: AWS CLI (S3-compatible) is required for R2/S3 off-site upload." >&2
-    exit 1
-  fi
-
-  REMOTE_KEY="backups/postgres/${ENC_NAME}"
-  REMOTE_SHA_KEY="backups/postgres/${ENC_NAME}.sha256"
-
-  aws s3 cp "$ENC_PATH" "s3://${R2_BUCKET}/${REMOTE_KEY}" \
-    --endpoint-url "$R2_ENDPOINT" \
-    --storage-class STANDARD \
-    --only-show-errors
-  aws s3 cp "$SHA_PATH" "s3://${R2_BUCKET}/${REMOTE_SHA_KEY}" \
-    --endpoint-url "$R2_ENDPOINT" \
-    --storage-class STANDARD \
-    --only-show-errors
-
-  # Verify remote persistence and byte-length integrity.
-  REMOTE_SIZE="$(aws s3api head-object \
-    --bucket "$R2_BUCKET" \
-    --key "$REMOTE_KEY" \
-    --endpoint-url "$R2_ENDPOINT" \
-    --query 'ContentLength' \
-    --output text)"
-  if [[ "$REMOTE_SIZE" != "$ENC_BYTES" ]]; then
-    echo "ERROR: Remote backup size mismatch (expected ${ENC_BYTES}, got ${REMOTE_SIZE})." >&2
-    exit 1
-  fi
-  REMOTE_VERIFIED="true"
-  UPLOAD_STATUS="uploaded_and_verified_r2"
-  RECORD_BACKUP_TIMESTAMP="true"
-
-  # Enforce remote retention policy (prune encrypted artifacts older than RETENTION_DAYS).
-  if [[ "$RETENTION_DAYS" =~ ^[0-9]+$ ]] && [[ "$RETENTION_DAYS" -gt 0 ]]; then
-    CUTOFF_ISO="$(node -e "console.log(new Date(Date.now() - ${RETENTION_DAYS} * 86400000).toISOString())")"
-    EXPIRED_KEYS="$(aws s3api list-objects-v2 \
-      --bucket "$R2_BUCKET" \
-      --prefix "backups/postgres/${BACKUP_PREFIX}-" \
-      --endpoint-url "$R2_ENDPOINT" \
-      --query "Contents[?LastModified<='${CUTOFF_ISO}'].Key" \
-      --output text 2>/dev/null || true)"
-    for key in $EXPIRED_KEYS; do
-      [[ -n "$key" && "$key" != "None" ]] || continue
-      aws s3 rm "s3://${R2_BUCKET}/${key}" --endpoint-url "$R2_ENDPOINT" --only-show-errors
-      REMOTE_PRUNED_COUNT=$((REMOTE_PRUNED_COUNT + 1))
-    done
-  fi
-
-  # Cloudflare R2 Free Tier storage safeguard (10 GB free limit -> warn at 7 GB, abort at 8.5 GB).
-  R2_TOTAL_BYTES="$(aws s3api list-objects-v2 \
-    --bucket "$R2_BUCKET" \
-    --prefix "backups/postgres/" \
-    --endpoint-url "$R2_ENDPOINT" \
-    --query 'sum(Contents[].Size) || `0`' \
-    --output text 2>/dev/null || echo "0")"
-  R2_FREE_LIMIT_BYTES=$((10 * 1024 * 1024 * 1024))
-  R2_WARN_BYTES=$((7 * 1024 * 1024 * 1024))
-  R2_CRIT_BYTES=$((85 * R2_FREE_LIMIT_BYTES / 100))
-  if [[ "$R2_TOTAL_BYTES" =~ ^[0-9]+$ ]]; then
-    if [[ "$R2_TOTAL_BYTES" -ge "$R2_CRIT_BYTES" ]]; then
-      echo "ERROR: R2 backup storage reached ${R2_TOTAL_BYTES} bytes (>= 85% of 10 GB free tier). Operator intervention required." >&2
+  STORAGE_BACKEND="${BACKUP_STORAGE_BACKEND:-auto}"
+  if [[ "$STORAGE_BACKEND" == "auto" ]]; then
+    if [[ -n "${BACKUP_GITHUB_REPO:-}" && -n "${BACKUP_GITHUB_TOKEN:-}" ]]; then
+      STORAGE_BACKEND="github_private_repo"
+    elif [[ -n "${R2_BUCKET:-}" && -z "${BACKUP_GITHUB_REPO:-}" ]]; then
+      STORAGE_BACKEND="r2"
+    elif [[ -n "${R2_BUCKET:-}" ]]; then
+      STORAGE_BACKEND="r2"
+    else
+      echo "ERROR: BACKUP_UPLOAD_ENABLED=true requires either (BACKUP_GITHUB_REPO + BACKUP_GITHUB_TOKEN) or (R2_BUCKET + R2_ENDPOINT)." >&2
       exit 1
-    elif [[ "$R2_TOTAL_BYTES" -ge "$R2_WARN_BYTES" ]]; then
-      echo "WARNING: R2 backup storage reached ${R2_TOTAL_BYTES} bytes (>= 70% of 10 GB free tier)." >&2
     fi
+  fi
+
+  if [[ "$STORAGE_BACKEND" == "github_private_repo" ]]; then
+    if [[ -z "${BACKUP_GITHUB_REPO:-}" || -z "${BACKUP_GITHUB_TOKEN:-}" ]]; then
+      echo "ERROR: BACKUP_STORAGE_BACKEND=github_private_repo requires BACKUP_GITHUB_REPO and BACKUP_GITHUB_TOKEN." >&2
+      exit 1
+    fi
+    if ! command -v curl >/dev/null 2>&1; then
+      echo "ERROR: curl is required for GitHub private repository off-site upload." >&2
+      exit 1
+    fi
+
+    # Hard security guard: NEVER upload encrypted DB backups to a public repository.
+    REPO_META="$(curl -fsSL \
+      -H "Authorization: Bearer ${BACKUP_GITHUB_TOKEN}" \
+      -H "Accept: application/vnd.github+json" \
+      -H "X-GitHub-Api-Version: 2022-11-28" \
+      "https://api.github.com/repos/${BACKUP_GITHUB_REPO}")"
+    IS_PRIVATE="$(node -e 'const d = JSON.parse(process.argv[1]); console.log(d.private === true ? "true" : "false");' "$REPO_META")"
+    if [[ "$IS_PRIVATE" != "true" ]]; then
+      echo "ABORTED: Refusing to upload backups to non-private repository '${BACKUP_GITHUB_REPO}'." >&2
+      exit 2
+    fi
+
+    RELEASE_TAG="backup-${TIMESTAMP}"
+    RELEASE_PAYLOAD="$(node -e 'console.log(JSON.stringify({ tag_name: process.argv[1], name: "Encrypted PG Backup " + process.argv[2], body: "Automated AES-256-GCM encrypted PostgreSQL backup (" + process.argv[2] + ").", draft: false, prerelease: false }));' "$RELEASE_TAG" "$TIMESTAMP")"
+    RELEASE_RESP="$(curl -fsSL -X POST \
+      -H "Authorization: Bearer ${BACKUP_GITHUB_TOKEN}" \
+      -H "Accept: application/vnd.github+json" \
+      -H "X-GitHub-Api-Version: 2022-11-28" \
+      -H "Content-Type: application/json" \
+      -d "$RELEASE_PAYLOAD" \
+      "https://api.github.com/repos/${BACKUP_GITHUB_REPO}/releases")"
+    RELEASE_ID="$(node -e 'const d = JSON.parse(process.argv[1]); if (!d.id) process.exit(1); console.log(d.id);' "$RELEASE_RESP")"
+
+    UPLOAD_BASE="https://uploads.github.com/repos/${BACKUP_GITHUB_REPO}/releases/${RELEASE_ID}/assets"
+
+    ENC_ASSET_RESP="$(curl -fsSL -X POST \
+      -H "Authorization: Bearer ${BACKUP_GITHUB_TOKEN}" \
+      -H "Accept: application/vnd.github+json" \
+      -H "Content-Type: application/octet-stream" \
+      --data-binary "@${ENC_PATH}" \
+      "${UPLOAD_BASE}?name=${ENC_NAME}")"
+    REMOTE_SIZE="$(node -e 'const d = JSON.parse(process.argv[1]); console.log(d.size ?? "");' "$ENC_ASSET_RESP")"
+    if [[ "$REMOTE_SIZE" != "$ENC_BYTES" ]]; then
+      echo "ERROR: Remote backup asset size mismatch (expected ${ENC_BYTES}, got ${REMOTE_SIZE})." >&2
+      exit 1
+    fi
+
+    curl -fsSL -X POST \
+      -H "Authorization: Bearer ${BACKUP_GITHUB_TOKEN}" \
+      -H "Accept: application/vnd.github+json" \
+      -H "Content-Type: text/plain" \
+      --data-binary "@${SHA_PATH}" \
+      "${UPLOAD_BASE}?name=${ENC_NAME}.sha256" >/dev/null
+
+    REMOTE_VERIFIED="true"
+    UPLOAD_STATUS="uploaded_and_verified_github_private_repo"
+    if [[ "${DEFER_BACKUP_TIMESTAMP_RECORD:-false}" != "true" ]]; then
+      RECORD_BACKUP_TIMESTAMP="true"
+    fi
+
+    # Enforce remote retention policy: delete backup-* releases & tags older than RETENTION_DAYS.
+    if [[ "$RETENTION_DAYS" =~ ^[0-9]+$ ]] && [[ "$RETENTION_DAYS" -gt 0 ]]; then
+      CUTOFF_MS="$(node -e "console.log(Date.now() - ${RETENTION_DAYS} * 86400000)")"
+      RELEASES_JSON="$(curl -fsSL \
+        -H "Authorization: Bearer ${BACKUP_GITHUB_TOKEN}" \
+        -H "Accept: application/vnd.github+json" \
+        -H "X-GitHub-Api-Version: 2022-11-28" \
+        "https://api.github.com/repos/${BACKUP_GITHUB_REPO}/releases?per_page=100" || echo "[]")"
+      EXPIRED_RELEASES="$(node -e '
+        const list = JSON.parse(process.argv[1] || "[]");
+        const cutoff = Number(process.argv[2]);
+        for (const r of list) {
+          if (typeof r.tag_name !== "string" || !r.tag_name.startsWith("backup-")) continue;
+          const created = Date.parse(r.created_at || "");
+          if (Number.isFinite(created) && created < cutoff) {
+            console.log(`${r.id} ${r.tag_name}`);
+          }
+        }
+      ' "$RELEASES_JSON" "$CUTOFF_MS")"
+      while IFS=' ' read -r rel_id rel_tag; do
+        [[ -n "$rel_id" && -n "$rel_tag" ]] || continue
+        curl -fsSL -X DELETE \
+          -H "Authorization: Bearer ${BACKUP_GITHUB_TOKEN}" \
+          -H "Accept: application/vnd.github+json" \
+          -H "X-GitHub-Api-Version: 2022-11-28" \
+          "https://api.github.com/repos/${BACKUP_GITHUB_REPO}/releases/${rel_id}" >/dev/null || true
+        curl -fsSL -X DELETE \
+          -H "Authorization: Bearer ${BACKUP_GITHUB_TOKEN}" \
+          -H "Accept: application/vnd.github+json" \
+          -H "X-GitHub-Api-Version: 2022-11-28" \
+          "https://api.github.com/repos/${BACKUP_GITHUB_REPO}/git/refs/tags/${rel_tag}" >/dev/null || true
+        REMOTE_PRUNED_COUNT=$((REMOTE_PRUNED_COUNT + 1))
+      done <<< "$EXPIRED_RELEASES"
+    fi
+  elif [[ "$STORAGE_BACKEND" == "r2" ]]; then
+    if [[ -z "${R2_BUCKET:-}" || -z "${R2_ENDPOINT:-}" ]]; then
+      echo "ERROR: BACKUP_STORAGE_BACKEND=r2 requires R2_BUCKET and R2_ENDPOINT." >&2
+      exit 1
+    fi
+    if ! command -v aws >/dev/null 2>&1; then
+      echo "ERROR: AWS CLI (S3-compatible) is required for R2/S3 off-site upload." >&2
+      exit 1
+    fi
+
+    REMOTE_KEY="backups/postgres/${ENC_NAME}"
+    REMOTE_SHA_KEY="backups/postgres/${ENC_NAME}.sha256"
+
+    aws s3 cp "$ENC_PATH" "s3://${R2_BUCKET}/${REMOTE_KEY}" \
+      --endpoint-url "$R2_ENDPOINT" \
+      --storage-class STANDARD \
+      --only-show-errors
+    aws s3 cp "$SHA_PATH" "s3://${R2_BUCKET}/${REMOTE_SHA_KEY}" \
+      --endpoint-url "$R2_ENDPOINT" \
+      --storage-class STANDARD \
+      --only-show-errors
+
+    # Verify remote persistence and byte-length integrity.
+    REMOTE_SIZE="$(aws s3api head-object \
+      --bucket "$R2_BUCKET" \
+      --key "$REMOTE_KEY" \
+      --endpoint-url "$R2_ENDPOINT" \
+      --query 'ContentLength' \
+      --output text)"
+    if [[ "$REMOTE_SIZE" != "$ENC_BYTES" ]]; then
+      echo "ERROR: Remote backup size mismatch (expected ${ENC_BYTES}, got ${REMOTE_SIZE})." >&2
+      exit 1
+    fi
+    REMOTE_VERIFIED="true"
+    UPLOAD_STATUS="uploaded_and_verified_r2"
+    if [[ "${DEFER_BACKUP_TIMESTAMP_RECORD:-false}" != "true" ]]; then
+      RECORD_BACKUP_TIMESTAMP="true"
+    fi
+
+    # Enforce remote retention policy (prune encrypted artifacts older than RETENTION_DAYS).
+    if [[ "$RETENTION_DAYS" =~ ^[0-9]+$ ]] && [[ "$RETENTION_DAYS" -gt 0 ]]; then
+      CUTOFF_ISO="$(node -e "console.log(new Date(Date.now() - ${RETENTION_DAYS} * 86400000).toISOString())")"
+      EXPIRED_KEYS="$(aws s3api list-objects-v2 \
+        --bucket "$R2_BUCKET" \
+        --prefix "backups/postgres/${BACKUP_PREFIX}-" \
+        --endpoint-url "$R2_ENDPOINT" \
+        --query "Contents[?LastModified<='${CUTOFF_ISO}'].Key" \
+        --output text 2>/dev/null || true)"
+      for key in $EXPIRED_KEYS; do
+        [[ -n "$key" && "$key" != "None" ]] || continue
+        aws s3 rm "s3://${R2_BUCKET}/${key}" --endpoint-url "$R2_ENDPOINT" --only-show-errors
+        REMOTE_PRUNED_COUNT=$((REMOTE_PRUNED_COUNT + 1))
+      done
+    fi
+
+    # Cloudflare R2 Free Tier storage safeguard (10 GB free limit -> warn at 7 GB, abort at 8.5 GB).
+    R2_TOTAL_BYTES="$(aws s3api list-objects-v2 \
+      --bucket "$R2_BUCKET" \
+      --prefix "backups/postgres/" \
+      --endpoint-url "$R2_ENDPOINT" \
+      --query 'sum(Contents[].Size) || `0`' \
+      --output text 2>/dev/null || echo "0")"
+    R2_FREE_LIMIT_BYTES=$((10 * 1024 * 1024 * 1024))
+    R2_WARN_BYTES=$((7 * 1024 * 1024 * 1024))
+    R2_CRIT_BYTES=$((85 * R2_FREE_LIMIT_BYTES / 100))
+    if [[ "$R2_TOTAL_BYTES" =~ ^[0-9]+$ ]]; then
+      if [[ "$R2_TOTAL_BYTES" -ge "$R2_CRIT_BYTES" ]]; then
+        echo "ERROR: R2 backup storage reached ${R2_TOTAL_BYTES} bytes (>= 85% of 10 GB free tier). Operator intervention required." >&2
+        exit 1
+      elif [[ "$R2_TOTAL_BYTES" -ge "$R2_WARN_BYTES" ]]; then
+        echo "WARNING: R2 backup storage reached ${R2_TOTAL_BYTES} bytes (>= 70% of 10 GB free tier)." >&2
+      fi
+    fi
+  else
+    echo "ERROR: Unsupported BACKUP_STORAGE_BACKEND='${STORAGE_BACKEND}'. Use 'github_private_repo' or 'r2'." >&2
+    exit 1
   fi
 fi
 

@@ -90,11 +90,11 @@ jobs:
           npm run test:e2e
 
   postgres-migrations-and-dr:
-    name: Isolated PostgreSQL 16 Migrations & Backup/Restore Drill
+    name: Isolated PostgreSQL 17 Migrations & Backup/Restore Drill
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:16-alpine
+        image: postgres:17-alpine
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: ci_ephemeral_pg_password
@@ -116,14 +116,14 @@ jobs:
         with:
           node-version: "24"
 
-      - name: Install PostgreSQL 16 client tools
+      - name: Install PostgreSQL 17 client tools
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq postgresql-common
           sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
-          sudo apt-get install -y -qq postgresql-client-16
-          export PATH="/usr/lib/postgresql/16/bin:$PATH"
-          echo "/usr/lib/postgresql/16/bin" >> "$GITHUB_PATH"
+          sudo apt-get install -y -qq postgresql-client-17
+          export PATH="/usr/lib/postgresql/17/bin:$PATH"
+          echo "/usr/lib/postgresql/17/bin" >> "$GITHUB_PATH"
           pg_dump --version
           psql --version
 
