@@ -33,6 +33,7 @@ export type EdgeEnvConfig = {
     dailyLimit: number;
     monthlyLimit: number;
     transactionalReserve: number;
+    allowedRecipients?: Set<string>;
   };
   security: {
     passwordResetHmacKey: string;
@@ -144,6 +145,12 @@ export function getEdgeConfig(): EdgeEnvConfig {
       .map((s) => s.trim().toLowerCase())
       .filter(Boolean),
   );
+  const emailAllowedRecipients = new Set(
+    env("EMAIL_ALLOWED_RECIPIENTS")
+      .split(",")
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean),
+  );
 
   return {
     environment,
@@ -177,6 +184,7 @@ export function getEdgeConfig(): EdgeEnvConfig {
       dailyLimit,
       monthlyLimit,
       transactionalReserve,
+      allowedRecipients: emailAllowedRecipients,
     },
     security: {
       passwordResetHmacKey: env("PASSWORD_RESET_HMAC_KEY"),

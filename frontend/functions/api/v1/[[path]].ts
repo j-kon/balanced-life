@@ -11,6 +11,9 @@ const FORWARDED_REQUEST_HEADERS = [
   "x-requested-with",
   "x-request-id",
   "x-email-webhook-secret",
+  "svix-id",
+  "svix-timestamp",
+  "svix-signature",
 ];
 
 type PagesEnv = {

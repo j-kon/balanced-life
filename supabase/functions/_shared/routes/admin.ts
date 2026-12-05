@@ -657,9 +657,13 @@ export function registerAdminRoutes(router: EdgeRouter, sql: SqlClient) {
         "Email delivery is currently disabled or sender domain is not yet verified.",
       );
     }
-    const { templateId } = z
-      .object({ templateId: z.string().trim().min(1) })
+    const { templateId, recipientEmail } = z
+      .object({
+        templateId: z.string().trim().min(1),
+        recipientEmail: z.email().max(254).optional(),
+      })
       .parse(ctx.body);
+    const targetEmail = (recipientEmail || admin.email).trim().toLowerCase();
     const [slot] = await sql`
       SELECT * FROM public.reserve_email_quota_slot(
         'transactional',
@@ -677,23 +681,46 @@ export function registerAdminRoutes(router: EdgeRouter, sql: SqlClient) {
         name: admin.name,
         code: "123456",
         orderNumber: "BLP-TEST-0001",
+        amount: "₦3,500",
+        totalAmount: "₦12,500",
+        paymentMethod: "Direct Bank Transfer",
+        receiptNumber: "BLR-TEST-2027-0001",
+        reference: "BLT-TEST-0001 (Sample Only — No Payment Created)",
+        expiresAt: "12 months from activation (Sample)",
         appUrl: ctx.config.appOrigin,
       },
       ctx.config.appOrigin,
     );
+    const idempotencyKey = `admin-test:${admin.id}:${templateId}:${Date.now()}`;
     const res = await sendViaProvider(ctx.config, {
-      to: admin.email,
+      to: targetEmail,
       subject: `[Test] ${rendered.subject}`,
       html: rendered.html,
       text: rendered.text,
-      idempotencyKey: `admin-test:${admin.id}:${templateId}:${Date.now()}`,
+      idempotencyKey,
     });
     if (!res.ok) {
       await sql`SELECT public.release_email_quota_slot()`;
       throw new HttpError(502, res.error || "Test email delivery failed.");
     }
+    const nowIso = new Date().toISOString();
+    await sql`
+      INSERT INTO public.email_queue (
+        admin_id, created_by_admin_id, recipient_email, recipient_name,
+        template_key, channel_kind, subject, html_body, text_body,
+        status, provider_name, provider_message_id, idempotency_key,
+        attempts, sent_at, created_at, updated_at
+      ) VALUES (
+        ${admin.id}, ${admin.id}, ${targetEmail}, ${admin.name},
+        ${templateId}, 'transactional', ${`[Test] ${rendered.subject}`},
+        ${rendered.html}, ${rendered.text},
+        'sent', ${ctx.config.email.provider}, ${res.providerMessageId}, ${idempotencyKey},
+        1, ${nowIso}, ${nowIso}, ${nowIso}
+      )
+      ON CONFLICT (idempotency_key) DO NOTHING
+    `;
     await logAdminAudit(sql, admin, `Sent test email (${templateId})`, "email_test", admin.id);
-    return { ok: true, providerMessageId: res.providerMessageId };
+    return { ok: true, providerMessageId: res.providerMessageId, recipientEmail: targetEmail };
   });
 
   router.post("/api/v1/admin/email/queue/:id/retry", async (ctx) => {

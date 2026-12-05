@@ -523,6 +523,18 @@ export async function sendViaProvider(
       retryable: false,
     };
   }
+  if (
+    config.email.allowedRecipients &&
+    config.email.allowedRecipients.size > 0 &&
+    !config.email.allowedRecipients.has(msg.to.trim().toLowerCase())
+  ) {
+    return {
+      ok: false,
+      providerMessageId: "",
+      error: "Recipient is not in the controlled email test allowlist.",
+      retryable: false,
+    };
+  }
   if (config.email.provider === "resend") {
     const headers: Record<string, string> = {
       Authorization: `Bearer ${config.email.apiKey}`,
