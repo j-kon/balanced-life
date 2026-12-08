@@ -40,6 +40,6 @@ export async function withTransaction<T>(
   sql: SqlClient,
   fn: (tx: postgres.TransactionSql) => Promise<T>,
 ): Promise<T> {
-  return await sql.begin(async (tx) => await fn(tx));
+  return (await sql.begin(async (tx) => await fn(tx))) as T;
 }
 
