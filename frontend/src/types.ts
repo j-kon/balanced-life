@@ -293,6 +293,12 @@ export type DigitalPurchaseRecord = {
   verifiedAt: string | null;
   createdAt: string;
   updatedAt: string;
+  bankTransferId?: number | null;
+  bankTransferStatus?: string | null;
+  clarificationMessage?: string;
+  submissionCount?: number;
+  receiptNumber?: string | null;
+  submittedAt?: string | null;
 };
 
 export type PrintedOrderItemRecord = {

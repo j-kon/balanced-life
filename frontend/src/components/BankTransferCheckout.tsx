@@ -145,6 +145,7 @@ export function BankTransferPanel({
   const [activePayment, setActivePayment] = useState<BankTransferPaymentItem | null>(null);
   const [copiedField, setCopiedField] = useState("");
   const [busy, setBusy] = useState(false);
+  const [confirmCancel, setConfirmCancel] = useState(false);
   const [error, setError] = useState("");
 
   // Submission form state
@@ -319,9 +320,36 @@ export function BankTransferPanel({
         receipt: receiptFile,
       });
       setActivePayment(res.payment);
+      setConfirmCancel(false);
       toast(
         res.message ||
           "Transfer details submitted. Our finance team will verify cleared funds in our bank account.",
+      );
+      await loadData();
+      onCompleted?.();
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCancelIncomplete = async () => {
+    if (!activePayment) return;
+    setBusy(true);
+    setError("");
+    try {
+      const res = await api<{ message?: string }>(
+        `/bank-transfers/${activePayment.id}/cancel`,
+        {
+          reason: "Cancelled incomplete checkout before making transfer.",
+        },
+      );
+      setActivePayment(null);
+      setConfirmCancel(false);
+      toast(
+        res.message ||
+          "Incomplete payment reference cancelled and retained for reconciliation.",
       );
       await loadData();
       onCompleted?.();
@@ -362,9 +390,25 @@ export function BankTransferPanel({
     ["awaiting_transfer", "clarification_requested", "partial_payment", "rejected"].includes(
       activePayment.status,
     );
+  const canCancelIncomplete =
+    activePayment &&
+    orderKind === "digital_edition" &&
+    ["awaiting_transfer", "clarification_requested"].includes(activePayment.status) &&
+    !activePayment.submittedAt;
+
+  const formatCreatedDate = (iso?: string | null) => {
+    if (!iso) return "—";
+    const ts = Date.parse(iso);
+    if (!Number.isFinite(ts)) return "—";
+    return new Date(ts).toLocaleDateString("en-GB", {
+      day: "2-digit",
+      month: "short",
+      year: "numeric",
+    });
+  };
 
   return (
-    <section className="panel bt-panel" aria-labelledby="bt-heading">
+    <section id="bank-transfer-panel" className="panel bt-panel" aria-labelledby="bt-heading">
       <div className="bt-header">
         <span className="pill">
           <Landmark size={14} aria-hidden="true" /> Direct Bank Transfer (NGN)
@@ -407,6 +451,25 @@ export function BankTransferPanel({
       ) : (
         <div className="bt-active-flow">
           <PaymentStatusTimeline status={activePayment.status} />
+
+          <div className="bt-bank-card" style={{ marginBottom: "1rem" }}>
+            <div className="bt-kv">
+              <span>Payment Reference</span>
+              <strong className="mono">{activePayment.paymentReference || "—"}</strong>
+            </div>
+            <div className="bt-kv">
+              <span>Created Date</span>
+              <strong>{formatCreatedDate(activePayment.createdAt)}</strong>
+            </div>
+            <div className="bt-kv">
+              <span>Expected Amount</span>
+              <strong>{money(activePayment.expectedAmountKobo)}</strong>
+            </div>
+            <div className="bt-kv">
+              <span>Current Status</span>
+              <span className="pill">{activePayment.status.replace(/_/g, " ")}</span>
+            </div>
+          </div>
 
           {activePayment.status === "clarification_requested" && (
             <div className="bt-alert warning" role="alert">
@@ -502,11 +565,13 @@ export function BankTransferPanel({
 
           {canSubmit && (
             <form className="bt-form" onSubmit={handleSubmitProof}>
-              <h3>I have made the transfer</h3>
+              <h3>Submit Your Bank Transfer Details</h3>
               <p className="muted">
-                Uploading a receipt helps our team locate your transfer faster,
-                but access is only activated after funds are confirmed in our
-                bank account.
+                <strong>Already transferred {money(activePayment.expectedAmountKobo)}?</strong>{" "}
+                You do not need to make another transfer — enter your transfer details
+                and upload your receipt below using your existing reference{" "}
+                <span className="mono">{activePayment.paymentReference}</span>. Access
+                is activated once our finance team confirms cleared funds in our bank account.
               </p>
 
               <div className="bt-form-grid">
@@ -593,6 +658,57 @@ export function BankTransferPanel({
               </button>
             </form>
           )}
+
+          {canCancelIncomplete && (
+            <div style={{ marginTop: "1rem", paddingTop: "1rem", borderTop: "1px solid var(--border)" }}>
+              {!confirmCancel ? (
+                <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: "0.75rem" }}>
+                  <span className="muted" style={{ fontSize: "0.88rem" }}>
+                    Haven&apos;t sent a transfer yet and want a fresh reference?
+                  </span>
+                  <button
+                    type="button"
+                    className="button outline small"
+                    disabled={busy}
+                    onClick={() => setConfirmCancel(true)}
+                  >
+                    Cancel &amp; Restart Checkout
+                  </button>
+                </div>
+              ) : (
+                <div className="bt-alert warning" role="alert">
+                  <AlertCircle size={18} aria-hidden="true" />
+                  <div>
+                    <strong>Only cancel if you have NOT made a transfer yet.</strong>
+                    <p>
+                      If you already transferred {money(activePayment.expectedAmountKobo)},
+                      keep reference <strong className="mono">{activePayment.paymentReference}</strong>{" "}
+                      and submit your transfer details above. Cancelling retains this
+                      record for reconciliation and prevents duplicate allocation.
+                    </p>
+                    <div className="actions" style={{ marginTop: "0.65rem" }}>
+                      <button
+                        type="button"
+                        className="button outline small"
+                        disabled={busy}
+                        onClick={() => setConfirmCancel(false)}
+                      >
+                        Keep This Reference
+                      </button>
+                      <button
+                        type="button"
+                        className="button small"
+                        disabled={busy}
+                        onClick={handleCancelIncomplete}
+                      >
+                        {busy ? "Cancelling…" : "Yes, Cancel & Start Fresh"}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
         </div>
       )}
 
@@ -605,11 +721,11 @@ export function BankTransferPanel({
                 <div>
                   <strong className="mono">{item.paymentReference}</strong>
                   <div className="muted">
-                    {money(item.expectedAmountKobo)} · Status:{" "}
+                    {formatCreatedDate(item.createdAt)} · {money(item.expectedAmountKobo)} · Status:{" "}
                     <strong>{item.status.replace(/_/g, " ")}</strong>
                   </div>
                 </div>
-                {["verified", "access_activated"].includes(item.status) && (
+                {["verified", "access_activated"].includes(item.status) ? (
                   <button
                     type="button"
                     className="button outline small"
@@ -617,7 +733,19 @@ export function BankTransferPanel({
                   >
                     <FileText size={14} aria-hidden="true" /> Receipt
                   </button>
-                )}
+                ) : ["awaiting_transfer", "clarification_requested", "partial_payment", "rejected"].includes(item.status) ? (
+                  <button
+                    type="button"
+                    className="button small"
+                    onClick={() => {
+                      setActivePayment(item);
+                      setAmountNaira(String(Math.round(item.expectedAmountKobo / 100)));
+                      setConfirmCancel(false);
+                    }}
+                  >
+                    Resume
+                  </button>
+                ) : null}
               </div>
             ))}
           </div>

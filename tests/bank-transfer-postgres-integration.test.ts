@@ -1360,4 +1360,112 @@ if (!PG_URL) {
     assert.ok(totalDays >= 725, `Expected full 24-month entitlement (~730d), got ${totalDays.toFixed(1)}d`);
     assert.equal(Number(ent.renewal_count), 1);
   });
+
+  test("11. /me/digital-edition maps camelCase purchase details, resumes clarification_requested, and safely cancels unsubmitted checkout while retaining audit history", async () => {
+    const nowIso = new Date().toISOString();
+    const [resumeUserRow] = await sql`
+      INSERT INTO public.users (name, email, password_hash, role, status, age_group, created_at, updated_at)
+      VALUES ('Resume Tester', 'resume-tester@example.com', 'hash', 'reader', 'active', 'adult_mentor', ${nowIso}, ${nowIso})
+      RETURNING id, name, email
+    `;
+    const resumeUser = {
+      id: Number(resumeUserRow.id),
+      name: String(resumeUserRow.name),
+      email: String(resumeUserRow.email),
+    };
+
+    const init = await invoke("POST", "/api/v1/bank-transfers/initiate", {
+      user: resumeUser,
+      body: { orderKind: "digital_edition" },
+    });
+    assert.equal(init.status, 200);
+    const payment = init.json.payment as { id: number; paymentReference: string };
+
+    // Admin requests clarification before submission
+    const clar = await invoke("POST", `/api/v1/admin/bank-transfers/${payment.id}/review`, {
+      admin: financeAdmin,
+      body: {
+        action: "request_clarification",
+        message: "Please confirm your transfer reference and upload a clear receipt.",
+      },
+    });
+    assert.equal(clar.status, 200);
+
+    // /me/digital-edition returns properly mapped camelCase purchase + linked bankTransferStatus
+    const meDig = await invoke("GET", "/api/v1/me/digital-edition", { user: resumeUser });
+    assert.equal(meDig.status, 200);
+    const purchases = meDig.json.purchases as Array<Record<string, unknown>>;
+    assert.equal(purchases.length, 1);
+    assert.equal(purchases[0].reference, payment.paymentReference);
+    assert.equal(purchases[0].amountKobo, 350000);
+    assert.equal(purchases[0].paymentMethod, "bank_transfer");
+    assert.ok(typeof purchases[0].createdAt === "string" && purchases[0].createdAt.length > 0);
+    assert.equal(purchases[0].bankTransferId, payment.id);
+    assert.equal(purchases[0].bankTransferStatus, "clarification_requested");
+    assert.equal(
+      purchases[0].clarificationMessage,
+      "Please confirm your transfer reference and upload a clear receipt.",
+    );
+
+    // Calling initiate while clarification_requested cleanly resumes the existing reference
+    const resumed = await invoke("POST", "/api/v1/bank-transfers/initiate", {
+      user: resumeUser,
+      body: { orderKind: "digital_edition" },
+    });
+    assert.equal(resumed.status, 200);
+    assert.equal(resumed.json.reused, true);
+    assert.equal((resumed.json.payment as { id: number }).id, payment.id);
+
+    // Safe cancellation before submission retains both records and logs an audit event
+    const cancelled = await invoke("POST", `/api/v1/bank-transfers/${payment.id}/cancel`, {
+      user: resumeUser,
+      body: { reason: "Did not transfer yet; restarting checkout." },
+    });
+    assert.equal(cancelled.status, 200);
+
+    const [btpAfter] = await sql`SELECT status, payment_reference FROM public.bank_transfer_payments WHERE id = ${payment.id}`;
+    assert.equal(btpAfter.status, "cancelled");
+    assert.equal(btpAfter.payment_reference, payment.paymentReference);
+
+    const [dpAfter] = await sql`SELECT status FROM public.digital_purchases WHERE reference = ${payment.paymentReference}`;
+    assert.equal(dpAfter.status, "failed");
+
+    const auditRows = await sql`
+      SELECT event_type, from_status, to_status
+      FROM public.bank_transfer_audit_events
+      WHERE payment_id = ${payment.id} AND event_type = 'cancelled_by_customer'
+    `;
+    assert.equal(auditRows.length, 1);
+    assert.equal(auditRows[0].from_status, "clarification_requested");
+    assert.equal(auditRows[0].to_status, "cancelled");
+
+    // Restarting after cancellation generates a fresh reference without deleting the old one
+    const restarted = await invoke("POST", "/api/v1/bank-transfers/initiate", {
+      user: resumeUser,
+      body: { orderKind: "digital_edition" },
+    });
+    assert.equal(restarted.status, 200);
+    assert.equal(restarted.json.reused, false);
+    const freshPayment = restarted.json.payment as { id: number; paymentReference: string };
+    assert.notEqual(freshPayment.id, payment.id);
+
+    // Once transfer proof is submitted, cancellation MUST be blocked (409)
+    const sub = await invoke("POST", `/api/v1/bank-transfers/${freshPayment.id}/submit`, {
+      user: resumeUser,
+      body: {
+        senderName: "Resume Tester",
+        senderBank: "Access Bank",
+        amountKobo: 350000,
+        transactionReference: "NIP-RESUME-SUBMIT-001",
+        transferDate: "2026-12-08T05:00",
+      },
+    });
+    assert.equal(sub.status, 200);
+
+    const blockedCancel = await invoke("POST", `/api/v1/bank-transfers/${freshPayment.id}/cancel`, {
+      user: resumeUser,
+      body: {},
+    });
+    assert.equal(blockedCancel.status, 409);
+  });
 }

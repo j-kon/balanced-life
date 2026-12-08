@@ -11,6 +11,7 @@ import { tokenHash } from "../crypto.ts";
 import { isBankTransferAllowedForUser } from "../config.ts";
 import { getAppSettings } from "../settings.ts";
 import {
+  cancelIncompleteBankTransfer,
   formatBankAccount,
   formatBankTransferPayment,
   importAndReconcileBankStatementCsv,
@@ -125,6 +126,22 @@ export function registerBankTransferRoutes(router: EdgeRouter, sql: SqlClient) {
       transferDate: data.transferDate,
       customerNote: data.customerNote,
       receipt: data.receipt ?? null,
+    });
+  });
+
+  router.post("/api/v1/bank-transfers/:id/cancel", async (ctx) => {
+    const user = requireUser(ctx);
+    const paymentId = z.coerce.number().int().positive().parse(ctx.params.id);
+    const data = z
+      .object({
+        reason: z.string().trim().max(240).optional(),
+      })
+      .parse(ctx.body || {});
+    return await cancelIncompleteBankTransfer(sql, {
+      paymentId,
+      userId: user.id,
+      userEmail: user.email,
+      reason: data.reason,
     });
   });
 

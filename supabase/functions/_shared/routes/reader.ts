@@ -568,13 +568,63 @@ export function registerReaderRoutes(router: EdgeRouter, sql: SqlClient) {
 
   router.get("/api/v1/me/digital-edition", async (ctx) => {
     const user = requireUser(ctx);
-    const [access, purchases, entitlements, settings, enabledAccounts] = await Promise.all([
+    const [access, rawPurchases, entitlements, settings, enabledAccounts] = await Promise.all([
       getReaderAccessSummary(sql, user.id),
-      sql`SELECT * FROM public.digital_purchases WHERE user_id = ${user.id} ORDER BY id DESC LIMIT 10`,
+      sql`
+        SELECT dp.*,
+               btp.id AS btp_id,
+               btp.payment_reference AS btp_payment_reference,
+               btp.status AS btp_status,
+               btp.transaction_reference AS btp_transaction_reference,
+               btp.clarification_message AS btp_clarification_message,
+               btp.submission_count AS btp_submission_count,
+               btp.receipt_number AS btp_receipt_number,
+               btp.submitted_at AS btp_submitted_at
+        FROM public.digital_purchases dp
+        LEFT JOIN LATERAL (
+          SELECT id, payment_reference, status, transaction_reference,
+                 clarification_message, submission_count, receipt_number, submitted_at
+          FROM public.bank_transfer_payments
+          WHERE digital_purchase_id = dp.id
+          ORDER BY id DESC
+          LIMIT 1
+        ) btp ON true
+        WHERE dp.user_id = ${user.id}
+        ORDER BY dp.id DESC
+        LIMIT 10
+      `,
       sql`SELECT * FROM public.digital_entitlements WHERE user_id = ${user.id} ORDER BY id DESC LIMIT 1`,
       getAppSettings(sql),
       sql`SELECT COUNT(*)::int AS enabled_count FROM public.bank_accounts WHERE enabled = true AND currency = 'NGN'`,
     ]);
+    const purchases = rawPurchases.map((r) => ({
+      id: Number(r.id),
+      userId: Number(r.user_id),
+      productCode: String(r.product_code || "digital_2027"),
+      productName: String(r.product_name || "The Balanced Life Devotional — 2027 Digital Edition"),
+      amountKobo: Number(r.amount_kobo || 0),
+      currency: String(r.currency || "NGN"),
+      paymentMethod: String(r.payment_method || "bank_transfer"),
+      reference: String(r.btp_payment_reference || r.reference || ""),
+      transferReference: String(r.btp_transaction_reference || r.transfer_reference || ""),
+      payerNote: String(r.payer_note || ""),
+      status: String(r.status || "pending"),
+      startsAt: r.period_start_at ? String(r.period_start_at) : null,
+      expiresAt: r.period_end_at ? String(r.period_end_at) : null,
+      adminNotes: String(r.admin_notes || ""),
+      verifiedAt: r.verified_at ? String(r.verified_at) : null,
+      createdAt: String(r.created_at || ""),
+      updatedAt: String(r.updated_at || ""),
+      bankTransferId: r.btp_id ? Number(r.btp_id) : null,
+      bankTransferStatus: r.btp_status ? String(r.btp_status) : null,
+      clarificationMessage: String(r.btp_clarification_message || ""),
+      submissionCount:
+        r.btp_submission_count !== null && r.btp_submission_count !== undefined
+          ? Number(r.btp_submission_count)
+          : 0,
+      receiptNumber: r.btp_receipt_number ? String(r.btp_receipt_number) : null,
+      submittedAt: r.btp_submitted_at ? String(r.btp_submitted_at) : null,
+    }));
     const bankTransferAvailable = Boolean(
       settings.bankTransferEnabled &&
         Number(enabledAccounts[0]?.enabled_count || 0) > 0 &&

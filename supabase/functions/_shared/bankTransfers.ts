@@ -320,7 +320,7 @@ export async function initiateBankTransfer(
       `;
       if (existingOpen.length > 0) {
         const openRow = existingOpen[0];
-        if (String(openRow.status) === "awaiting_transfer") {
+        if (["awaiting_transfer", "clarification_requested"].includes(String(openRow.status))) {
           const [openAccount] = await tx`
             SELECT * FROM public.bank_accounts WHERE id = ${Number(openRow.bank_account_id)} LIMIT 1
           `;
@@ -1813,4 +1813,117 @@ export async function importAndReconcileBankStatementCsv(
     importRecord: saved.importRecord,
     lines: saved.lines,
   };
+}
+
+/**
+ * Safely cancels an incomplete, unsubmitted digital bank transfer so the customer
+ * can restart checkout with a fresh reference when no transfer has been made yet.
+ * Retains both bank_transfer_payments and digital_purchases permanently for audit
+ * and reconciliation, and blocks cancellation if proof, verification, or bank
+ * statement allocation already exists.
+ */
+export async function cancelIncompleteBankTransfer(
+  sql: SqlClient,
+  params: {
+    paymentId: number;
+    userId: number;
+    userEmail: string;
+    reason?: string;
+  },
+) {
+  const nowIso = new Date().toISOString();
+  const note =
+    (params.reason || "").trim().slice(0, 240) ||
+    "Cancelled incomplete checkout by customer before transfer proof submission.";
+
+  return await sql.begin(async (tx) => {
+    const [payment] = await tx`
+      SELECT * FROM public.bank_transfer_payments
+      WHERE id = ${params.paymentId}
+      FOR UPDATE
+    `;
+    if (!payment) {
+      throw new HttpError(404, "Bank transfer payment not found.");
+    }
+    if (!payment.user_id || Number(payment.user_id) !== params.userId) {
+      throw new HttpError(403, "You do not have permission to cancel this payment.");
+    }
+    if (String(payment.order_kind) !== "digital_edition") {
+      throw new HttpError(400, "Only incomplete digital edition bank transfers can be cancelled here.");
+    }
+    const currentStatus = String(payment.status || "");
+    if (!["awaiting_transfer", "clarification_requested"].includes(currentStatus)) {
+      throw new HttpError(
+        409,
+        "Only incomplete transfers awaiting submission can be cancelled. Contact support if you need assistance.",
+      );
+    }
+    if (
+      Number(payment.submission_count || 0) > 0 ||
+      Boolean(payment.funds_received_confirmed) ||
+      Boolean(payment.verified_at) ||
+      Boolean(payment.activated_at)
+    ) {
+      throw new HttpError(
+        409,
+        "Transfer details or verification already exist for this reference, so it cannot be cancelled.",
+      );
+    }
+
+    const allocations = await tx`
+      SELECT id FROM public.bank_transaction_allocations
+      WHERE payment_id = ${params.paymentId}
+      LIMIT 1
+    `;
+    if (allocations.length > 0) {
+      throw new HttpError(
+        409,
+        "This payment reference already has a bank reconciliation record and cannot be cancelled.",
+      );
+    }
+
+    const [updated] = await tx`
+      UPDATE public.bank_transfer_payments
+      SET status = 'cancelled',
+          customer_note = CASE
+            WHEN COALESCE(customer_note, '') = '' THEN ${note}
+            ELSE customer_note || ' | ' || ${note}
+          END,
+          updated_at = ${nowIso}
+      WHERE id = ${params.paymentId}
+      RETURNING *
+    `;
+
+    if (payment.digital_purchase_id) {
+      await tx`
+        UPDATE public.digital_purchases
+        SET status = 'failed',
+            payer_note = ${note},
+            updated_at = ${nowIso}
+        WHERE id = ${Number(payment.digital_purchase_id)}
+          AND status IN ('pending', 'verifying_transfer')
+      `;
+    }
+
+    await tx`
+      INSERT INTO public.bank_transfer_audit_events (
+        payment_id, actor_type, actor_id, actor_label, event_type,
+        from_status, to_status, detail, created_at
+      ) VALUES (
+        ${params.paymentId}, 'reader', ${params.userId}, ${params.userEmail},
+        'cancelled_by_customer', ${currentStatus}, 'cancelled', ${note}, ${nowIso}
+      )
+    `;
+
+    const [account] = await tx`
+      SELECT * FROM public.bank_accounts WHERE id = ${Number(updated.bank_account_id)} LIMIT 1
+    `;
+
+    return {
+      ok: true,
+      payment: formatBankTransferPayment(updated, account),
+      message:
+        "Previous incomplete reference cancelled and retained for reconciliation. You may now start a fresh transfer checkout.",
+    };
+  });
 }

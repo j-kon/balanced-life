@@ -13,6 +13,47 @@ import type {
   PrintedOrderRecord,
 } from "../../types";
 
+const ACTIONABLE_TRANSFER_STATUSES = new Set([
+  "awaiting_transfer",
+  "clarification_requested",
+  "partial_payment",
+  "rejected",
+]);
+
+function formatDateSafe(value?: string | null): string {
+  if (!value) return "—";
+  const ts = Date.parse(value);
+  if (!Number.isFinite(ts)) return "—";
+  return new Date(ts).toLocaleDateString("en-GB", {
+    day: "2-digit",
+    month: "short",
+    year: "numeric",
+  });
+}
+
+function formatPurchaseStatus(p: DigitalPurchaseRecord): string {
+  const raw = (p.bankTransferStatus || p.status || "pending").toLowerCase();
+  const labels: Record<string, string> = {
+    awaiting_transfer: "Awaiting Transfer",
+    submitted: "Submitted",
+    under_verification: "Under Verification",
+    clarification_requested: "Clarification Requested",
+    partial_payment: "Partial Payment",
+    overpayment_review: "Overpayment Review",
+    verified: "Verified",
+    access_activated: "Access Activated",
+    rejected: "Rejected",
+    refunded: "Refunded",
+    cancelled: "Cancelled",
+    pending: "Pending",
+    verifying_transfer: "Under Verification",
+    succeeded: "Confirmed",
+    failed: "Cancelled / Incomplete",
+    revoked: "Revoked",
+  };
+  return labels[raw] || raw.replace(/_/g, " ");
+}
+
 export function SubscriptionPage() {
   const { config } = useApp();
   const digital = useData<{
@@ -26,6 +67,17 @@ export function SubscriptionPage() {
     printedOrders?: PrintedOrderRecord[];
   }>("/me/subscription");
   const verificationError = "";
+
+  const scrollToTransferPanel = () => {
+    const el = document.getElementById("bank-transfer-panel");
+    if (el) {
+      el.scrollIntoView({ behavior: "smooth", block: "start" });
+      const firstInput = el.querySelector<HTMLInputElement>("form input");
+      if (firstInput) {
+        setTimeout(() => firstInput.focus({ preventScroll: true }), 350);
+      }
+    }
+  };
 
   const active = digital.data?.active || legacy.data?.subscription?.active;
   const ent = digital.data?.entitlement;
@@ -228,31 +280,75 @@ export function SubscriptionPage() {
                     <th>Amount</th>
                     <th>Access Window</th>
                     <th>Status</th>
+                    <th>Action</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {digital.data.purchases.map((p) => (
-                    <tr key={p.id}>
-                      <td>
-                        {new Date(p.createdAt).toLocaleDateString("en-GB")}
-                      </td>
-                      <td className="reference">{p.reference}</td>
-                      <td>
-                        {p.paymentMethod === "complimentary"
-                          ? "Complimentary"
-                          : "Bank Transfer"}
-                      </td>
-                      <td>{money(p.amountKobo)}</td>
-                      <td>
-                        {p.startsAt && p.expiresAt
-                          ? `${new Date(p.startsAt).toLocaleDateString("en-GB")} → ${new Date(p.expiresAt).toLocaleDateString("en-GB")}`
-                          : "Upon verification"}
-                      </td>
-                      <td>
-                        <span className="pill">{p.status}</span>
-                      </td>
-                    </tr>
-                  ))}
+                  {digital.data.purchases.map((p) => {
+                    const effectiveStatus = (p.bankTransferStatus || p.status || "pending").toLowerCase();
+                    const isActionable =
+                      ACTIONABLE_TRANSFER_STATUSES.has(effectiveStatus) ||
+                      (p.status === "pending" && !p.bankTransferStatus);
+                    const isVerified = ["verified", "access_activated", "succeeded"].includes(effectiveStatus);
+                    return (
+                      <tr key={p.id}>
+                        <td>{formatDateSafe(p.createdAt)}</td>
+                        <td className="reference">{p.reference || "—"}</td>
+                        <td>
+                          {p.paymentMethod === "complimentary"
+                            ? "Complimentary"
+                            : "Bank Transfer"}
+                        </td>
+                        <td>{money(p.amountKobo)}</td>
+                        <td>
+                          {p.startsAt && p.expiresAt
+                            ? `${formatDateSafe(p.startsAt)} → ${formatDateSafe(p.expiresAt)}`
+                            : effectiveStatus === "cancelled" || p.status === "failed"
+                              ? "Not activated"
+                              : "Upon verification"}
+                        </td>
+                        <td>
+                          <span className="pill">{formatPurchaseStatus(p)}</span>
+                          {p.clarificationMessage && isActionable && (
+                            <div className="muted" style={{ fontSize: "0.82rem", marginTop: "0.3rem", maxWidth: "240px" }}>
+                              {p.clarificationMessage}
+                            </div>
+                          )}
+                        </td>
+                        <td>
+                          {isActionable ? (
+                            <button
+                              type="button"
+                              className="button small"
+                              onClick={scrollToTransferPanel}
+                            >
+                              {effectiveStatus === "clarification_requested"
+                                ? "Submit Transfer Proof"
+                                : "Resume Payment"}
+                            </button>
+                          ) : isVerified ? (
+                            <button
+                              type="button"
+                              className="button outline small"
+                              onClick={scrollToTransferPanel}
+                            >
+                              View Receipt
+                            </button>
+                          ) : effectiveStatus === "submitted" || effectiveStatus === "under_verification" ? (
+                            <button
+                              type="button"
+                              className="button outline small"
+                              onClick={scrollToTransferPanel}
+                            >
+                              View Status
+                            </button>
+                          ) : (
+                            <span className="muted">—</span>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -271,6 +367,14 @@ export function SubscriptionPage() {
               reference, your payment history will appear here.
             </Empty>
           )}
+
+          <BankTransferPanel
+            orderKind="digital_edition"
+            onCompleted={() => {
+              digital.reload();
+              legacy.reload();
+            }}
+          />
 
           <h2 id="orders">Your Printed Book Orders</h2>
           {legacy.data.printedOrders &&
@@ -334,8 +438,6 @@ export function SubscriptionPage() {
               quotes and status updates here.
             </Empty>
           )}
-
-          <BankTransferPanel orderKind="digital_edition" />
 
           {legacy.data.payments.length > 0 && (
             <details className="panel">
