@@ -1368,10 +1368,16 @@ if (!PG_URL) {
       VALUES ('Resume Tester', 'resume-tester@example.com', 'hash', 'reader', 'active', 'adult_mentor', ${nowIso}, ${nowIso})
       RETURNING id, name, email
     `;
-    const resumeUser = {
+    const resumeUser: PublicUser = {
       id: Number(resumeUserRow.id),
       name: String(resumeUserRow.name),
       email: String(resumeUserRow.email),
+      role: "reader",
+      status: "active",
+      ageGroup: "adult_mentor",
+      guardianConsentConfirmed: true,
+      onboardingCompletedAt: nowIso,
+      createdAt: nowIso,
     };
 
     const init = await invoke("POST", "/api/v1/bank-transfers/initiate", {
