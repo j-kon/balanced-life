@@ -45,6 +45,47 @@ export function sha256Hex(input: string | Uint8Array): string {
   return createHash("sha256").update(input).digest("hex");
 }
 
+const utf8Encoder = new TextEncoder();
+
+export function utf8ByteLength(input: string): number {
+  return utf8Encoder.encode(input).byteLength;
+}
+
+export function decodeBase64ToBytes(rawBase64: string): Uint8Array {
+  const clean = rawBase64
+    .trim()
+    .replace(/^data:[^;]+;base64,/, "")
+    .replace(/\s+/g, "");
+  if (!clean) {
+    throw new HttpError(400, "Receipt file content is empty.");
+  }
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(clean) || clean.length % 4 === 1) {
+    throw new HttpError(400, "Receipt file contains invalid base64 data.");
+  }
+  const padded = clean.length % 4 === 0 ? clean : clean + "=".repeat(4 - (clean.length % 4));
+  let binary: string;
+  try {
+    binary = atob(padded);
+  } catch {
+    throw new HttpError(400, "Receipt file contains invalid base64 data.");
+  }
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+export function encodeBytesToBase64(bytes: Uint8Array): string {
+  const chunkSize = 0x8000;
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const slice = bytes.subarray(i, i + chunkSize);
+    binary += String.fromCharCode(...slice);
+  }
+  return btoa(binary);
+}
+
 export function validateReceiptUpload(input: {
   fileName: string;
   mimeType: string;
@@ -69,34 +110,26 @@ export function validateReceiptUpload(input: {
     throw new HttpError(400, "Receipt must be a PNG, JPEG, or PDF file.");
   }
 
-  const cleanB64 = input.contentBase64
-    .trim()
-    .replace(/^data:[^;]+;base64,/, "")
-    .replace(/\s+/g, "");
-  if (!cleanB64) {
-    throw new HttpError(400, "Receipt file content is empty.");
-  }
-
-  const buf = Buffer.from(cleanB64, "base64");
-  if (buf.length === 0 || buf.length > MAX_RECEIPT_BYTES) {
+  const bytes = decodeBase64ToBytes(input.contentBase64);
+  if (bytes.length === 0 || bytes.length > MAX_RECEIPT_BYTES) {
     throw new HttpError(400, "Receipt file must be between 1 byte and 2 MB.");
   }
 
   // Strict magic-byte verification (never trust Content-Type or file extension alone)
   const isPng =
-    buf.length >= 8 &&
-    buf[0] === 0x89 &&
-    buf[1] === 0x50 &&
-    buf[2] === 0x4e &&
-    buf[3] === 0x47;
+    bytes.length >= 8 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47;
   const isJpeg =
-    buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+    bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
   const isPdf =
-    buf.length >= 4 &&
-    buf[0] === 0x25 &&
-    buf[1] === 0x50 &&
-    buf[2] === 0x44 &&
-    buf[3] === 0x46;
+    bytes.length >= 4 &&
+    bytes[0] === 0x25 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x44 &&
+    bytes[3] === 0x46;
 
   if (
     (mimeType === "image/png" && !isPng) ||
@@ -116,9 +149,9 @@ export function validateReceiptUpload(input: {
   return {
     fileName: safeName,
     mimeType,
-    sizeBytes: buf.length,
-    sha256: sha256Hex(buf),
-    contentBase64: buf.toString("base64"),
+    sizeBytes: bytes.length,
+    sha256: sha256Hex(bytes),
+    contentBase64: encodeBytesToBase64(bytes),
   };
 }
 
@@ -657,7 +690,7 @@ export async function submitBankTransferProof(
         params.maxStorageBytes && params.maxStorageBytes > 0
           ? params.maxStorageBytes
           : MAX_TOTAL_RECEIPT_STORAGE_BYTES;
-      const incomingEncodedBytes = Buffer.byteLength(validatedReceipt.contentBase64, "utf8");
+      const incomingEncodedBytes = utf8ByteLength(validatedReceipt.contentBase64);
       const [storageUsage] = await tx`
         SELECT COALESCE(SUM(octet_length(content_base64)), 0)::bigint AS total_encoded_bytes
         FROM public.bank_transfer_receipts

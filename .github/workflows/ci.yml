@@ -47,6 +47,14 @@ jobs:
       - name: Run Resend email, templates, webhook & password recovery tests
         run: ./node_modules/.bin/tsx --test tests/email-resend-recovery.test.ts
 
+      - name: Setup Deno for Edge Runtime regression tests
+        uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+
+      - name: Run actual Deno Edge Runtime regression tests
+        run: deno test --config supabase/functions/balanced-life-api/deno.json --allow-env --allow-read tests/deno-edge-runtime.test.ts
+
       - name: Audit production dependencies
         run: npm audit --omit=dev
 

@@ -306,7 +306,7 @@ export function BankTransferPanel({
     setError("");
     try {
       const res = await api<{
-        payment: BankTransferPaymentItem;
+        payment?: BankTransferPaymentItem;
         message?: string;
       }>(`/bank-transfers/${activePayment.id}/submit`, {
         senderName,
@@ -319,7 +319,13 @@ export function BankTransferPanel({
         bulkOrderToken,
         receipt: receiptFile,
       });
+      if (!res?.payment?.id || !res.payment.submittedAt) {
+        throw new Error(
+          "Your transfer details could not be confirmed by the server. Your entries have been kept below — please try again.",
+        );
+      }
       setActivePayment(res.payment);
+      setReceiptFile(null);
       setConfirmCancel(false);
       toast(
         res.message ||
@@ -328,7 +334,12 @@ export function BankTransferPanel({
       await loadData();
       onCompleted?.();
     } catch (err) {
-      setError((err as Error).message);
+      const msg =
+        err instanceof Error && err.message
+          ? err.message
+          : "Transfer submission failed. Your entered details have been kept below so you can retry.";
+      setError(msg);
+      toast("Submission failed — please review the error message and try again.");
     } finally {
       setBusy(false);
     }
@@ -652,6 +663,8 @@ export function BankTransferPanel({
                   placeholder="Any helpful context for our finance team"
                 />
               </label>
+
+              <ErrorBox message={error} />
 
               <button type="submit" className="button" disabled={busy}>
                 {busy ? "Submitting…" : "Submit Transfer Details"}

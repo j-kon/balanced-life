@@ -3,6 +3,8 @@ import {
   AlertTriangle,
   CheckCircle2,
   Clock,
+  Download,
+  ExternalLink,
   Eye,
   FileSpreadsheet,
   History,
@@ -169,6 +171,32 @@ export function BankTransferVerificationSection({
     dataUrl: string;
     sha256: string;
   } | null>(null);
+  const [detailReceiptBlobUrl, setDetailReceiptBlobUrl] = useState<string>("");
+
+  useEffect(() => {
+    if (!detailReceipt?.dataUrl) {
+      setDetailReceiptBlobUrl("");
+      return;
+    }
+    let objectUrl = "";
+    try {
+      const commaIdx = detailReceipt.dataUrl.indexOf(",");
+      const b64 = commaIdx >= 0 ? detailReceipt.dataUrl.slice(commaIdx + 1) : detailReceipt.dataUrl;
+      const bin = atob(b64);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i += 1) {
+        bytes[i] = bin.charCodeAt(i);
+      }
+      const blob = new Blob([bytes], { type: detailReceipt.mimeType || "application/octet-stream" });
+      objectUrl = URL.createObjectURL(blob);
+      setDetailReceiptBlobUrl(objectUrl);
+    } catch {
+      setDetailReceiptBlobUrl("");
+    }
+    return () => {
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [detailReceipt]);
   const [clarifyMessage, setClarifyMessage] = useState(
     "Please confirm your transfer reference and upload a clear receipt.",
   );
@@ -1188,15 +1216,34 @@ export function BankTransferVerificationSection({
                     <div className="muted mono" style={{ fontSize: "0.78rem", overflowWrap: "anywhere" }}>
                       {detailReceipt.fileName} · SHA-256: {detailReceipt.sha256}
                     </div>
+                    <div className="actions" style={{ gap: "0.5rem" }}>
+                      <a
+                        className="button outline small"
+                        href={detailReceiptBlobUrl || detailReceipt.dataUrl}
+                        download={detailReceipt.fileName || "payment-receipt"}
+                      >
+                        <Download size={14} aria-hidden="true" /> Download Receipt
+                      </a>
+                      {detailReceiptBlobUrl && (
+                        <a
+                          className="button outline small"
+                          href={detailReceiptBlobUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                        >
+                          <ExternalLink size={14} aria-hidden="true" /> Open in New Tab
+                        </a>
+                      )}
+                    </div>
                     {detailReceipt.mimeType === "application/pdf" ? (
                       <iframe
                         title="Uploaded payment receipt PDF"
-                        src={detailReceipt.dataUrl}
+                        src={detailReceiptBlobUrl || detailReceipt.dataUrl}
                         style={{ width: "100%", height: "360px", border: "1px solid var(--border)", borderRadius: "8px" }}
                       />
                     ) : (
                       <img
-                        src={detailReceipt.dataUrl}
+                        src={detailReceiptBlobUrl || detailReceipt.dataUrl}
                         alt="Uploaded bank transfer receipt"
                         style={{ maxWidth: "100%", maxHeight: "380px", borderRadius: "8px", border: "1px solid var(--border)" }}
                       />
