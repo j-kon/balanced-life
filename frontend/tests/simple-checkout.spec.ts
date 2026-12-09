@@ -78,11 +78,24 @@ for (const width of [320, 390, 1280]) {
           ? copyRights.length <= 1 || Math.max(...copyRights) - Math.min(...copyRights) <= 2
           : true;
       const widths = new Set(inputs.map((i) => i.w));
+      const arch = document.querySelector(".store-art")?.getBoundingClientRect();
+      const cover = document.querySelector(".store-art .real-cover")?.getBoundingClientRect();
+      const coverAlignedInArch = (() => {
+        if (!arch || !cover || cover.width === 0) return true;
+        const r = arch.width / 2;
+        const cx = arch.left + r;
+        const cy = arch.top + r;
+        const centerDelta = Math.abs((cover.left - arch.left) - (arch.right - cover.right));
+        const dLeft = Math.hypot(cover.left - cx, cover.top - cy);
+        const dRight = Math.hypot(cover.right - cx, cover.top - cy);
+        return centerDelta <= 1.5 && Math.abs(dLeft - r) <= 2 && Math.abs(dRight - r) <= 2 && dLeft <= r + 0.6 && dRight <= r + 0.6;
+      })();
       return {
         docOverflow,
         anyParentOverflow: inputs.some((i) => i.overflowsParent),
         mobileUniformWidth: vw < 640 ? widths.size === 1 : true,
         copyAligned,
+        coverAlignedInArch,
       };
     });
     expect(preSubmitLayout).toEqual({
@@ -90,6 +103,7 @@ for (const width of [320, 390, 1280]) {
       anyParentOverflow: false,
       mobileUniformWidth: true,
       copyAligned: true,
+      coverAlignedInArch: true,
     });
     await page.getByRole("button", { name: "I’ve paid — send for confirmation" }).click();
     await expect(page.getByText("Upload your receipt, or enter your sending bank and transaction reference below.").first()).toBeVisible();
