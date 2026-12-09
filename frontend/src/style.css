@@ -1169,19 +1169,25 @@ footer.marketing-footer {
   border-radius: 999px 999px 8px 8px;
 }
 
-.store-art > picture,
-.store-art > .cover-missing,
-.store-art > .author-profile {
-  display: block;
+.store-art>picture,
+.store-art>.cover-missing,
+.store-art>.author-profile {
   width: 72%;
   max-width: none;
   margin: 15.4% auto 14%;
 }
-.store-art .real-cover,
-.store-art .cover-missing {
+
+.store-art > picture,
+.store-art > .author-profile {
+  display: block;
+}
+.store-art .real-cover {
   width: 100%;
   height: auto;
   display: block;
+  box-shadow: 0 18px 32px rgba(30, 15, 10, 0.25);
+}
+.store-art > .cover-missing {
   box-shadow: 0 18px 32px rgba(30, 15, 10, 0.25);
 }
 
@@ -2459,6 +2465,7 @@ tr:last-child td {
     grid-template-columns: minmax(0, 1fr);
     gap: 28px;
   }
+
   .store-art {
     max-width: min(360px, 100%);
     width: 100%;

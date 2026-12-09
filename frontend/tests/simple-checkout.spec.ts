@@ -54,6 +54,8 @@ for (const width of [320, 390, 1280]) {
     await page.getByRole("button", { name: "Show bank details" }).click();
     await expect(page.getByText("0123456789", { exact: true })).toBeVisible();
     await expect(page.getByLabel("Sender's Full Name")).toHaveValue("Test Reader");
+    await expect(page.locator(".store-art")).toBeVisible();
+    await expect(page.locator(".store-art .real-cover")).toBeVisible();
     const preSubmitLayout = await page.evaluate(() => {
       const vw = window.innerWidth;
       const docOverflow = document.documentElement.scrollWidth > vw + 1;
@@ -78,10 +80,18 @@ for (const width of [320, 390, 1280]) {
           ? copyRights.length <= 1 || Math.max(...copyRights) - Math.min(...copyRights) <= 2
           : true;
       const widths = new Set(inputs.map((i) => i.w));
-      const arch = document.querySelector(".store-art")?.getBoundingClientRect();
-      const cover = document.querySelector(".store-art .real-cover")?.getBoundingClientRect();
+      const archEl = document.querySelector(".store-art");
+      const coverEl = document.querySelector(".store-art .real-cover");
       const coverAlignedInArch = (() => {
-        if (!arch || !cover || cover.width === 0) return true;
+        if (!archEl || !coverEl) return false;
+        const isVisible = (el: Element) => {
+          const style = window.getComputedStyle(el);
+          return style.display !== "none" && style.visibility !== "hidden" && style.visibility !== "collapse" && parseFloat(style.opacity) > 0;
+        };
+        if (!isVisible(archEl) || !isVisible(coverEl)) return false;
+        const arch = archEl.getBoundingClientRect();
+        const cover = coverEl.getBoundingClientRect();
+        if (arch.width <= 0 || arch.height <= 0 || cover.width <= 0 || cover.height <= 0) return false;
         const r = arch.width / 2;
         const cx = arch.left + r;
         const cy = arch.top + r;
