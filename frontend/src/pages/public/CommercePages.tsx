@@ -1,3 +1,4 @@
+import { WhatsAppSupport } from "../../components/WhatsAppSupport";
 import { useEffect, useState, type FormEvent } from "react";
 import { Link, useLocation } from "react-router-dom";
 import {
@@ -135,7 +136,7 @@ type DigitalEditionResponse = {
 };
 
 export function DigitalEditionPage() {
-  const { user, config } = useApp();
+  const { user, config, refresh } = useApp();
   const [data, setData] = useState<DigitalEditionResponse | null>(null);
   const [loading, setLoading] = useState(Boolean(user));
   const [error, setError] = useState("");
@@ -201,6 +202,8 @@ export function DigitalEditionPage() {
           </div>
           <h2>{money(priceKobo)}</h2>
           <p>{config.settings.digitalEditionNote}</p>
+          <p>Need help with online access or payment?</p>
+          <WhatsAppSupport />
 
           <div className="panel stack" style={{ marginTop: "20px" }}>
             <h3>Everything you need for your daily reading</h3>
@@ -390,6 +393,7 @@ export function DigitalEditionPage() {
                     onCompleted={() => {
                       setShowRenewalCheckout(false);
                       void loadDigitalStatus();
+                      void refresh();
                     }}
                   />
                 ) : (
@@ -425,7 +429,12 @@ export function DigitalEditionPage() {
           {user && data && data.purchases.length > 0 && (
             <div className="panel stack" style={{ marginTop: "24px" }}>
               <h3>Your Digital Edition orders</h3>
-              <div className="table-wrap">
+              <div
+                className="table-wrap responsive-cards"
+                tabIndex={0}
+                role="region"
+                aria-label="Your Digital Edition orders"
+              >
                 <table>
                   <thead>
                     <tr>
@@ -437,23 +446,34 @@ export function DigitalEditionPage() {
                     </tr>
                   </thead>
                   <tbody>
-                    {data.purchases.map((dp) => (
-                      <tr key={dp.id}>
-                        <td>
-                          {new Date(dp.createdAt).toLocaleDateString("en-GB")}
-                        </td>
-                        <td className="reference">{dp.reference}</td>
-                        <td>
-                          {dp.paymentMethod === "complimentary"
-                            ? "Complimentary"
-                            : `Bank Transfer (${dp.currency})`}
-                        </td>
-                        <td>{money(dp.amountKobo)}</td>
-                        <td>
-                          <span className="pill">{dp.status}</span>
-                        </td>
-                      </tr>
-                    ))}
+                    {data.purchases.map((dp) => {
+                      const createdTs = dp.createdAt ? Date.parse(dp.createdAt) : NaN;
+                      const formattedDate = Number.isFinite(createdTs)
+                        ? new Date(createdTs).toLocaleDateString("en-GB", {
+                            day: "2-digit",
+                            month: "short",
+                            year: "numeric",
+                          })
+                        : "—";
+                      const displayStatus = (dp.bankTransferStatus || dp.status || "pending").replace(/_/g, " ");
+                      return (
+                        <tr key={dp.id}>
+                          <td data-label="Date">{formattedDate}</td>
+                          <td data-label="Reference" className="reference">
+                            {dp.reference || "—"}
+                          </td>
+                          <td data-label="Method">
+                            {dp.paymentMethod === "complimentary"
+                              ? "Complimentary"
+                              : `Bank Transfer (${dp.currency || "NGN"})`}
+                          </td>
+                          <td data-label="Amount">{money(dp.amountKobo)}</td>
+                          <td data-label="Status">
+                            <span className="pill">{displayStatus}</span>
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
@@ -690,6 +710,8 @@ export function BookstorePage() {
         </p>
         <h2>{money(unitPriceKobo)} per copy</h2>
         <p>{config.settings.hardcoverNote}</p>
+        <p>Need help with your order, delivery, or payment?</p>
+        <WhatsAppSupport />
 
         <div className="notice" style={{ marginBottom: "22px" }}>
           <Users size={20} />
@@ -1393,6 +1415,7 @@ export function BulkOrdersPage() {
         </p>
         <div className="panel stack">
           <h3>Standard Edition Pricing</h3>
+          <WhatsAppSupport />
           <div className="contact-line">
             <BookOpen size={18} />
             <div>
@@ -1725,6 +1748,7 @@ export function ContactPage() {
           partnership inquiries, please contact us:
         </p>
         <div className="panel stack contact-details-card">
+          <div><strong>Official WhatsApp support</strong><WhatsAppSupport /></div>
           <div className="contact-line">
             <Mail size={18} />
             <div>

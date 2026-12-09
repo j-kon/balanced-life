@@ -1,4 +1,5 @@
 import { test, expect } from "@playwright/test";
+import { defaultConfig } from "../src/context/AppContext";
 
 const ADMIN_URL = "http://127.0.0.1:5174";
 
@@ -46,6 +47,7 @@ test.describe("Direct Bank Transfer & Payment Verification E2E", () => {
       verifiedAt: string | null;
       activatedAt: string | null;
       createdAt: string;
+      submittedAt?: string;
     };
 
     const payments: PaymentRecord[] = [];
@@ -57,8 +59,7 @@ test.describe("Direct Bank Transfer & Payment Verification E2E", () => {
 
     // Intercept bank-transfer & auth/config endpoints cleanly for deterministic browser E2E
     await page.route("**/api/v1/config", async (route) => {
-      const res = await route.fetch();
-      const json = await res.json();
+      const json = structuredClone(defaultConfig);
       json.settings = {
         ...json.settings,
         bankTransferEnabled: true,
@@ -97,6 +98,7 @@ test.describe("Direct Bank Transfer & Payment Verification E2E", () => {
         status: 200,
         contentType: "application/json",
         body: JSON.stringify({
+          active,
           access: { hasFullAccess: active, status: active ? "active" : "none" },
           entitlement: active
             ? {
@@ -241,7 +243,9 @@ test.describe("Direct Bank Transfer & Payment Verification E2E", () => {
       target.submittedAmountKobo = body.amountKobo;
       target.transactionReference = body.transactionReference;
       target.transferDate = body.transferDate;
+      target.hasReceipt = true;
       target.status = "submitted";
+      target.submittedAt = new Date().toISOString();
       await route.fulfill({
         status: 200,
         contentType: "application/json",
@@ -282,8 +286,8 @@ test.describe("Direct Bank Transfer & Payment Verification E2E", () => {
 
     // 1. Customer Digital Edition Checkout on /digital-edition
     await page.goto("/digital-edition");
-    await expect(page.getByRole("heading", { name: /Pay via Direct Bank Transfer/i })).toBeVisible();
-    await page.getByRole("button", { name: /Generate Payment Reference|Start Bank Transfer|Pay via Bank Transfer/i }).click();
+    await expect(page.getByRole("heading", { name: /Get online access|Pay by bank transfer/i })).toBeVisible();
+    await page.getByRole("button", { name: /Show bank details/i }).click();
 
     await expect(page.getByText("1996043204").first()).toBeVisible();
     await expect(page.getByText("Cossy Teens Consult Enterprises", { exact: true }).first()).toBeVisible();
@@ -291,17 +295,19 @@ test.describe("Direct Bank Transfer & Payment Verification E2E", () => {
 
     // Fill "I have made the transfer" form
     await page.getByLabel(/Sender.*Name/i).fill("Adaeze E2E Reader");
-    await page.getByLabel(/Sender.*Bank/i).fill("GTBank");
+    await page.getByText("No receipt? Add bank details, or leave a note").click();
+    await page.getByLabel(/Sending bank/i).fill("GTBank");
     await page.getByLabel(/Amount Transferred/i).fill("3500");
-    await page.getByLabel(/Transaction Reference/i).fill("NIP-E2E-20261201-001");
-    await page.getByRole("button", { name: /I have made the transfer|Submit Transfer/i }).click();
+    await page.getByLabel(/Bank reference/i).fill("NIP-E2E-20261201-001");
+    await page.locator('input[type="file"]').setInputFiles({ name: "receipt.png", mimeType: "image/png", buffer: Buffer.from("iVBORw0KGgoAAAANSUhEUg==", "base64") });
+    await page.getByRole("button", { name: /I’ve paid — send for confirmation/i }).click();
 
     await expect(page.getByText(/submitted/i).first()).toBeVisible();
 
     // 2. Guest Bulk Order Approved Quotation lookup with secure token on /bulk-quotation
     await page.goto("/bulk-quotation?bulkOrderId=77&token=BLK_VALID_E2E_TOKEN");
     await expect(page.getByText(/Grace Youth Fellowship/i).first()).toBeVisible();
-    await expect(page.getByRole("heading", { name: /Pay via Direct Bank Transfer/i }).first()).toBeVisible();
+    await expect(page.getByRole("heading", { name: /Get online access|Pay by bank transfer/i }).first()).toBeVisible();
 
     // 3. Admin Verification & CSV Reconciliation on Admin Portal (http://127.0.0.1:5174/payments)
     const adminContext = await browser.newContext();
@@ -411,6 +417,8 @@ test.describe("Direct Bank Transfer & Payment Verification E2E", () => {
 
     await adminPage.route("**/api/v1/admin/bank-transfers**", async (route) => {
       const url = route.request().url();
+      if (url.endsWith("/receipt-file")) { await route.fulfill({ json: { fileName: "receipt.png", mimeType: "image/png", dataUrl: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==", sha256: "test-receipt" } }); return; }
+      if (url.endsWith("/audit")) { await route.fulfill({ json: { events: [] } }); return; }
       if (url.includes("/verify") && route.request().method() === "POST") {
         const body = route.request().postDataJSON() as {
           fundsReceivedConfirmed: boolean;
@@ -502,8 +510,9 @@ test.describe("Direct Bank Transfer & Payment Verification E2E", () => {
     await adminPage.getByRole("button", { name: /^Verify$/i }).first().click();
 
     // Strict verification dialog requires confirmed bank tx ID, verified amount, and funds-received confirmation
-    const dialog = adminPage.getByRole("dialog", { name: /Confirm funds received/i });
+    const dialog = adminPage.getByRole("region", { name: /Confirm funds received/i });
     await expect(dialog).toBeVisible();
+    await expect(adminPage.getByRole("img", { name: "Uploaded bank transfer receipt" })).toBeVisible();
     await dialog.getByLabel(/Confirmed Bank Transaction ID/i).fill("BANK-NIP-E2E-001");
     await dialog.getByLabel(/Verified Credit Amount Received/i).fill("3500");
     await dialog.getByLabel(/I confirm that cleared funds/i).check();

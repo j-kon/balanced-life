@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { WhatsAppSupport } from "./WhatsAppSupport";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import {
   AlertCircle,
   Check,
@@ -154,7 +155,7 @@ export function BankTransferPanel({
   const [amountNaira, setAmountNaira] = useState("");
   const [transactionReference, setTransactionReference] = useState("");
   const [transferDate, setTransferDate] = useState(() =>
-    new Date().toISOString().slice(0, 16),
+    new Date(Date.now() - new Date().getTimezoneOffset() * 60_000).toISOString().slice(0, 16),
   );
   const [customerNote, setCustomerNote] = useState("");
   const [receiptFile, setReceiptFile] = useState<{
@@ -163,6 +164,9 @@ export function BankTransferPanel({
     contentBase64: string;
   } | null>(null);
   const [openReceipt, setOpenReceipt] = useState<OfficialReceipt | null>(null);
+
+  const completionCallback = useRef(onCompleted);
+  completionCallback.current = onCompleted;
 
   const loadData = useCallback(async () => {
     try {
@@ -204,7 +208,7 @@ export function BankTransferPanel({
         const openPending = (res.items || []).find(
           (i) =>
             i.orderKind === orderKind &&
-            ["awaiting_transfer", "submitted", "under_verification", "clarification_requested", "partial_payment", "overpayment_review"].includes(
+            ["awaiting_transfer", "submitted", "under_verification", "clarification_requested", "partial_payment", "overpayment_review", "rejected"].includes(
               i.status,
             ),
         );
@@ -221,6 +225,35 @@ export function BankTransferPanel({
   useEffect(() => {
     void loadData();
   }, [loadData]);
+
+  useEffect(() => {
+    if (orderKind !== "digital_edition" || !activePayment ||
+        !["submitted", "under_verification", "overpayment_review"].includes(activePayment.status)) return;
+    let cancelled = false;
+    let checking = false;
+    const check = async () => {
+      if (document.visibilityState === "hidden" || checking) return;
+      checking = true;
+      try {
+        const { items } = await api<{ items: BankTransferPaymentItem[] }>("/me/bank-transfers");
+        if (cancelled) return;
+        setHistory(items);
+        const updated = items.find((item) => item.id === activePayment.id);
+        if (updated && updated.status !== activePayment.status) {
+          setActivePayment(updated);
+          completionCallback.current?.();
+        }
+      } catch { /* Keep the pending state; retry without interrupting the reader. */ }
+      finally { checking = false; }
+    };
+    const timer = window.setInterval(() => void check(), 10_000);
+    document.addEventListener("visibilitychange", check);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", check);
+    };
+  }, [activePayment?.id, activePayment?.status, orderKind]);
 
   const copyText = async (label: string, value: string) => {
     try {
@@ -268,6 +301,7 @@ export function BankTransferPanel({
   };
 
   const handleReceiptChange = (file: File | null) => {
+    setReceiptFile(null);
     if (!file) {
       setReceiptFile(null);
       return;
@@ -297,6 +331,11 @@ export function BankTransferPanel({
   const handleSubmitProof = async (e: FormEvent) => {
     e.preventDefault();
     if (!activePayment) return;
+    if (!receiptFile &&
+        (senderBank.trim().length < 2 || transactionReference.trim().length < 4)) {
+      setError("Upload your receipt, or enter your sending bank and transaction reference below.");
+      return;
+    }
     const parsedNaira = Number(amountNaira);
     if (!Number.isFinite(parsedNaira) || parsedNaira <= 0) {
       setError("Enter a valid transfer amount.");
@@ -313,7 +352,7 @@ export function BankTransferPanel({
         senderBank,
         amountKobo: Math.round(parsedNaira * 100),
         transactionReference,
-        transferDate,
+        transferDate: new Date(transferDate).toISOString(),
         customerNote,
         printedOrderToken,
         bulkOrderToken,
@@ -420,11 +459,13 @@ export function BankTransferPanel({
 
   return (
     <section id="bank-transfer-panel" className="panel bt-panel" aria-labelledby="bt-heading">
+
       <div className="bt-header">
         <span className="pill">
           <Landmark size={14} aria-hidden="true" /> Direct Bank Transfer (NGN)
         </span>
-        <h2 id="bt-heading">Pay via Direct Bank Transfer</h2>
+        <h2 id="bt-heading">{orderKind === "digital_edition" ? `Get online access · ${money(btConfig.digitalPriceKobo)}` : "Pay by bank transfer"}</h2>
+        <p>1. Get bank details → 2. Transfer → 3. Send your receipt</p>
         <p className="bt-notice">
           <Clock size={15} aria-hidden="true" />{" "}
           {btConfig.verificationNotice}
@@ -456,31 +497,19 @@ export function BankTransferPanel({
             disabled={busy}
             onClick={handleInitiate}
           >
-            {busy ? "Generating reference…" : "Start Bank Transfer Checkout"}
+            {busy ? "Generating reference…" : "Show bank details"}
           </button>
         </div>
       ) : (
         <div className="bt-active-flow">
           <PaymentStatusTimeline status={activePayment.status} />
-
-          <div className="bt-bank-card" style={{ marginBottom: "1rem" }}>
-            <div className="bt-kv">
-              <span>Payment Reference</span>
-              <strong className="mono">{activePayment.paymentReference || "—"}</strong>
-            </div>
-            <div className="bt-kv">
-              <span>Created Date</span>
-              <strong>{formatCreatedDate(activePayment.createdAt)}</strong>
-            </div>
-            <div className="bt-kv">
-              <span>Expected Amount</span>
-              <strong>{money(activePayment.expectedAmountKobo)}</strong>
-            </div>
-            <div className="bt-kv">
-              <span>Current Status</span>
-              <span className="pill">{activePayment.status.replace(/_/g, " ")}</span>
-            </div>
-          </div>
+          {["submitted", "under_verification", "overpayment_review"].includes(activePayment.status) && (
+            <div className="notice" role="status"><Clock size={20} /><div>
+              <strong>Payment awaiting confirmation</strong>
+              <p>Your details have been received. Our team will check the transfer against our bank account. Please do not pay again.</p>
+              <p>{orderKind === "digital_edition" ? "This page checks automatically for updates. You can also leave and return later." : "You can return to this order to check its status."}</p>
+            </div></div>
+          )}
 
           {activePayment.status === "clarification_requested" && (
             <div className="bt-alert warning" role="alert">
@@ -576,7 +605,7 @@ export function BankTransferPanel({
 
           {canSubmit && (
             <form className="bt-form" onSubmit={handleSubmitProof}>
-              <h3>Submit Your Bank Transfer Details</h3>
+              <h3>Already paid? Send your receipt</h3>
               <p className="muted">
                 <strong>Already transferred {money(activePayment.expectedAmountKobo)}?</strong>{" "}
                 You do not need to make another transfer — enter your transfer details
@@ -597,20 +626,10 @@ export function BankTransferPanel({
                   />
                 </label>
                 <label>
-                  <span>Sender&apos;s Bank *</span>
-                  <input
-                    type="text"
-                    required
-                    value={senderBank}
-                    onChange={(e) => setSenderBank(e.target.value)}
-                    placeholder="e.g. GTBank, Access Bank, OPay, Zenith"
-                  />
-                </label>
-                <label>
                   <span>Amount Transferred (₦) *</span>
                   <input
                     type="number"
-                    min={100}
+                    min={1}
                     step="1"
                     required
                     value={amountNaira}
@@ -618,17 +637,7 @@ export function BankTransferPanel({
                   />
                 </label>
                 <label>
-                  <span>Transaction Reference / NIP Session ID *</span>
-                  <input
-                    type="text"
-                    required
-                    value={transactionReference}
-                    onChange={(e) => setTransactionReference(e.target.value)}
-                    placeholder="Bank session ID or transfer reference"
-                  />
-                </label>
-                <label>
-                  <span>Transfer Date &amp; Time *</span>
+                  <span>When did you transfer? (check the time below)</span>
                   <input
                     type="datetime-local"
                     required
@@ -637,7 +646,7 @@ export function BankTransferPanel({
                   />
                 </label>
                 <label>
-                  <span>Optional Payment Receipt (PNG, JPG, PDF · max 2 MB)</span>
+                  <span>Upload payment receipt (PNG, JPG, PDF · max 2 MB)</span>
                   <div className="bt-file-input">
                     <Upload size={15} aria-hidden="true" />
                     <input
@@ -654,6 +663,27 @@ export function BankTransferPanel({
                 </label>
               </div>
 
+              <details className="bt-extra-details">
+                <summary>No receipt? Add bank details, or leave a note</summary>
+                <p>Without a receipt, enter both your sending bank and bank transaction reference.</p>
+                <label>
+                  <span>Sending bank (optional with receipt)</span>
+                  <input
+                    type="text"
+                    value={senderBank}
+                    onChange={(e) => setSenderBank(e.target.value)}
+                    placeholder="e.g. GTBank, Access Bank, OPay, Zenith"
+                  />
+                </label>
+                <label>
+                  <span>Bank reference (optional with receipt)</span>
+                  <input
+                    type="text"
+                    value={transactionReference}
+                    onChange={(e) => setTransactionReference(e.target.value)}
+                    placeholder="Bank session ID or transfer reference"
+                  />
+                </label>
               <label>
                 <span>Optional Note</span>
                 <textarea
@@ -664,10 +694,12 @@ export function BankTransferPanel({
                 />
               </label>
 
+              </details>
+
               <ErrorBox message={error} />
 
               <button type="submit" className="button" disabled={busy}>
-                {busy ? "Submitting…" : "Submit Transfer Details"}
+                {busy ? "Submitting…" : "I’ve paid — send for confirmation"}
               </button>
             </form>
           )}
@@ -724,6 +756,8 @@ export function BankTransferPanel({
           )}
         </div>
       )}
+
+      <div><p>Need help with your payment?</p><WhatsAppSupport /></div>
 
       {history.length > 0 && (
         <div className="bt-history">

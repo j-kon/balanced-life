@@ -95,9 +95,9 @@ export function registerBankTransferRoutes(router: EdgeRouter, sql: SqlClient) {
     const data = z
       .object({
         senderName: z.string().trim().min(2).max(120),
-        senderBank: z.string().trim().min(2).max(120),
+        senderBank: z.string().trim().max(120).default(""),
         amountKobo: z.coerce.number().int().positive().max(100_000_000_000),
-        transactionReference: z.string().trim().min(4).max(120),
+        transactionReference: z.string().trim().max(120).default(""),
         transferDate: z.string().trim().min(4).max(64),
         customerNote: z.string().trim().max(1000).optional(),
         printedOrderToken: z.string().trim().max(200).optional(),

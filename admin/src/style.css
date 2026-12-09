@@ -3368,12 +3368,19 @@ dialog.admin-confirm-dialog::backdrop {
     max-width: 100%;
   }
   .admin-layout.admin-standalone .panel,
+  .admin-layout.admin-standalone .stack,
+  .admin-layout.admin-standalone .stack > *,
+  .admin-layout.admin-standalone .filters,
+  .admin-layout.admin-standalone .section-title,
   .admin-layout.admin-standalone .admin-charts-grid > *,
   .admin-layout.admin-standalone .metric-grid > *,
   .admin-layout.admin-standalone .admin-bar-chart,
   .admin-layout.admin-standalone .table-wrap {
     min-width: 0;
     max-width: 100%;
+  }
+  .admin-layout.admin-standalone .actions {
+    flex-wrap: wrap;
   }
   .admin-layout.admin-standalone .metric-grid {
     grid-template-columns: 1fr;

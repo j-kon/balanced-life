@@ -1474,4 +1474,32 @@ if (!PG_URL) {
     });
     assert.equal(blockedCancel.status, 409);
   });
+  test("12. Receipt-first submission needs no transcribed bank reference and still requires verified funds", async () => {
+    const now = new Date().toISOString();
+    const [row] = await sql`INSERT INTO public.users (name,email,password_hash,role,status,created_at)
+      VALUES ('Receipt Reader','receipt-first@example.com','hash','reader','active',${now}) RETURNING id`;
+    const reader = { ...readerA, id: Number(row.id), email: "receipt-first@example.com" };
+    const init = await invoke("POST", "/api/v1/bank-transfers/initiate", { user: reader, body: { orderKind: "digital_edition" } });
+    assert.equal(init.status, 200);
+    const payment = init.json.payment as { id: number; bankAccountId: number };
+    const body = { senderName: "Receipt Reader", amountKobo: 350000, transferDate: now };
+    const missing = await invoke("POST", `/api/v1/bank-transfers/${payment.id}/submit`, { user: reader, body });
+    assert.equal(missing.status, 400);
+    const proof = { ...body, receipt: { fileName: "receipt.png", mimeType: "image/png", contentBase64: VALID_PNG_BASE64 } };
+    const forbidden = await invoke("POST", `/api/v1/bank-transfers/${payment.id}/submit`, { user: readerB, body: proof });
+    assert.equal(forbidden.status, 403);
+    const submitted = await invoke("POST", `/api/v1/bank-transfers/${payment.id}/submit`, { user: reader, body: proof });
+    assert.equal(submitted.status, 200, JSON.stringify(submitted.json));
+    assert.equal((submitted.json.payment as {status: string}).status, "submitted");
+    const rights = await sql`SELECT id FROM public.digital_entitlements WHERE user_id=${reader.id}`;
+    assert.equal(rights.length, 0, "Receipt alone must never grant access");
+    const verifyBody = { fundsReceivedConfirmed: true, receivingBankAccountId: payment.bankAccountId, verifiedAmountKobo: 350000, verifiedCurrency: "NGN" };
+    const noRef = await invoke("POST", `/api/v1/admin/bank-transfers/${payment.id}/verify`, { admin: financeAdmin, body: verifyBody });
+    assert.equal(noRef.status, 400);
+    const approved = await invoke("POST", `/api/v1/admin/bank-transfers/${payment.id}/verify`, { admin: financeAdmin, body: { ...verifyBody, confirmedBankTxRef: "BANK-RECEIPT-FIRST-UNIQUE" } });
+    assert.equal(approved.status, 200, JSON.stringify(approved.json));
+    const entitled = await sql`SELECT id FROM public.digital_entitlements WHERE user_id=${reader.id}`;
+    assert.equal(entitled.length, 1);
+  });
+
 }

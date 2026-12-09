@@ -1,3 +1,4 @@
+import { WhatsAppSupport } from "../components/WhatsAppSupport";
 import { useEffect, useState, type ReactNode } from "react";
 import { Link, NavLink, useLocation, useNavigate } from "react-router-dom";
 import {
@@ -200,6 +201,7 @@ export function Footer() {
 
         <div className="footer-contact-block">
           <span className="footer-col-title">Cossy Teens Consult</span>
+          <WhatsAppSupport />
           <p className="footer-copyright">
             © 2027 {config.settings.organizationName} ·{" "}
             {config.settings.authorName}

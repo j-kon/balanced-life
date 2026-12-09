@@ -1,3 +1,4 @@
+import { WhatsAppSupport } from "../../components/WhatsAppSupport";
 import { Link } from "react-router-dom";
 import { ArrowRight, CheckCircle2, CreditCard, ShoppingBag } from "lucide-react";
 import { useApp } from "../../context/AppContext";
@@ -213,6 +214,7 @@ export function SubscriptionPage() {
                   Please reach out to support for clarification or renewal
                   assistance.
                 </p>
+                <WhatsAppSupport />
                 <div className="actions">
                   <Link className="button" to="/contact">
                     Contact support <ArrowRight size={17} />
@@ -270,7 +272,12 @@ export function SubscriptionPage() {
 
           <h2>2027 Digital Access Purchases</h2>
           {digital.data.purchases.length ? (
-            <div className="table-wrap">
+            <div
+              className="table-wrap responsive-cards"
+              tabIndex={0}
+              role="region"
+              aria-label="2027 Digital Access Purchases"
+            >
               <table>
                 <thead>
                   <tr>
@@ -292,22 +299,22 @@ export function SubscriptionPage() {
                     const isVerified = ["verified", "access_activated", "succeeded"].includes(effectiveStatus);
                     return (
                       <tr key={p.id}>
-                        <td>{formatDateSafe(p.createdAt)}</td>
-                        <td className="reference">{p.reference || "—"}</td>
-                        <td>
+                        <td data-label="Date">{formatDateSafe(p.createdAt)}</td>
+                        <td data-label="Reference" className="reference">{p.reference || "—"}</td>
+                        <td data-label="Method">
                           {p.paymentMethod === "complimentary"
                             ? "Complimentary"
                             : "Bank Transfer"}
                         </td>
-                        <td>{money(p.amountKobo)}</td>
-                        <td>
+                        <td data-label="Amount">{money(p.amountKobo)}</td>
+                        <td data-label="Access Window">
                           {p.startsAt && p.expiresAt
                             ? `${formatDateSafe(p.startsAt)} → ${formatDateSafe(p.expiresAt)}`
                             : effectiveStatus === "cancelled" || p.status === "failed"
                               ? "Not activated"
                               : "Upon verification"}
                         </td>
-                        <td>
+                        <td data-label="Status">
                           <span className="pill">{formatPurchaseStatus(p)}</span>
                           {p.clarificationMessage && isActionable && (
                             <div className="muted" style={{ fontSize: "0.82rem", marginTop: "0.3rem", maxWidth: "240px" }}>
@@ -315,7 +322,7 @@ export function SubscriptionPage() {
                             </div>
                           )}
                         </td>
-                        <td>
+                        <td data-label="Action">
                           {isActionable ? (
                             <button
                               type="button"
@@ -379,7 +386,12 @@ export function SubscriptionPage() {
           <h2 id="orders">Your Printed Book Orders</h2>
           {legacy.data.printedOrders &&
           legacy.data.printedOrders.length > 0 ? (
-            <div className="table-wrap">
+            <div
+              className="table-wrap responsive-cards"
+              tabIndex={0}
+              role="region"
+              aria-label="Your Printed Book Orders"
+            >
               <table>
                 <thead>
                   <tr>
@@ -394,26 +406,26 @@ export function SubscriptionPage() {
                 <tbody>
                   {legacy.data.printedOrders.map((po) => (
                     <tr key={po.id}>
-                      <td>
+                      <td data-label="Order #">
                         <Link to="/bookstore">
                           <strong>{po.orderNumber}</strong>
                         </Link>
                       </td>
-                      <td>
-                        {new Date(po.createdAt).toLocaleDateString("en-GB")}
+                      <td data-label="Date">
+                        {formatDateSafe(po.createdAt)}
                       </td>
-                      <td>{po.quantity}</td>
-                      <td>
+                      <td data-label="Copies">{po.quantity}</td>
+                      <td data-label="Total">
                         {po.finalTotalKobo !== null
                           ? money(po.finalTotalKobo)
                           : `${money(po.subtotalKobo)} + delivery`}
                       </td>
-                      <td>
+                      <td data-label="Payment">
                         <span className="pill">
                           {po.paymentStatus.replace(/_/g, " ")}
                         </span>
                       </td>
-                      <td>
+                      <td data-label="Fulfillment">
                         <span className="pill">
                           {po.fulfillmentStatus.replace(/_/g, " ")}
                         </span>

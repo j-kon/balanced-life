@@ -596,11 +596,14 @@ export async function submitBankTransferProof(
   const ipHash = sha256Hex(params.ip);
 
   const normalizedTxRef = normalizeTxReference(params.transactionReference);
-  if (normalizedTxRef.length < 4) {
+  if (normalizedTxRef && normalizedTxRef.length < 4) {
     throw new HttpError(400, "Please provide a valid bank transaction reference or NIP session ID.");
   }
 
   const validatedReceipt = params.receipt ? validateReceiptUpload(params.receipt) : null;
+  if (!validatedReceipt && (normalizedTxRef.length < 4 || params.senderBank.trim().length < 2)) {
+    throw new HttpError(400, "Upload your payment receipt, or provide your sending bank and bank transaction reference.");
+  }
 
   return await sql.begin(async (tx) => {
     // Advisory-locked per-actor hourly submission rate limit (max 10 submissions/hour)

@@ -248,6 +248,7 @@ export function BankTransferVerificationSection({
 
   const openPaymentDetails = useCallback(async (item: AdminBankTransferItem) => {
     setDetailItem(item);
+    setSelectedForVerify(null);
     setDetailAudit([]);
     setDetailReceipt(null);
     setDetailLoading(true);
@@ -670,6 +671,7 @@ export function BankTransferVerificationSection({
                               className="button small"
                               disabled={busy}
                               onClick={() => {
+                                void openPaymentDetails(item);
                                 setSelectedForVerify(item);
                                 setFundsConfirmed(false);
                                 setConfirmedBankTxRef("");
@@ -917,122 +919,6 @@ export function BankTransferVerificationSection({
         </div>
       )}
 
-      {selectedForVerify && (
-        <div className="panel" style={{ marginTop: "1rem", border: "2px solid #570008" }} role="dialog" aria-label="Confirm funds received">
-          <h3>Verify &amp; Activate {selectedForVerify.paymentReference}</h3>
-          <p>
-            Customer: <strong>{selectedForVerify.customerName}</strong> (
-            {selectedForVerify.customerEmail}) · Expected:{" "}
-            <strong>{money(selectedForVerify.expectedAmountKobo)}</strong> ({selectedForVerify.currency}) ·
-            Customer-Submitted Ref:{" "}
-            <strong className="mono">{selectedForVerify.transactionReference || "—"}</strong>
-          </p>
-          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: "0.75rem", margin: "0.75rem 0" }}>
-            <label>
-              <span>Confirmed Bank Transaction ID / NIP Session ID *</span>
-              <input
-                value={confirmedBankTxRef}
-                onChange={(e) => setConfirmedBankTxRef(e.target.value)}
-                placeholder="Enter exact reference from bank statement/alert"
-                required
-              />
-            </label>
-            <label>
-              <span>Verified Credit Amount Received (₦) *</span>
-              <input
-                type="number"
-                min="1"
-                step="0.01"
-                value={verifiedAmountNaira}
-                onChange={(e) => setVerifiedAmountNaira(e.target.value)}
-                placeholder="Enter exact amount credited in bank"
-                required
-              />
-            </label>
-            <label>
-              <span>Receiving Bank Account *</span>
-              <select
-                value={receivingBankAccountId}
-                onChange={(e) => setReceivingBankAccountId(Number(e.target.value))}
-              >
-                {accounts.map((acc) => (
-                  <option key={acc.id} value={acc.id}>
-                    {acc.bankName} · {acc.currency} · {acc.accountNumber}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label>
-              <span>Verified Currency *</span>
-              <select
-                value={verifiedCurrency}
-                onChange={(e) => setVerifiedCurrency(e.target.value)}
-              >
-                <option value="NGN">NGN</option>
-                <option value="USD">USD</option>
-                <option value="GBP">GBP</option>
-              </select>
-            </label>
-          </div>
-          {Number(verifiedAmountNaira) > 0 &&
-            Math.round(Number(verifiedAmountNaira) * 100) > selectedForVerify.expectedAmountKobo && (
-              <div className="panel" style={{ background: "#fffbeb", border: "1px solid #f59e0b", marginBottom: "0.75rem" }}>
-                <strong>Overpayment Detected</strong>
-                <p className="muted" style={{ margin: "0.25rem 0 0.5rem" }}>
-                  Verified amount exceeds expected payable amount ({money(selectedForVerify.expectedAmountKobo)}). Explicit acknowledgement and handling instructions are required.
-                </p>
-                <label style={{ display: "flex", gap: "0.5rem", alignItems: "center", marginBottom: "0.5rem" }}>
-                  <input
-                    type="checkbox"
-                    checked={overpaymentApproved}
-                    onChange={(e) => setOverpaymentApproved(e.target.checked)}
-                  />
-                  <span>I explicitly acknowledge this overpayment and have recorded the resolution plan.</span>
-                </label>
-                <input
-                  value={overpaymentHandlingNote}
-                  onChange={(e) => setOverpaymentHandlingNote(e.target.value)}
-                  placeholder="e.g. Excess ₦500 queued for customer refund to GTBank account"
-                />
-              </div>
-            )}
-          <label style={{ display: "flex", gap: "0.6rem", alignItems: "center", margin: "0.75rem 0" }}>
-            <input
-              type="checkbox"
-              checked={fundsConfirmed}
-              onChange={(e) => setFundsConfirmed(e.target.checked)}
-            />
-            <strong>
-              I confirm that cleared funds have actually been received in Cossy
-              Teens Consult&apos;s bank account.
-            </strong>
-          </label>
-          <textarea
-            rows={2}
-            placeholder="Verification notes (e.g. matched on Access Bank alert/statement)"
-            value={verifyNotes}
-            onChange={(e) => setVerifyNotes(e.target.value)}
-          />
-          <div style={{ display: "flex", gap: "0.6rem", marginTop: "0.75rem" }}>
-            <button
-              type="button"
-              className="button"
-              disabled={busy || !fundsConfirmed || !confirmedBankTxRef.trim() || !verifiedAmountNaira.trim()}
-              onClick={() => void handleVerifySubmit()}
-            >
-              Confirm Funds &amp; Activate Access
-            </button>
-            <button
-              type="button"
-              className="button outline"
-              onClick={() => setSelectedForVerify(null)}
-            >
-              Cancel
-            </button>
-          </div>
-        </div>
-      )}
-
       {selectedForRefund && (
         <div className="panel" style={{ marginTop: "1rem", border: "2px solid #991b1b" }} role="dialog" aria-label="Confirm refund transfer">
           <h3>Refund Payment {selectedForRefund.paymentReference}</h3>
@@ -1256,6 +1142,122 @@ export function BankTransferVerificationSection({
                 )}
               </div>
 
+      {selectedForVerify && (
+        <div className="panel" style={{ marginTop: "1rem", border: "2px solid #570008" }} role="region" aria-label="Confirm funds received">
+          <h3>Verify &amp; Activate {selectedForVerify.paymentReference}</h3>
+          <p>
+            Customer: <strong>{selectedForVerify.customerName}</strong> (
+            {selectedForVerify.customerEmail}) · Expected:{" "}
+            <strong>{money(selectedForVerify.expectedAmountKobo)}</strong> ({selectedForVerify.currency}) ·
+            Customer-Submitted Ref:{" "}
+            <strong className="mono">{selectedForVerify.transactionReference || "—"}</strong>
+          </p>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: "0.75rem", margin: "0.75rem 0" }}>
+            <label>
+              <span>Confirmed Bank Transaction ID / NIP Session ID *</span>
+              <input
+                value={confirmedBankTxRef}
+                onChange={(e) => setConfirmedBankTxRef(e.target.value)}
+                placeholder="Enter exact reference from bank statement/alert"
+                required
+              />
+            </label>
+            <label>
+              <span>Verified Credit Amount Received (₦) *</span>
+              <input
+                type="number"
+                min="1"
+                step="0.01"
+                value={verifiedAmountNaira}
+                onChange={(e) => setVerifiedAmountNaira(e.target.value)}
+                placeholder="Enter exact amount credited in bank"
+                required
+              />
+            </label>
+            <label>
+              <span>Receiving Bank Account *</span>
+              <select
+                value={receivingBankAccountId}
+                onChange={(e) => setReceivingBankAccountId(Number(e.target.value))}
+              >
+                {accounts.map((acc) => (
+                  <option key={acc.id} value={acc.id}>
+                    {acc.bankName} · {acc.currency} · {acc.accountNumber}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label>
+              <span>Verified Currency *</span>
+              <select
+                value={verifiedCurrency}
+                onChange={(e) => setVerifiedCurrency(e.target.value)}
+              >
+                <option value="NGN">NGN</option>
+                <option value="USD">USD</option>
+                <option value="GBP">GBP</option>
+              </select>
+            </label>
+          </div>
+          {Number(verifiedAmountNaira) > 0 &&
+            Math.round(Number(verifiedAmountNaira) * 100) > selectedForVerify.expectedAmountKobo && (
+              <div className="panel" style={{ background: "#fffbeb", border: "1px solid #f59e0b", marginBottom: "0.75rem" }}>
+                <strong>Overpayment Detected</strong>
+                <p className="muted" style={{ margin: "0.25rem 0 0.5rem" }}>
+                  Verified amount exceeds expected payable amount ({money(selectedForVerify.expectedAmountKobo)}). Explicit acknowledgement and handling instructions are required.
+                </p>
+                <label style={{ display: "flex", gap: "0.5rem", alignItems: "center", marginBottom: "0.5rem" }}>
+                  <input
+                    type="checkbox"
+                    checked={overpaymentApproved}
+                    onChange={(e) => setOverpaymentApproved(e.target.checked)}
+                  />
+                  <span>I explicitly acknowledge this overpayment and have recorded the resolution plan.</span>
+                </label>
+                <input
+                  value={overpaymentHandlingNote}
+                  onChange={(e) => setOverpaymentHandlingNote(e.target.value)}
+                  placeholder="e.g. Excess ₦500 queued for customer refund to GTBank account"
+                />
+              </div>
+            )}
+          <label style={{ display: "flex", gap: "0.6rem", alignItems: "center", margin: "0.75rem 0" }}>
+            <input
+              type="checkbox"
+              checked={fundsConfirmed}
+              onChange={(e) => setFundsConfirmed(e.target.checked)}
+            />
+            <strong>
+              I confirm that cleared funds have actually been received in Cossy
+              Teens Consult&apos;s bank account.
+            </strong>
+          </label>
+          <textarea
+            rows={2}
+            placeholder="Verification notes (e.g. matched on Access Bank alert/statement)"
+            value={verifyNotes}
+            onChange={(e) => setVerifyNotes(e.target.value)}
+          />
+          <div style={{ display: "flex", gap: "0.6rem", marginTop: "0.75rem" }}>
+            <button
+              type="button"
+              className="button"
+              disabled={busy || !fundsConfirmed || !confirmedBankTxRef.trim() || !verifiedAmountNaira.trim()}
+              onClick={() => void handleVerifySubmit()}
+            >
+              Confirm Funds &amp; Activate Access
+            </button>
+            <button
+              type="button"
+              className="button outline"
+              onClick={() => setSelectedForVerify(null)}
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
+
               {canWrite && VERIFIABLE_STATUSES.includes(detailItem.status) && (
                 <div className="bt-drawer-section">
                   <h4>Verification Actions</h4>
@@ -1266,7 +1268,6 @@ export function BankTransferVerificationSection({
                       disabled={busy}
                       onClick={() => {
                         const target = detailItem;
-                        setDetailItem(null);
                         setSelectedForVerify(target);
                         setFundsConfirmed(false);
                         setConfirmedBankTxRef("");

@@ -1,0 +1,76 @@
+import { test, expect } from "@playwright/test";
+import { defaultConfig } from "../src/context/AppContext";
+
+for (const width of [390, 1280]) {
+  test(`Receipt-first checkout and automatic approval update at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 900 });
+    const user = { id: 42, name: "Test Reader", email: "reader@example.test", role: "reader", status: "active", ageGroup: "adult_mentor", onboardingCompletedAt: "2026-12-01", createdAt: "2026-12-01" };
+    const account = { id: 1, bankName: "Test Bank", accountName: "Test Publisher", accountNumber: "0123456789", currency: "NGN", enabled: true, isDefault: true };
+    let payment: Record<string, unknown> | null = null;
+    let approved = false;
+    let submitted: Record<string, unknown> | null = null;
+    await page.route("**/api/v1/**", async (route) => {
+      const path = new URL(route.request().url()).pathname.replace("/api/v1", "");
+      let json: unknown = {};
+      if (path === "/config") json = { ...defaultConfig, settings: { ...defaultConfig.settings, bankTransferEnabled: true }, payments: { configured: true, provider: "bank_transfer" } };
+      else if (path === "/auth/me") json = { user };
+      else if (path === "/me/digital-edition") json = {
+        active: approved,
+        purchases: payment ? [{
+          id: 1,
+          userId: 42,
+          productCode: "digital_2027",
+          productName: "2027 Digital Edition",
+          amountKobo: 350000,
+          currency: "NGN",
+          paymentMethod: "bank_transfer",
+          reference: "TEST-REF-7",
+          transferReference: "",
+          payerNote: "",
+          status: approved ? "succeeded" : "pending",
+          bankTransferId: 7,
+          bankTransferStatus: approved ? "access_activated" : payment.status,
+          adminNotes: "",
+          verifiedAt: null,
+          createdAt: "2026-12-08T16:33:47.562Z",
+          updatedAt: "2026-12-08T16:33:47.562Z",
+        }] : [],
+        bankTransfer: { enabled: true },
+        entitlement: approved ? { id: 1, status: "active", legacyPersistent: false, startsAt: "2027-01-01", expiresAt: "2028-01-01" } : null,
+      };
+      else if (path === "/bank-transfers/config") json = { enabled: true, digitalPriceKobo: 350000, accounts: [account], verificationNotice: "Our team confirms your transfer before access is granted." };
+      else if (path === "/me/bank-transfers") json = { items: payment ? [{ ...payment, status: approved ? "access_activated" : payment.status }] : [] };
+      else if (path === "/bank-transfers/initiate") {
+        payment = { id: 7, paymentReference: "TEST-REF-7", orderKind: "digital_edition", expectedAmountKobo: 350000, status: "awaiting_transfer", bankAccount: account, createdAt: new Date().toISOString() };
+        json = { payment };
+      } else if (path === "/bank-transfers/7/submit") {
+        submitted = route.request().postDataJSON();
+        payment = { ...payment, status: "submitted", submittedAt: new Date().toISOString(), hasReceipt: true };
+        json = { payment };
+      }
+      await route.fulfill({ json });
+    });
+    await page.goto("/digital-edition");
+    await page.getByRole("button", { name: "Show bank details" }).click();
+    await expect(page.getByText("0123456789", { exact: true })).toBeVisible();
+    await expect(page.getByLabel("Sender's Full Name")).toHaveValue("Test Reader");
+    await page.getByRole("button", { name: "I’ve paid — send for confirmation" }).click();
+    await expect(page.getByText("Upload your receipt, or enter your sending bank and transaction reference below.").first()).toBeVisible();
+    await page.locator('input[type="file"]').setInputFiles({ name: "receipt.png", mimeType: "image/png", buffer: Buffer.from("iVBORw0KGgoAAAANSUhEUg==", "base64") });
+    await page.getByRole("button", { name: "I’ve paid — send for confirmation" }).click();
+    await expect(page.getByText("Payment awaiting confirmation", { exact: true })).toBeVisible();
+    expect(submitted).toMatchObject({ senderName: "Test Reader", senderBank: "", transactionReference: "", amountKobo: 350000, receipt: { fileName: "receipt.png" } });
+    expect(String(submitted!.transferDate)).toMatch(/Z$/);
+    expect(await page.evaluate(() => {
+      if (document.documentElement.scrollWidth > window.innerWidth) return false;
+      for (const el of Array.from(document.querySelectorAll(".bookstore > *, .panel, .bt-panel, .bt-bank-card, .table-wrap"))) {
+        const r = el.getBoundingClientRect();
+        if (r.width > 0 && r.right > window.innerWidth + 2) return false;
+      }
+      return true;
+    })).toBe(true);
+    approved = true;
+    await expect(page.getByText("2027 Digital Edition Active on Your Account")).toBeVisible({ timeout: 16000 });
+    await expect(page.getByRole("link", { name: "Go to Reader Dashboard" })).toBeVisible();
+  });
+}
