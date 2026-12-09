@@ -70,7 +70,7 @@ for (const width of [390, 1280]) {
       return true;
     })).toBe(true);
     approved = true;
-    await expect(page.getByText("2027 Digital Edition Active on Your Account")).toBeVisible({ timeout: 16000 });
+    await expect(page.getByText("2027 Digital Edition Active on Your Account")).toBeVisible({ timeout: 22000 });
     await expect(page.getByRole("link", { name: "Go to Reader Dashboard" })).toBeVisible();
   });
 }

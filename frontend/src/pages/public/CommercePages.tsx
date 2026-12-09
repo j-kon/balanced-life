@@ -148,7 +148,7 @@ export function DigitalEditionPage() {
       setLoading(false);
       return;
     }
-    setLoading(true);
+    if (!data) setLoading(true);
     try {
       const res = await api<DigitalEditionResponse>("/me/digital-edition");
       setData(res);
