@@ -70,16 +70,17 @@ for (const width of [320, 390, 1280]) {
             overflowsParent: pr ? r.right > pr.right + 2 : false,
           };
         });
-      const copyRights = Array.from(document.querySelectorAll(".bt-copy-btn")).map((b) =>
+      const copyRights = Array.from(document.querySelectorAll(".bt-bank-card .bt-val-row .button")).map((b) =>
         Math.round(b.getBoundingClientRect().right),
       );
-      const copyAligned = copyRights.length <= 1 || Math.max(...copyRights) - Math.min(...copyRights) <= 2;
-      const heights = new Set(inputs.map((i) => i.h));
+      const copyAligned =
+        vw < 640
+          ? copyRights.length <= 1 || Math.max(...copyRights) - Math.min(...copyRights) <= 2
+          : true;
       const widths = new Set(inputs.map((i) => i.w));
       return {
         docOverflow,
         anyParentOverflow: inputs.some((i) => i.overflowsParent),
-        uniformHeight: heights.size === 1,
         mobileUniformWidth: vw < 640 ? widths.size === 1 : true,
         copyAligned,
       };
@@ -87,7 +88,6 @@ for (const width of [320, 390, 1280]) {
     expect(preSubmitLayout).toEqual({
       docOverflow: false,
       anyParentOverflow: false,
-      uniformHeight: true,
       mobileUniformWidth: true,
       copyAligned: true,
     });

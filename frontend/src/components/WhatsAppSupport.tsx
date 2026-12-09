@@ -4,10 +4,9 @@ const supportMessage =
 export const whatsappSupportUrl =
   `https://wa.me/2349055002143?text=${encodeURIComponent(supportMessage)}`;
 
-export function WhatsAppSupport({ prompt }: { prompt?: string } = {}) {
+export function WhatsAppSupport() {
   return (
     <div className="whatsapp-support">
-      {prompt && <p className="whatsapp-support-prompt">{prompt}</p>}
       <a
         className="whatsapp-support-link"
         href={whatsappSupportUrl}

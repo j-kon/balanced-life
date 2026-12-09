@@ -190,7 +190,7 @@ export function DigitalEditionPage() {
             {config.settings.siteTitle} · {durationMonths}-Month Online Access ·
             2027 Edition
           </p>
-          <div className="digital-meta-pills">
+          <div className="actions">
             <span className="pill">
               {available
                 ? `${durationMonths} calendar months of online access`
@@ -202,9 +202,10 @@ export function DigitalEditionPage() {
           </div>
           <h2>{money(priceKobo)}</h2>
           <p>{config.settings.digitalEditionNote}</p>
-          <WhatsAppSupport prompt="Need help with online access or payment?" />
+          <p>Need help with online access or payment?</p>
+          <WhatsAppSupport />
 
-          <div className="panel stack digital-features-card">
+          <div className="panel stack" style={{ marginTop: "20px" }}>
             <h3>Everything you need for your daily reading</h3>
             <ul className="check-list">
               <li>
@@ -426,8 +427,8 @@ export function DigitalEditionPage() {
           )}
 
           {user && data && data.purchases.length > 0 && (
-            <section className="digital-orders-section" aria-labelledby="digital-orders-heading">
-              <h3 id="digital-orders-heading">Your Digital Edition orders</h3>
+            <div className="panel stack" style={{ marginTop: "24px" }}>
+              <h3>Your Digital Edition orders</h3>
               <div
                 className="table-wrap responsive-cards"
                 tabIndex={0}
@@ -476,7 +477,7 @@ export function DigitalEditionPage() {
                   </tbody>
                 </table>
               </div>
-            </section>
+            </div>
           )}
         </div>
       </div>
