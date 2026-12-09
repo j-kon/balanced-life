@@ -547,12 +547,12 @@ export function BankTransferPanel({
           {activePayment.bankAccount && (
             <div className="bt-bank-card">
               <div className="bt-kv">
-                <span>Payable Amount</span>
+                <span className="bt-kv-label">Payable Amount</span>
                 <div className="bt-val-row">
-                  <strong>{money(activePayment.expectedAmountKobo)}</strong>
+                  <strong className="bt-val-text">{money(activePayment.expectedAmountKobo)}</strong>
                   <button
                     type="button"
-                    className="button outline small"
+                    className="button outline small bt-copy-btn"
                     onClick={() =>
                       copyText(
                         "Amount",
@@ -565,20 +565,20 @@ export function BankTransferPanel({
                 </div>
               </div>
               <div className="bt-kv">
-                <span>Bank Name</span>
-                <strong>{activePayment.bankAccount.bankName}</strong>
+                <span className="bt-kv-label">Bank Name</span>
+                <strong className="bt-val-text">{activePayment.bankAccount.bankName}</strong>
               </div>
               <div className="bt-kv">
-                <span>Account Name</span>
-                <strong>{activePayment.bankAccount.accountName}</strong>
+                <span className="bt-kv-label">Account Name</span>
+                <strong className="bt-val-text">{activePayment.bankAccount.accountName}</strong>
               </div>
               <div className="bt-kv">
-                <span>Account Number</span>
+                <span className="bt-kv-label">Account Number</span>
                 <div className="bt-val-row">
-                  <strong className="mono">{activePayment.bankAccount.accountNumber}</strong>
+                  <strong className="mono bt-val-text">{activePayment.bankAccount.accountNumber}</strong>
                   <button
                     type="button"
-                    className="button outline small"
+                    className="button outline small bt-copy-btn"
                     onClick={() =>
                       copyText("Account number", activePayment.bankAccount!.accountNumber)
                     }
@@ -588,12 +588,12 @@ export function BankTransferPanel({
                 </div>
               </div>
               <div className="bt-kv">
-                <span>Unique Payment Reference (Narration)</span>
+                <span className="bt-kv-label">Unique Payment Reference (Narration)</span>
                 <div className="bt-val-row">
-                  <strong className="mono">{activePayment.paymentReference}</strong>
+                  <strong className="mono bt-val-text">{activePayment.paymentReference}</strong>
                   <button
                     type="button"
-                    className="button outline small"
+                    className="button outline small bt-copy-btn"
                     onClick={() => copyText("Payment reference", activePayment.paymentReference)}
                   >
                     {copiedField === "Payment reference" ? <Check size={14} /> : <Copy size={14} />} Copy
@@ -757,7 +757,9 @@ export function BankTransferPanel({
         </div>
       )}
 
-      <div><p>Need help with your payment?</p><WhatsAppSupport /></div>
+      <div className="bt-support-strip">
+        <WhatsAppSupport prompt="Need help with your payment?" />
+      </div>
 
       {history.length > 0 && (
         <div className="bt-history">

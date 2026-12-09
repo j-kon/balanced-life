@@ -315,12 +315,14 @@ export function SubscriptionPage() {
                               : "Upon verification"}
                         </td>
                         <td data-label="Status">
-                          <span className="pill">{formatPurchaseStatus(p)}</span>
-                          {p.clarificationMessage && isActionable && (
-                            <div className="muted" style={{ fontSize: "0.82rem", marginTop: "0.3rem", maxWidth: "240px" }}>
-                              {p.clarificationMessage}
-                            </div>
-                          )}
+                          <div className="table-status-cell">
+                            <span className="pill">{formatPurchaseStatus(p)}</span>
+                            {p.clarificationMessage && isActionable && (
+                              <span className="muted table-status-note">
+                                {p.clarificationMessage}
+                              </span>
+                            )}
+                          </div>
                         </td>
                         <td data-label="Action">
                           {isActionable ? (

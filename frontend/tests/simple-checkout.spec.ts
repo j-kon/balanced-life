@@ -1,7 +1,7 @@
 import { test, expect } from "@playwright/test";
 import { defaultConfig } from "../src/context/AppContext";
 
-for (const width of [390, 1280]) {
+for (const width of [320, 390, 1280]) {
   test(`Receipt-first checkout and automatic approval update at ${width}px`, async ({ page }) => {
     await page.setViewportSize({ width, height: 900 });
     const user = { id: 42, name: "Test Reader", email: "reader@example.test", role: "reader", status: "active", ageGroup: "adult_mentor", onboardingCompletedAt: "2026-12-01", createdAt: "2026-12-01" };
@@ -54,6 +54,43 @@ for (const width of [390, 1280]) {
     await page.getByRole("button", { name: "Show bank details" }).click();
     await expect(page.getByText("0123456789", { exact: true })).toBeVisible();
     await expect(page.getByLabel("Sender's Full Name")).toHaveValue("Test Reader");
+    const preSubmitLayout = await page.evaluate(() => {
+      const vw = window.innerWidth;
+      const docOverflow = document.documentElement.scrollWidth > vw + 1;
+      const inputs = Array.from(
+        document.querySelectorAll('.bt-form-grid input:not([type="file"]), .bt-form-grid .bt-file-input'),
+      )
+        .filter((el) => el.getBoundingClientRect().width > 0)
+        .map((el) => {
+          const r = el.getBoundingClientRect();
+          const pr = el.parentElement ? el.parentElement.getBoundingClientRect() : null;
+          return {
+            w: Math.round(r.width),
+            h: Math.round(r.height),
+            overflowsParent: pr ? r.right > pr.right + 2 : false,
+          };
+        });
+      const copyRights = Array.from(document.querySelectorAll(".bt-copy-btn")).map((b) =>
+        Math.round(b.getBoundingClientRect().right),
+      );
+      const copyAligned = copyRights.length <= 1 || Math.max(...copyRights) - Math.min(...copyRights) <= 2;
+      const heights = new Set(inputs.map((i) => i.h));
+      const widths = new Set(inputs.map((i) => i.w));
+      return {
+        docOverflow,
+        anyParentOverflow: inputs.some((i) => i.overflowsParent),
+        uniformHeight: heights.size === 1,
+        mobileUniformWidth: vw < 640 ? widths.size === 1 : true,
+        copyAligned,
+      };
+    });
+    expect(preSubmitLayout).toEqual({
+      docOverflow: false,
+      anyParentOverflow: false,
+      uniformHeight: true,
+      mobileUniformWidth: true,
+      copyAligned: true,
+    });
     await page.getByRole("button", { name: "I’ve paid — send for confirmation" }).click();
     await expect(page.getByText("Upload your receipt, or enter your sending bank and transaction reference below.").first()).toBeVisible();
     await page.locator('input[type="file"]').setInputFiles({ name: "receipt.png", mimeType: "image/png", buffer: Buffer.from("iVBORw0KGgoAAAANSUhEUg==", "base64") });
