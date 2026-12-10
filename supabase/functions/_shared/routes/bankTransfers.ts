@@ -9,19 +9,28 @@ import {
 } from "../auth.ts";
 import { tokenHash } from "../crypto.ts";
 import { isBankTransferAllowedForUser } from "../config.ts";
-import { getAppSettings } from "../settings.ts";
+import { getAppSettings, updateAppSettings } from "../settings.ts";
 import {
+  buildOnlineAccessPaymentConfig,
   cancelIncompleteBankTransfer,
+  COUNTRY_CURRENCY_MAP,
+  COUNTRY_NAME_MAP,
   formatBankAccount,
   formatBankTransferPayment,
+  getDigitalPriceForCurrency,
   importAndReconcileBankStatementCsv,
   initiateBankTransfer,
+  isBankAccountCompleteForCustomer,
   issueBulkOrderAccessToken,
+  manualVerifyAndActivateOnlineAccess,
+  normalizeWhatsappDigits,
   pruneExpiredBankTransferReceipts,
   reviewBankTransferAction,
   submitBankTransferProof,
   verifyAndActivateBankTransfer,
   verifyBulkOrderAccess,
+  type PaymentCountry,
+  type PaymentCurrency,
 } from "../bankTransfers.ts";
 
 export function registerBankTransferRoutes(router: EdgeRouter, sql: SqlClient) {
@@ -371,12 +380,196 @@ export function registerBankTransferRoutes(router: EdgeRouter, sql: SqlClient) {
     };
   });
 
-  // --- Admin Bank Accounts (Owner + MFA Required) ---
+  // --- Admin Payment Settings & Bank Accounts (Owner + MFA for Bank Accounts) ---
+
+  router.get("/api/v1/admin/payment-settings", async (ctx) => {
+    requireAdminPermission(ctx, "payments.read");
+    const [settings, accounts, audits, refRows] = await Promise.all([
+      getAppSettings(sql),
+      sql`SELECT * FROM public.bank_accounts ORDER BY country ASC, is_default DESC, id ASC`,
+      sql`SELECT * FROM public.bank_account_audit_logs ORDER BY id DESC LIMIT 50`,
+      sql`
+        SELECT DISTINCT bank_account_id FROM public.bank_transfer_payments
+        UNION
+        SELECT DISTINCT bank_account_id FROM public.bank_transaction_allocations
+        UNION
+        SELECT DISTINCT bank_account_id FROM public.bank_statement_imports
+      `,
+    ]);
+    const referencedIds = new Set(refRows.map((r) => Number(r.bank_account_id)));
+    const formattedAccounts = accounts.map((row) => {
+      const acc = formatBankAccount(row);
+      const priceMinor = getDigitalPriceForCurrency(settings, acc.currency);
+      const completeness = isBankAccountCompleteForCustomer(acc, priceMinor);
+      return {
+        ...acc,
+        referenced: referencedIds.has(acc.id),
+        completeForCustomer: completeness.complete,
+        missingFields: completeness.missingFields,
+      };
+    });
+    return {
+      settings: {
+        digitalEditionPriceKobo: settings.digitalEditionPriceKobo,
+        digitalPriceUsdCents: settings.digitalPriceUsdCents,
+        digitalPriceGbpPence: settings.digitalPriceGbpPence,
+        digitalAccessDurationMonths: settings.digitalAccessDurationMonths,
+        whatsappSupportNumber: settings.whatsappSupportNumber,
+        whatsappSupportDisplay: settings.whatsappSupportDisplay,
+        bankTransferEnabled: settings.bankTransferEnabled,
+      },
+      accounts: formattedAccounts,
+      auditLogs: audits,
+      customerPreview: buildOnlineAccessPaymentConfig(settings, accounts),
+    };
+  });
+
+  router.put("/api/v1/admin/payment-settings", async (ctx) => {
+    const admin = requireAdminPermission(ctx, "settings.write");
+    const data = z
+      .object({
+        digitalEditionPriceKobo: z.coerce.number().int().positive().max(100_000_000).optional(),
+        digitalPriceUsdCents: z.union([z.coerce.number().int().positive().max(10_000_000), z.null()]).optional(),
+        digitalPriceGbpPence: z.union([z.coerce.number().int().positive().max(10_000_000), z.null()]).optional(),
+        digitalAccessDurationMonths: z.coerce.number().int().min(1).max(36).optional(),
+        whatsappSupportNumber: z.string().trim().min(8).max(32).optional(),
+        whatsappSupportDisplay: z.string().trim().min(4).max(40).optional(),
+        bankTransferEnabled: z.boolean().optional(),
+      })
+      .parse(ctx.body || {});
+
+    if (data.whatsappSupportNumber !== undefined) {
+      const digits = normalizeWhatsappDigits(data.whatsappSupportNumber);
+      if (digits.length < 8 || digits.length > 15) {
+        throw new HttpError(400, "Official WhatsApp number must contain between 8 and 15 digits (include country code, e.g. +2349055002143).");
+      }
+    }
+
+    const updated = await updateAppSettings(sql, data as Record<string, unknown>);
+    const accounts = await sql`SELECT * FROM public.bank_accounts ORDER BY country ASC, is_default DESC, id ASC`;
+    await logAdminAudit(
+      sql,
+      admin,
+      "Updated Online Access payment settings (pricing / WhatsApp / availability)",
+      "payment_settings",
+      "global",
+    );
+    return {
+      settings: {
+        digitalEditionPriceKobo: updated.digitalEditionPriceKobo,
+        digitalPriceUsdCents: updated.digitalPriceUsdCents,
+        digitalPriceGbpPence: updated.digitalPriceGbpPence,
+        digitalAccessDurationMonths: updated.digitalAccessDurationMonths,
+        whatsappSupportNumber: updated.whatsappSupportNumber,
+        whatsappSupportDisplay: updated.whatsappSupportDisplay,
+        bankTransferEnabled: updated.bankTransferEnabled,
+      },
+      customerPreview: buildOnlineAccessPaymentConfig(updated, accounts),
+    };
+  });
+
+  router.post("/api/v1/admin/bank-accounts", async (ctx) => {
+    const owner = requireOwner(ctx);
+    const data = z
+      .object({
+        country: z.enum(["NG", "US", "GB"]),
+        currency: z.enum(["NGN", "USD", "GBP"]).optional(),
+        bankName: z.string().trim().min(2).max(120),
+        accountName: z.string().trim().min(2).max(160),
+        accountNumber: z.string().trim().min(4).max(34),
+        routingNumber: z.string().trim().max(32).default(""),
+        sortCode: z.string().trim().max(32).default(""),
+        accountType: z.string().trim().max(60).default(""),
+        iban: z.string().trim().max(40).default(""),
+        swiftBic: z.string().trim().max(24).default(""),
+        enabled: z.boolean().default(false),
+        isDefault: z.boolean().default(false),
+        instructions: z.string().trim().max(1000).default(""),
+      })
+      .parse(ctx.body || {});
+
+    const currency = COUNTRY_CURRENCY_MAP[data.country as PaymentCountry];
+    if (data.currency && data.currency !== currency) {
+      throw new HttpError(400, `${COUNTRY_NAME_MAP[data.country as PaymentCountry]} bank accounts must use ${currency}.`);
+    }
+
+    if (data.enabled) {
+      const settings = await getAppSettings(sql);
+      const priceMinor = getDigitalPriceForCurrency(settings, currency);
+      const check = isBankAccountCompleteForCustomer(
+        {
+          country: data.country as PaymentCountry,
+          currency,
+          bankName: data.bankName,
+          accountName: data.accountName,
+          accountNumber: data.accountNumber,
+          routingNumber: data.routingNumber,
+          sortCode: data.sortCode,
+        },
+        priceMinor,
+      );
+      if (!check.complete) {
+        throw new HttpError(
+          400,
+          `Cannot enable incomplete ${COUNTRY_NAME_MAP[data.country as PaymentCountry]} bank account. Missing: ${check.missingFields.join(", ")}.`,
+        );
+      }
+    }
+
+    const nowIso = new Date().toISOString();
+    const created = await sql.begin(async (tx) => {
+      if (data.isDefault) {
+        await tx`
+          UPDATE public.bank_accounts
+          SET is_default = false, updated_at = ${nowIso}
+          WHERE country = ${data.country} AND currency = ${currency} AND is_default = true
+        `;
+      }
+      const [maxVer] = await tx`
+        SELECT COALESCE(MAX(version), 0)::int AS max_version
+        FROM public.bank_accounts
+        WHERE currency = ${currency} AND account_number = ${data.accountNumber}
+      `;
+      const nextVersion = Number(maxVer?.max_version || 0) + 1;
+      const [inserted] = await tx`
+        INSERT INTO public.bank_accounts (
+          country, bank_name, account_name, account_number,
+          routing_number, sort_code, account_type, iban, swift_bic,
+          currency, version, is_default, enabled, instructions,
+          updated_by_admin_id, created_at, updated_at
+        ) VALUES (
+          ${data.country}, ${data.bankName}, ${data.accountName}, ${data.accountNumber},
+          ${data.routingNumber}, ${data.sortCode}, ${data.accountType}, ${data.iban}, ${data.swiftBic},
+          ${currency}, ${nextVersion}, ${data.isDefault}, ${data.enabled}, ${data.instructions},
+          ${owner.id}, ${nowIso}, ${nowIso}
+        )
+        RETURNING *
+      `;
+      await tx`
+        INSERT INTO public.bank_account_audit_logs (
+          bank_account_id, admin_id, actor_email, action, previous_state, next_state, created_at
+        ) VALUES (
+          ${Number(inserted.id)}, ${owner.id}, ${owner.email}, 'created_bank_account',
+          '{}', ${JSON.stringify(formatBankAccount(inserted))}, ${nowIso}
+        )
+      `;
+      return inserted;
+    });
+
+    await logAdminAudit(
+      sql,
+      owner,
+      `Created ${data.country}/${currency} bank account #${Number(created.id)}`,
+      "bank_account",
+      Number(created.id),
+    );
+    return { account: formatBankAccount(created) };
+  });
 
   router.get("/api/v1/admin/bank-accounts", async (ctx) => {
     requireAdminPermission(ctx, "payments.read");
     const [accounts, audits] = await Promise.all([
-      sql`SELECT * FROM public.bank_accounts ORDER BY is_default DESC, id ASC`,
+      sql`SELECT * FROM public.bank_accounts ORDER BY country ASC, is_default DESC, id ASC`,
       sql`SELECT * FROM public.bank_account_audit_logs ORDER BY id DESC LIMIT 50`,
     ]);
     return {
@@ -392,7 +585,12 @@ export function registerBankTransferRoutes(router: EdgeRouter, sql: SqlClient) {
       .object({
         bankName: z.string().trim().min(2).max(120).optional(),
         accountName: z.string().trim().min(2).max(160).optional(),
-        accountNumber: z.string().trim().min(6).max(32).optional(),
+        accountNumber: z.string().trim().min(4).max(34).optional(),
+        routingNumber: z.string().trim().max(32).optional(),
+        sortCode: z.string().trim().max(32).optional(),
+        accountType: z.string().trim().max(60).optional(),
+        iban: z.string().trim().max(40).optional(),
+        swiftBic: z.string().trim().max(24).optional(),
         enabled: z.boolean().optional(),
         isDefault: z.boolean().optional(),
         instructions: z.string().trim().max(1000).optional(),
@@ -409,7 +607,9 @@ export function registerBankTransferRoutes(router: EdgeRouter, sql: SqlClient) {
       const identityChanging =
         (data.bankName !== undefined && data.bankName !== String(existing.bank_name)) ||
         (data.accountName !== undefined && data.accountName !== String(existing.account_name)) ||
-        (data.accountNumber !== undefined && data.accountNumber !== String(existing.account_number));
+        (data.accountNumber !== undefined && data.accountNumber !== String(existing.account_number)) ||
+        (data.routingNumber !== undefined && data.routingNumber !== String(existing.routing_number || "")) ||
+        (data.sortCode !== undefined && data.sortCode !== String(existing.sort_code || ""));
 
       if (identityChanging) {
         const [refs] = await tx`
@@ -422,9 +622,41 @@ export function registerBankTransferRoutes(router: EdgeRouter, sql: SqlClient) {
         if (refs?.is_referenced) {
           throw new HttpError(
             409,
-            "Cannot modify bank name, account name, or account number while payment, allocation, or statement records reference this account. Use POST /api/v1/admin/bank-accounts/:id/replace to create a versioned replacement account.",
+            "Cannot modify bank identity details while payment, allocation, or statement records reference this account. Use POST /api/v1/admin/bank-accounts/:id/replace to create a versioned replacement account.",
           );
         }
+      }
+
+      const nextEnabled = data.enabled !== undefined ? data.enabled : Boolean(existing.enabled);
+      const formattedCandidate = formatBankAccount({
+        ...existing,
+        bank_name: data.bankName ?? existing.bank_name,
+        account_name: data.accountName ?? existing.account_name,
+        account_number: data.accountNumber ?? existing.account_number,
+        routing_number: data.routingNumber ?? existing.routing_number,
+        sort_code: data.sortCode ?? existing.sort_code,
+      });
+      if (nextEnabled && formattedCandidate.country !== "NG") {
+        const settings = await getAppSettings(sql);
+        const priceMinor = getDigitalPriceForCurrency(settings, formattedCandidate.currency);
+        const check = isBankAccountCompleteForCustomer(formattedCandidate, priceMinor);
+        if (!check.complete) {
+          throw new HttpError(
+            400,
+            `Cannot enable incomplete ${COUNTRY_NAME_MAP[formattedCandidate.country]} bank account. Missing: ${check.missingFields.join(", ")}.`,
+          );
+        }
+      }
+
+      if (data.isDefault === true) {
+        await tx`
+          UPDATE public.bank_accounts
+          SET is_default = false, updated_at = ${nowIso}
+          WHERE country = ${formattedCandidate.country}
+            AND currency = ${formattedCandidate.currency}
+            AND id <> ${id}
+            AND is_default = true
+        `;
       }
 
       const [next] = await tx`
@@ -432,6 +664,11 @@ export function registerBankTransferRoutes(router: EdgeRouter, sql: SqlClient) {
         SET bank_name = COALESCE(${data.bankName ?? null}, bank_name),
             account_name = COALESCE(${data.accountName ?? null}, account_name),
             account_number = COALESCE(${data.accountNumber ?? null}, account_number),
+            routing_number = COALESCE(${data.routingNumber ?? null}, routing_number),
+            sort_code = COALESCE(${data.sortCode ?? null}, sort_code),
+            account_type = COALESCE(${data.accountType ?? null}, account_type),
+            iban = COALESCE(${data.iban ?? null}, iban),
+            swift_bic = COALESCE(${data.swiftBic ?? null}, swift_bic),
             enabled = COALESCE(${data.enabled ?? null}, enabled),
             is_default = COALESCE(${data.isDefault ?? null}, is_default),
             instructions = COALESCE(${data.instructions ?? null}, instructions),
@@ -466,7 +703,12 @@ export function registerBankTransferRoutes(router: EdgeRouter, sql: SqlClient) {
       .object({
         bankName: z.string().trim().min(2).max(120),
         accountName: z.string().trim().min(2).max(160),
-        accountNumber: z.string().trim().min(6).max(32),
+        accountNumber: z.string().trim().min(4).max(34),
+        routingNumber: z.string().trim().max(32).optional(),
+        sortCode: z.string().trim().max(32).optional(),
+        accountType: z.string().trim().max(60).optional(),
+        iban: z.string().trim().max(40).optional(),
+        swiftBic: z.string().trim().max(24).optional(),
         enabled: z.boolean().default(false),
         isDefault: z.boolean().default(true),
         instructions: z.string().trim().max(1000).optional(),
@@ -479,6 +721,34 @@ export function registerBankTransferRoutes(router: EdgeRouter, sql: SqlClient) {
         SELECT * FROM public.bank_accounts WHERE id = ${id} FOR UPDATE
       `;
       if (!existing) throw new HttpError(404, "Bank account not found.");
+
+      const nextRouting = data.routingNumber ?? String(existing.routing_number || "");
+      const nextSort = data.sortCode ?? String(existing.sort_code || "");
+      const nextCountry = String(existing.country || "NG") as PaymentCountry;
+      const nextCurrency = String(existing.currency || "NGN") as PaymentCurrency;
+
+      if (data.enabled && nextCountry !== "NG") {
+        const settings = await getAppSettings(sql);
+        const priceMinor = getDigitalPriceForCurrency(settings, nextCurrency);
+        const check = isBankAccountCompleteForCustomer(
+          {
+            country: nextCountry,
+            currency: nextCurrency,
+            bankName: data.bankName,
+            accountName: data.accountName,
+            accountNumber: data.accountNumber,
+            routingNumber: nextRouting,
+            sortCode: nextSort,
+          },
+          priceMinor,
+        );
+        if (!check.complete) {
+          throw new HttpError(
+            400,
+            `Cannot enable incomplete ${COUNTRY_NAME_MAP[nextCountry]} bank account. Missing: ${check.missingFields.join(", ")}.`,
+          );
+        }
+      }
 
       const [disabledOld] = await tx`
         UPDATE public.bank_accounts
@@ -493,19 +763,22 @@ export function registerBankTransferRoutes(router: EdgeRouter, sql: SqlClient) {
       const [maxVer] = await tx`
         SELECT COALESCE(MAX(version), 0)::int AS max_version
         FROM public.bank_accounts
-        WHERE currency = ${String(existing.currency)}
+        WHERE currency = ${nextCurrency}
           AND account_number = ${data.accountNumber}
       `;
       const nextVersion = Math.max(Number(existing.version || 1) + 1, Number(maxVer?.max_version || 0) + 1);
 
       const [replacement] = await tx`
         INSERT INTO public.bank_accounts (
-          bank_name, account_name, account_number, currency, version,
-          replaces_bank_account_id, is_default, enabled, instructions,
+          country, bank_name, account_name, account_number,
+          routing_number, sort_code, account_type, iban, swift_bic,
+          currency, version, replaces_bank_account_id, is_default, enabled, instructions,
           updated_by_admin_id, created_at, updated_at
         ) VALUES (
-          ${data.bankName}, ${data.accountName}, ${data.accountNumber},
-          ${String(existing.currency)}, ${nextVersion}, ${id},
+          ${nextCountry}, ${data.bankName}, ${data.accountName}, ${data.accountNumber},
+          ${nextRouting}, ${nextSort}, ${data.accountType ?? String(existing.account_type || "")},
+          ${data.iban ?? String(existing.iban || "")}, ${data.swiftBic ?? String(existing.swift_bic || "")},
+          ${nextCurrency}, ${nextVersion}, ${id},
           ${data.isDefault}, ${data.enabled},
           ${data.instructions ?? String(existing.instructions || "")},
           ${owner.id}, ${nowIso}, ${nowIso}
@@ -537,6 +810,58 @@ export function registerBankTransferRoutes(router: EdgeRouter, sql: SqlClient) {
     return result;
   });
 
+  // --- Admin Streamlined Manual Online Access Payment Verification & Activation ---
+
+  router.post("/api/v1/admin/payments/manual-activate", async (ctx) => {
+    const admin = requireAdminPermission(ctx, "payments.write");
+    const data = z
+      .object({
+        customerEmail: z.email().max(254),
+        customerName: z.string().trim().max(120).optional(),
+        paymentCountry: z.enum(["NG", "US", "GB"]),
+        currency: z.enum(["NGN", "USD", "GBP"]),
+        amountMinor: z.coerce.number().int().positive().max(100_000_000_000),
+        transactionReference: z.string().trim().min(4).max(120),
+        paymentDate: z.string().trim().min(4).max(64),
+        bankAccountId: z.coerce.number().int().positive().optional(),
+        adminNotes: z.string().trim().max(2000).optional(),
+        idempotencyKey: z.string().trim().max(120).optional(),
+        receipt: z
+          .object({
+            fileName: z.string().trim().min(1).max(140),
+            mimeType: z.string().trim().min(3).max(80),
+            contentBase64: z.string().min(16).max(3_200_000),
+          })
+          .nullable()
+          .optional(),
+      })
+      .parse(ctx.body || {});
+
+    const res = await manualVerifyAndActivateOnlineAccess(sql, ctx.config, {
+      admin,
+      customerEmail: data.customerEmail,
+      customerName: data.customerName,
+      paymentCountry: data.paymentCountry,
+      currency: data.currency,
+      amountMinor: data.amountMinor,
+      transactionReference: data.transactionReference,
+      paymentDate: data.paymentDate,
+      bankAccountId: data.bankAccountId,
+      adminNotes: data.adminNotes,
+      idempotencyKey: data.idempotencyKey,
+      receipt: data.receipt ?? null,
+    });
+
+    await logAdminAudit(
+      sql,
+      admin,
+      `Confirmed manual ${data.paymentCountry}/${data.currency} payment (${res.payment.receiptNumber || res.payment.paymentReference}) for ${res.user.email} (${res.replayed ? "replayed" : res.accountCreated ? "new account + activated" : res.isRenewal ? "renewed +12m" : "activated"})`,
+      "bank_transfer_payment",
+      res.payment.id,
+    );
+    return res;
+  });
+
   // --- Admin Bulk Order Access Token Issuance ---
 
   router.post("/api/v1/admin/bulk-orders/:id/access-token", async (ctx) => {
@@ -554,25 +879,32 @@ export function registerBankTransferRoutes(router: EdgeRouter, sql: SqlClient) {
   router.get("/api/v1/admin/bank-transfers", async (ctx) => {
     requireAdminPermission(ctx, "payments.read");
     const status = (ctx.query.get("status") || "").trim();
+    const currencyFilter = (ctx.query.get("currency") || "").trim().toUpperCase();
+    const countryFilter = (ctx.query.get("country") || "").trim().toUpperCase();
+    const startDate = (ctx.query.get("startDate") || "").trim();
+    const endDate = (ctx.query.get("endDate") || "").trim();
+    const emailFilter = (ctx.query.get("email") || "").trim().toLowerCase();
     const search = (ctx.query.get("search") || "").trim().toLowerCase();
 
     const rows = status && status !== "all"
       ? await sql`
-          SELECT p.*, ba.bank_name, ba.account_name, ba.account_number, ba.currency AS ba_currency,
-                 ba.is_default, ba.enabled AS ba_enabled, ba.instructions
+          SELECT p.*, ba.country AS ba_country, ba.bank_name, ba.account_name, ba.account_number,
+                 ba.routing_number, ba.sort_code, ba.account_type, ba.iban, ba.swift_bic,
+                 ba.currency AS ba_currency, ba.is_default, ba.enabled AS ba_enabled, ba.instructions
           FROM public.bank_transfer_payments p
           INNER JOIN public.bank_accounts ba ON ba.id = p.bank_account_id
           WHERE p.status = ${status}
           ORDER BY p.id DESC
-          LIMIT 200
+          LIMIT 250
         `
       : await sql`
-          SELECT p.*, ba.bank_name, ba.account_name, ba.account_number, ba.currency AS ba_currency,
-                 ba.is_default, ba.enabled AS ba_enabled, ba.instructions
+          SELECT p.*, ba.country AS ba_country, ba.bank_name, ba.account_name, ba.account_number,
+                 ba.routing_number, ba.sort_code, ba.account_type, ba.iban, ba.swift_bic,
+                 ba.currency AS ba_currency, ba.is_default, ba.enabled AS ba_enabled, ba.instructions
           FROM public.bank_transfer_payments p
           INNER JOIN public.bank_accounts ba ON ba.id = p.bank_account_id
           ORDER BY p.id DESC
-          LIMIT 200
+          LIMIT 250
         `;
 
     const txRefCounts = new Map<string, number>();
@@ -586,16 +918,35 @@ export function registerBankTransferRoutes(router: EdgeRouter, sql: SqlClient) {
 
     const filtered = rows
       .filter((r) => {
+        if (currencyFilter && currencyFilter !== "ALL" && String(r.currency || "").toUpperCase() !== currencyFilter) {
+          return false;
+        }
+        const rowCountry = String(r.payment_country || r.ba_country || "NG").toUpperCase();
+        if (countryFilter && countryFilter !== "ALL" && rowCountry !== countryFilter) {
+          return false;
+        }
+        if (emailFilter && !String(r.customer_email || "").toLowerCase().includes(emailFilter)) {
+          return false;
+        }
+        const rowDate = String(r.transfer_date || r.verified_at || r.created_at || "").slice(0, 10);
+        if (startDate && rowDate && rowDate < startDate) return false;
+        if (endDate && rowDate && rowDate > endDate) return false;
         if (!search) return true;
-        const hay = `${r.payment_reference} ${r.customer_name} ${r.customer_email} ${r.sender_name} ${r.transaction_reference} ${r.confirmed_bank_tx_ref || ""} ${r.receipt_number || ""}`.toLowerCase();
+        const hay = `${r.payment_reference} ${r.customer_name} ${r.customer_email} ${r.sender_name} ${r.transaction_reference} ${r.confirmed_bank_tx_ref || ""} ${r.receipt_number || ""} ${r.currency || ""} ${rowCountry}`.toLowerCase();
         return hay.includes(search);
       })
       .map((r) => ({
         ...formatBankTransferPayment(r, {
           id: r.bank_account_id,
+          country: r.ba_country,
           bank_name: r.bank_name,
           account_name: r.account_name,
           account_number: r.account_number,
+          routing_number: r.routing_number,
+          sort_code: r.sort_code,
+          account_type: r.account_type,
+          iban: r.iban,
+          swift_bic: r.swift_bic,
           currency: r.ba_currency,
           is_default: r.is_default,
           enabled: r.ba_enabled,

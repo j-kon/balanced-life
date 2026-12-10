@@ -55,6 +55,8 @@ export const defaultConfig: AppConfig = {
     hardcoverNote:
       "Printed copies of The Balanced Life Devotional (₦5,000) are available for individual readers, parents, schools, churches, and youth organizations.",
     digitalEditionPriceKobo: 350000,
+    digitalPriceUsdCents: 300,
+    digitalPriceGbpPence: null,
     digitalAccessDurationMonths: 12,
     digitalEditionAvailability: "available",
     digitalEditionScope: "edition_2027",
@@ -62,6 +64,8 @@ export const defaultConfig: AppConfig = {
       "One payment of ₦3,500 grants 12 calendar months of online reading access to the 2027 edition of The Balanced Life Devotional (starting January 1, 2027 for early purchases, or from payment verification thereafter). Manual renewal is supported with no automatic recurring charge.",
     bulkDiscountNote:
       "Special bulk arrangements are available for schools, churches, youth groups, and organizations.",
+    whatsappSupportNumber: "+2349055002143",
+    whatsappSupportDisplay: "0905 500 2143",
     bankTransferEnabled: false,
     bankAccounts: [],
     allowRegistration: true,

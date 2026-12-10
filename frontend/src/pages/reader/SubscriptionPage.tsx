@@ -1,11 +1,12 @@
 import { WhatsAppSupport } from "../../components/WhatsAppSupport";
+import { OnlineAccessPaymentCard } from "../../components/OnlineAccessPayment";
+import { useState } from "react";
 import { Link } from "react-router-dom";
 import { ArrowRight, CheckCircle2, CreditCard, ShoppingBag } from "lucide-react";
 import { useApp } from "../../context/AppContext";
 import { useData } from "../../hooks/useData";
 import { Empty, ErrorBox, Loading } from "../../components/Common";
-import { BankTransferPanel } from "../../components/BankTransferCheckout";
-import { money } from "../../api";
+import { formatCurrency, money } from "../../api";
 import type {
   SubscriptionDetails,
   PaymentRecord,
@@ -13,13 +14,6 @@ import type {
   DigitalPurchaseRecord,
   PrintedOrderRecord,
 } from "../../types";
-
-const ACTIONABLE_TRANSFER_STATUSES = new Set([
-  "awaiting_transfer",
-  "clarification_requested",
-  "partial_payment",
-  "rejected",
-]);
 
 function formatDateSafe(value?: string | null): string {
   if (!value) return "—";
@@ -57,6 +51,7 @@ function formatPurchaseStatus(p: DigitalPurchaseRecord): string {
 
 export function SubscriptionPage() {
   const { config } = useApp();
+  const [showRenewCard, setShowRenewCard] = useState(false);
   const digital = useData<{
     active: boolean;
     entitlement: DigitalEntitlementRecord | null;
@@ -68,17 +63,6 @@ export function SubscriptionPage() {
     printedOrders?: PrintedOrderRecord[];
   }>("/me/subscription");
   const verificationError = "";
-
-  const scrollToTransferPanel = () => {
-    const el = document.getElementById("bank-transfer-panel");
-    if (el) {
-      el.scrollIntoView({ behavior: "smooth", block: "start" });
-      const firstInput = el.querySelector<HTMLInputElement>("form input");
-      if (firstInput) {
-        setTimeout(() => firstInput.focus({ preventScroll: true }), 350);
-      }
-    }
-  };
 
   const active = digital.data?.active || legacy.data?.subscription?.active;
   const ent = digital.data?.entitlement;
@@ -287,16 +271,11 @@ export function SubscriptionPage() {
                     <th>Amount</th>
                     <th>Access Window</th>
                     <th>Status</th>
-                    <th>Action</th>
                   </tr>
                 </thead>
                 <tbody>
                   {digital.data.purchases.map((p) => {
                     const effectiveStatus = (p.bankTransferStatus || p.status || "pending").toLowerCase();
-                    const isActionable =
-                      ACTIONABLE_TRANSFER_STATUSES.has(effectiveStatus) ||
-                      (p.status === "pending" && !p.bankTransferStatus);
-                    const isVerified = ["verified", "access_activated", "succeeded"].includes(effectiveStatus);
                     return (
                       <tr key={p.id}>
                         <td data-label="Date">{formatDateSafe(p.createdAt)}</td>
@@ -304,9 +283,9 @@ export function SubscriptionPage() {
                         <td data-label="Method">
                           {p.paymentMethod === "complimentary"
                             ? "Complimentary"
-                            : "Bank Transfer"}
+                            : `Bank Transfer (${p.currency || "NGN"})`}
                         </td>
-                        <td data-label="Amount">{money(p.amountKobo)}</td>
+                        <td data-label="Amount">{formatCurrency(p.amountKobo, p.currency || "NGN")}</td>
                         <td data-label="Access Window">
                           {p.startsAt && p.expiresAt
                             ? `${formatDateSafe(p.startsAt)} → ${formatDateSafe(p.expiresAt)}`
@@ -316,41 +295,10 @@ export function SubscriptionPage() {
                         </td>
                         <td data-label="Status">
                           <span className="pill">{formatPurchaseStatus(p)}</span>
-                          {p.clarificationMessage && isActionable && (
+                          {p.clarificationMessage && (
                             <div className="muted" style={{ fontSize: "0.82rem", marginTop: "0.3rem", maxWidth: "240px" }}>
                               {p.clarificationMessage}
                             </div>
-                          )}
-                        </td>
-                        <td data-label="Action">
-                          {isActionable ? (
-                            <button
-                              type="button"
-                              className="button small"
-                              onClick={scrollToTransferPanel}
-                            >
-                              {effectiveStatus === "clarification_requested"
-                                ? "Submit Transfer Proof"
-                                : "Resume Payment"}
-                            </button>
-                          ) : isVerified ? (
-                            <button
-                              type="button"
-                              className="button outline small"
-                              onClick={scrollToTransferPanel}
-                            >
-                              View Receipt
-                            </button>
-                          ) : effectiveStatus === "submitted" || effectiveStatus === "under_verification" ? (
-                            <button
-                              type="button"
-                              className="button outline small"
-                              onClick={scrollToTransferPanel}
-                            >
-                              View Status
-                            </button>
-                          ) : (
-                            <span className="muted">—</span>
                           )}
                         </td>
                       </tr>
@@ -370,18 +318,24 @@ export function SubscriptionPage() {
                 </Link>
               }
             >
-              When you unlock 12-month online reading or submit a bank transfer
-              reference, your payment history will appear here.
+              When your 12-month online reading payment is verified, your
+              payment history will appear here.
             </Empty>
           )}
 
-          <BankTransferPanel
-            orderKind="digital_edition"
-            onCompleted={() => {
-              digital.reload();
-              legacy.reload();
-            }}
-          />
+          {(!active && !isScheduled) || showRenewCard ? (
+            <OnlineAccessPaymentCard compact id="online-access-payment" />
+          ) : (
+            <div style={{ marginBlock: "12px 24px" }}>
+              <button
+                type="button"
+                className="button outline small"
+                onClick={() => setShowRenewCard(true)}
+              >
+                Renew / Extend Online Access by {durationMonths} Months
+              </button>
+            </div>
+          )}
 
           <h2 id="orders">Your Printed Book Orders</h2>
           {legacy.data.printedOrders &&

@@ -31,11 +31,15 @@ export type AppSettings = {
   defaultDeliveryFeeKobo: number | null;
   deliveryPolicyNote: string;
   digitalEditionPriceKobo: number;
+  digitalPriceUsdCents: number | null;
+  digitalPriceGbpPence: number | null;
   digitalEditionAvailability: "available" | "unavailable";
   digitalEditionScope: "edition_2027" | "includes_membership_updates";
   digitalAccessDurationMonths: number;
   digitalEditionNote: string;
   bulkDiscountNote: string;
+  whatsappSupportNumber: string;
+  whatsappSupportDisplay: string;
   bankTransferEnabled: boolean;
   bankTransferInstructions: string;
   bankAccounts: BankAccountSetting[];
@@ -109,6 +113,18 @@ export function getAppSettings(store: Store): AppSettings {
       map.deliveryPolicyNote ||
       DEFAULT_SETTINGS.deliveryPolicyNote,
     digitalEditionPriceKobo: Number(map.digitalEditionPriceKobo) || 350000,
+    digitalPriceUsdCents:
+      map.digitalPriceUsdCents !== undefined &&
+      map.digitalPriceUsdCents.trim() !== "" &&
+      !Number.isNaN(Number(map.digitalPriceUsdCents))
+        ? Math.max(0, Math.round(Number(map.digitalPriceUsdCents)))
+        : null,
+    digitalPriceGbpPence:
+      map.digitalPriceGbpPence !== undefined &&
+      map.digitalPriceGbpPence.trim() !== "" &&
+      !Number.isNaN(Number(map.digitalPriceGbpPence))
+        ? Math.max(0, Math.round(Number(map.digitalPriceGbpPence)))
+        : null,
     digitalEditionAvailability:
       map.digitalEditionAvailability === "unavailable"
         ? "unavailable"
@@ -121,6 +137,8 @@ export function getAppSettings(store: Store): AppSettings {
       Math.max(1, Number(map.digitalAccessDurationMonths) || 12),
     digitalEditionNote: map.digitalEditionNote,
     bulkDiscountNote: map.bulkDiscountNote,
+    whatsappSupportNumber: (map.whatsappSupportNumber || "+2349055002143").trim(),
+    whatsappSupportDisplay: (map.whatsappSupportDisplay || "0905 500 2143").trim(),
     bankTransferEnabled: map.bankTransferEnabled === "true",
     bankTransferInstructions:
       map.bankTransferInstructions ||

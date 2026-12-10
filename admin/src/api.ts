@@ -7,6 +7,33 @@ export const money = (kobo: number) =>
     maximumFractionDigits: 0,
   }).format(kobo / 100);
 
+export const formatCurrency = (minorUnits: number, currency = "NGN") => {
+  const code = String(currency || "NGN").toUpperCase();
+  const major = Number(minorUnits || 0) / 100;
+  if (code === "USD") {
+    return new Intl.NumberFormat("en-US", {
+      style: "currency",
+      currency: "USD",
+      minimumFractionDigits: Number.isInteger(major) ? 0 : 2,
+      maximumFractionDigits: 2,
+    }).format(major);
+  }
+  if (code === "GBP") {
+    return new Intl.NumberFormat("en-GB", {
+      style: "currency",
+      currency: "GBP",
+      minimumFractionDigits: Number.isInteger(major) ? 0 : 2,
+      maximumFractionDigits: 2,
+    }).format(major);
+  }
+  return new Intl.NumberFormat("en-NG", {
+    style: "currency",
+    currency: "NGN",
+    minimumFractionDigits: Number.isInteger(major) ? 0 : 2,
+    maximumFractionDigits: 2,
+  }).format(major);
+};
+
 export const dateLabel = (date: string) =>
   new Date(date + "T12:00:00Z").toLocaleDateString("en-GB", {
     day: "numeric",

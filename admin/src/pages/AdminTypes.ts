@@ -22,6 +22,7 @@ export type AdminSectionId =
   | "Devotionals"
   | "Bulk Orders"
   | "Payments"
+  | "Payment Settings"
   | "Notifications"
   | "Email Management"
   | "Activity & Security"

@@ -11,7 +11,10 @@ import { registerBankTransferRoutes } from "../supabase/functions/_shared/routes
 import { registerAdminExtendedRoutes } from "../supabase/functions/_shared/routes/adminExtended.ts";
 import { registerReaderRoutes } from "../supabase/functions/_shared/routes/reader.ts";
 import { registerPublicRoutes } from "../supabase/functions/_shared/routes/public.ts";
-import { submitBankTransferProof } from "../supabase/functions/_shared/bankTransfers.ts";
+import {
+  manualVerifyAndActivateOnlineAccess,
+  submitBankTransferProof,
+} from "../supabase/functions/_shared/bankTransfers.ts";
 import { getReaderAccessSummary } from "../supabase/functions/_shared/access.ts";
 import type { EdgeEnvConfig } from "../supabase/functions/_shared/config.ts";
 import type { PublicAdmin, PublicUser } from "../supabase/functions/_shared/http.ts";
@@ -210,6 +213,8 @@ if (!PG_URL) {
         "printed_orders.write",
         "bulk_orders.read",
         "bulk_orders.write",
+        "settings.read",
+        "settings.write",
       ],
       customPermissions: [],
       lastLoginAt: nowIso,
@@ -1500,6 +1505,319 @@ if (!PG_URL) {
     assert.equal(approved.status, 200, JSON.stringify(approved.json));
     const entitled = await sql`SELECT id FROM public.digital_entitlements WHERE user_id=${reader.id}`;
     assert.equal(entitled.length, 1);
+  });
+
+  test("13. Configurable payment settings hide incomplete/disabled international options and enforce completeness before enabling", async () => {
+    // Initially only Nigeria is enabled & complete; US (missing routing) and GB (missing sort code & price) must NOT appear to customers
+    const cfgBefore = await invoke("GET", "/api/v1/config");
+    assert.equal(cfgBefore.status, 200);
+    const oaBefore = cfgBefore.json.onlineAccessPayment as {
+      enabled: boolean;
+      whatsappDisplay: string;
+      countries: Array<{ country: string; currency: string; formattedPrice: string }>;
+    };
+    assert.equal(oaBefore.enabled, true);
+    assert.deepEqual(
+      oaBefore.countries.map((c) => c.country),
+      ["NG"],
+      "Only complete, enabled Nigeria option should be visible to customers initially",
+    );
+
+    // Owner cannot enable incomplete USD account (missing routing number) -> 400
+    const badEnableUsd = await invoke("PATCH", `/api/v1/admin/bank-accounts/${usdAccountId}`, {
+      admin: ownerAdmin,
+      body: { enabled: true },
+    });
+    assert.equal(badEnableUsd.status, 400, "Enabling incomplete US bank account without routing number must fail");
+
+    // Admin updates payment settings: USD = $3 (300 cents), GBP = £3 (300 pence), WhatsApp number preserved
+    const putSettings = await invoke("PUT", "/api/v1/admin/payment-settings", {
+      admin: ownerAdmin,
+      body: {
+        digitalEditionPriceKobo: 350000,
+        digitalPriceUsdCents: 300,
+        digitalPriceGbpPence: 300,
+        whatsappSupportNumber: "+2349055002143",
+        whatsappSupportDisplay: "0905 500 2143",
+      },
+    });
+    assert.equal(putSettings.status, 200, JSON.stringify(putSettings.json));
+
+    // Owner adds complete US account (with routing number) and complete UK account (with sort code)
+    const addUs = await invoke("POST", "/api/v1/admin/bank-accounts", {
+      admin: ownerAdmin,
+      body: {
+        country: "US",
+        currency: "USD",
+        bankName: "Community Federal Savings Bank",
+        accountName: "Cossy Teens Consult Enterprises",
+        accountNumber: "8392019482",
+        routingNumber: "026073150",
+        accountType: "Checking",
+        enabled: true,
+        isDefault: true,
+      },
+    });
+    assert.equal(addUs.status, 200, JSON.stringify(addUs.json));
+
+    const addGb = await invoke("POST", "/api/v1/admin/bank-accounts", {
+      admin: ownerAdmin,
+      body: {
+        country: "GB",
+        currency: "GBP",
+        bankName: "ClearBank UK",
+        accountName: "Cossy Teens Consult Enterprises",
+        accountNumber: "48291034",
+        sortCode: "04-00-75",
+        enabled: false,
+      },
+    });
+    assert.equal(addGb.status, 200, JSON.stringify(addGb.json));
+    const gbCompleteId = Number((addGb.json.account as { id: number }).id);
+
+    // /api/v1/config should now show NG and US, while disabled GB stays hidden
+    const cfgMid = await invoke("GET", "/api/v1/config");
+    assert.equal(cfgMid.status, 200);
+    const oaMid = cfgMid.json.onlineAccessPayment as {
+      countries: Array<{ country: string; currency: string; priceMinor: number; bankAccount: { routingNumber: string } }>;
+    };
+    assert.deepEqual(
+      oaMid.countries.map((c) => c.country),
+      ["NG", "US"],
+      "Enabled complete NG & US should be shown; disabled GB must stay hidden",
+    );
+    const usOpt = oaMid.countries.find((c) => c.country === "US")!;
+    assert.equal(usOpt.currency, "USD");
+    assert.equal(usOpt.priceMinor, 300);
+    assert.equal(usOpt.bankAccount.routingNumber, "026073150");
+
+    // Enabling complete GB account now succeeds and exposes GB to customers
+    const enableGb = await invoke("PATCH", `/api/v1/admin/bank-accounts/${gbCompleteId}`, {
+      admin: ownerAdmin,
+      body: { enabled: true },
+    });
+    assert.equal(enableGb.status, 200, JSON.stringify(enableGb.json));
+
+    const getAdminSettings = await invoke("GET", "/api/v1/admin/payment-settings", {
+      admin: ownerAdmin,
+    });
+    assert.equal(getAdminSettings.status, 200);
+    const preview = getAdminSettings.json.customerPreview as {
+      countries: Array<{ country: string }>;
+    };
+    assert.deepEqual(preview.countries.map((c) => c.country), ["NG", "US", "GB"]);
+  });
+
+  test("14. Streamlined manual activation provisions new customers without emailing passwords, activates existing customers, renews +12 months, and supports USD/GBP & filtering", async () => {
+    const newCustomerEmail = "whatsapp-new-reader@example.com";
+    const idempNew = "manual-new-cust-001";
+
+    // Unauthorized (no admin) must fail 401
+    const unauth = await invoke("POST", "/api/v1/admin/payments/manual-activate", {
+      body: {
+        customerEmail: newCustomerEmail,
+        paymentCountry: "NG",
+        currency: "NGN",
+        amountMinor: 350000,
+        transactionReference: "WA-NIP-NEW-001",
+        paymentDate: "2026-12-10",
+      },
+    });
+    assert.equal(unauth.status, 401);
+
+    // 1. New customer activation (Nigeria NGN ₦3,500)
+    const actNew = await invoke("POST", "/api/v1/admin/payments/manual-activate", {
+      admin: financeAdmin,
+      body: {
+        customerEmail: newCustomerEmail,
+        customerName: "Zainab WhatsApp Reader",
+        paymentCountry: "NG",
+        currency: "NGN",
+        amountMinor: 350000,
+        transactionReference: "WA-NIP-NEW-001",
+        paymentDate: "2026-12-10",
+        adminNotes: "Verified Access Bank alert via WhatsApp receipt",
+        idempotencyKey: idempNew,
+        receipt: {
+          fileName: "whatsapp-receipt.png",
+          mimeType: "image/png",
+          contentBase64: VALID_PNG_BASE64,
+        },
+      },
+    });
+    assert.equal(actNew.status, 200, JSON.stringify(actNew.json));
+    assert.equal(actNew.json.accountCreated, true);
+    assert.equal(actNew.json.replayed, false);
+    assert.equal(actNew.json.emailTemplate, "online_access_account_setup");
+    assert.equal("password" in actNew.json, false, "Plaintext password must NEVER be returned");
+
+    const newUserId = Number((actNew.json.user as { id: number }).id);
+    const [newUserRow] = await sql`SELECT password_hash FROM public.users WHERE id = ${newUserId}`;
+    assert.ok(String(newUserRow.password_hash).includes(":"), "Provisioned account must have secure hashed password");
+
+    // Secure single-use setup code issued in password_reset_codes
+    const setupCodes = await sql`
+      SELECT id, expires_at, status FROM public.password_reset_codes
+      WHERE user_id = ${newUserId} AND status = 'active'
+    `;
+    assert.equal(setupCodes.length, 1, "New customer must receive a secure single-use setup verification code");
+
+    // Verify 12-month entitlement created
+    const [newEnt] = await sql`
+      SELECT status, starts_at, expires_at FROM public.digital_entitlements WHERE user_id = ${newUserId}
+    `;
+    assert.ok(["active", "scheduled"].includes(String(newEnt.status)));
+    const newDays = (Date.parse(String(newEnt.expires_at)) - Date.parse(String(newEnt.starts_at))) / 86400_000;
+    assert.ok(newDays >= 364 && newDays <= 367, `Expected 12-month window, got ${newDays}`);
+
+    // Idempotent replay with same idempotencyKey returns replayed=true without duplicate payment or renewal
+    const replayNew = await invoke("POST", "/api/v1/admin/payments/manual-activate", {
+      admin: financeAdmin,
+      body: {
+        customerEmail: newCustomerEmail,
+        paymentCountry: "NG",
+        currency: "NGN",
+        amountMinor: 350000,
+        transactionReference: "WA-NIP-NEW-001",
+        paymentDate: "2026-12-10",
+        idempotencyKey: idempNew,
+      },
+    });
+    assert.equal(replayNew.status, 200);
+    assert.equal(replayNew.json.replayed, true);
+
+    // Duplicate transaction reference (even with different formatting & different email) MUST fail with 409!
+    const dupTx = await invoke("POST", "/api/v1/admin/payments/manual-activate", {
+      admin: financeAdmin,
+      body: {
+        customerEmail: "someone-else@example.com",
+        paymentCountry: "NG",
+        currency: "NGN",
+        amountMinor: 350000,
+        transactionReference: "wa nip new 001",
+        paymentDate: "2026-12-10",
+      },
+    });
+    assert.equal(dupTx.status, 409, "Duplicate bank transaction reference must be blocked with 409 Conflict");
+
+    // 2. Renewal for existing subscriber (+12 calendar months) via US/USD ($3)
+    const firstExpires = String(newEnt.expires_at);
+    const renewUsd = await invoke("POST", "/api/v1/admin/payments/manual-activate", {
+      admin: financeAdmin,
+      body: {
+        customerEmail: newCustomerEmail,
+        paymentCountry: "US",
+        currency: "USD",
+        amountMinor: 300,
+        transactionReference: "ACH-US-20261210-001",
+        paymentDate: "2026-12-10",
+        adminNotes: "US renewal verified",
+      },
+    });
+    assert.equal(renewUsd.status, 200, JSON.stringify(renewUsd.json));
+    assert.equal(renewUsd.json.accountCreated, false);
+    assert.equal(renewUsd.json.isRenewal, true);
+    assert.equal(renewUsd.json.emailTemplate, "online_access_renewed");
+
+    const [renewedEnt] = await sql`
+      SELECT expires_at, renewal_count FROM public.digital_entitlements WHERE user_id = ${newUserId}
+    `;
+    assert.ok(String(renewedEnt.expires_at) > firstExpires, "Renewal must extend expiry by 12 months");
+    assert.equal(Number(renewedEnt.renewal_count), 1);
+
+    // 3. International UK/GBP payment for an existing reader with no active entitlement grants identical 12-month access
+    const existingNoAccessEmail = "existing-uk-reader@example.com";
+    const nowIso = new Date().toISOString();
+    const [ukUser] = await sql`
+      INSERT INTO public.users (name, email, password_hash, role, status, created_at)
+      VALUES ('Existing UK Reader', ${existingNoAccessEmail}, 'existing_salt:existing_hash', 'reader', 'active', ${nowIso})
+      RETURNING id
+    `;
+    const actUk = await invoke("POST", "/api/v1/admin/payments/manual-activate", {
+      admin: financeAdmin,
+      body: {
+        customerEmail: existingNoAccessEmail,
+        paymentCountry: "GB",
+        currency: "GBP",
+        amountMinor: 300,
+        transactionReference: "FPS-UK-20261210-001",
+        paymentDate: "2026-12-10",
+      },
+    });
+    assert.equal(actUk.status, 200, JSON.stringify(actUk.json));
+    assert.equal(actUk.json.accountCreated, false);
+    assert.equal(actUk.json.isRenewal, false);
+    assert.equal(actUk.json.emailTemplate, "online_access_confirmed");
+
+    // Verify existing password hash was untouched
+    const [ukUserAfter] = await sql`SELECT password_hash FROM public.users WHERE id = ${Number(ukUser.id)}`;
+    assert.equal(String(ukUserAfter.password_hash), "existing_salt:existing_hash");
+
+    // 4. Verify admin filtering by currency, country, email, and date range
+    const filterUsd = await invoke(
+      "GET",
+      `/api/v1/admin/bank-transfers?currency=USD&country=US&email=${encodeURIComponent(newCustomerEmail)}&startDate=2026-12-01&endDate=2026-12-31`,
+      { admin: financeAdmin },
+    );
+    assert.equal(filterUsd.status, 200);
+    const usdItems = filterUsd.json.items as Array<{ currency: string; paymentCountry: string; customerEmail: string }>;
+    assert.equal(usdItems.length, 1);
+    assert.equal(usdItems[0].currency, "USD");
+    assert.equal(usdItems[0].paymentCountry, "US");
+    assert.equal(usdItems[0].customerEmail, newCustomerEmail);
+  });
+
+  test("15. Email delivery failure during manual activation commits payment and subscription atomically without duplicates", async () => {
+    const emailFailAddr = "email-failure-resilient@example.com";
+    const idempKey = "manual-email-fail-001";
+
+    const result = await manualVerifyAndActivateOnlineAccess(sql, testConfig, {
+      admin: financeAdmin,
+      customerEmail: emailFailAddr,
+      customerName: "Resilient Reader",
+      paymentCountry: "NG",
+      currency: "NGN",
+      amountMinor: 350000,
+      transactionReference: "WA-NIP-EMAIL-FAIL-001",
+      paymentDate: "2026-12-10",
+      idempotencyKey: idempKey,
+      emailSenderOverride: async () => {
+        throw new Error("Simulated Resend 503 upstream outage");
+      },
+    });
+
+    assert.equal(result.replayed, false);
+    assert.equal(result.accountCreated, true);
+    assert.equal(result.emailStatus, "failed");
+    assert.match(String(result.emailError || ""), /Simulated Resend 503/);
+
+    // Payment & 12-month entitlement MUST be committed cleanly despite email outage
+    const [ent] = await sql`
+      SELECT status, starts_at, expires_at FROM public.digital_entitlements WHERE user_id = ${result.user.id}
+    `;
+    assert.ok(ent, "Entitlement must remain committed when email delivery fails");
+
+    const paymentsCount = await sql`
+      SELECT COUNT(*)::int AS c FROM public.bank_transfer_payments WHERE user_id = ${result.user.id}
+    `;
+    assert.equal(Number(paymentsCount[0].c), 1);
+
+    // Retrying with same idempotencyKey MUST replay without creating duplicate payment or extending subscription!
+    const retry = await manualVerifyAndActivateOnlineAccess(sql, testConfig, {
+      admin: financeAdmin,
+      customerEmail: emailFailAddr,
+      paymentCountry: "NG",
+      currency: "NGN",
+      amountMinor: 350000,
+      transactionReference: "WA-NIP-EMAIL-FAIL-001",
+      paymentDate: "2026-12-10",
+      idempotencyKey: idempKey,
+    });
+    assert.equal(retry.replayed, true);
+    const paymentsAfterRetry = await sql`
+      SELECT COUNT(*)::int AS c FROM public.bank_transfer_payments WHERE user_id = ${result.user.id}
+    `;
+    assert.equal(Number(paymentsAfterRetry[0].c), 1, "Idempotent retry must never create duplicate payments");
   });
 
 }

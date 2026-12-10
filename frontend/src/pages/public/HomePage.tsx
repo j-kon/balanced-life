@@ -13,11 +13,16 @@ import {
   FiveStepFramework,
   UpcomingYearNotice,
 } from "../../components/Common";
+import { OnlineAccessPaymentCard } from "../../components/OnlineAccessPayment";
 import { PricingSection } from "./CommercePages";
+import { formatCurrency } from "../../api";
 
 export function HomePage() {
   const { config, user } = useApp();
   const { settings } = config;
+  const primaryPrice =
+    config.onlineAccessPayment?.countries?.[0]?.formattedPrice ||
+    formatCurrency(settings.digitalEditionPriceKobo, "NGN");
   return (
     <>
       <section className="hero container">
@@ -32,15 +37,17 @@ export function HomePage() {
             matters, and grow into a more balanced life with the 2027 devotional.
           </p>
           <div className="actions">
-            <Link className="button" to="/digital-edition">
-              Read online · ₦3,500 <ArrowRight size={18} aria-hidden="true" />
-            </Link>
+            <a className="button" href="#online-access-payment">
+              Get Online Access · {primaryPrice}{" "}
+              <ArrowRight size={18} aria-hidden="true" />
+            </a>
             <Link className="button outline" to="/sample">
               Read Jan 14 free sample <ArrowUpRight size={16} aria-hidden="true" />
             </Link>
             {!user && (
-              <Link className="text-link" to="/register">
-                Create free account <ArrowRight size={15} aria-hidden="true" />
+              <Link className="text-link" to="/login">
+                Existing subscriber? Sign in{" "}
+                <ArrowRight size={15} aria-hidden="true" />
               </Link>
             )}
           </div>
@@ -71,6 +78,28 @@ export function HomePage() {
       <div className="container">
         <UpcomingYearNotice />
       </div>
+      <section
+        className="container section oa-home-section"
+        aria-labelledby="home-online-access-heading"
+      >
+        <div className="section-heading oa-home-heading">
+          <div>
+            <span className="eyebrow">2027 Online Access</span>
+            <h2 id="home-online-access-heading">
+              Simple bank transfer.
+              <br />
+              Confirmed on WhatsApp.
+            </h2>
+          </div>
+          <p>
+            No account needed before you pay. Select your payment country, copy
+            the official bank details, transfer, and send your receipt on
+            WhatsApp for {settings.digitalAccessDurationMonths || 12} calendar
+            months of online reading access.
+          </p>
+        </div>
+        <OnlineAccessPaymentCard id="online-access-payment" />
+      </section>
       <div className="journey-strip">
         <div className="container">
           <span>

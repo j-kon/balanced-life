@@ -522,11 +522,11 @@ test.describe("End-to-End Production Workflows", () => {
       page.getByRole("link", { name: /Buy 2027 Digital Copy/i }),
     ).toBeVisible();
 
-    // Visit /checkout/1 -> redirects to /digital-edition and shows honest direct bank transfer disabled state
+    // Visit /checkout/1 -> redirects to /digital-edition and shows honest disabled state when unconfigured
     await page.goto("/checkout/1");
     await expect(page).toHaveURL(/\/digital-edition$/);
     await expect(
-      page.getByText(/Direct bank transfer checkout is currently disabled/i),
+      page.getByText(/Online Access bank transfer details are currently being updated/i),
     ).toBeVisible();
 
     // Update profile, password, and notification preferences + test notification on Account page
@@ -749,6 +749,7 @@ test.describe("End-to-End Production Workflows", () => {
       [/^Online Access$/i, /5174\/online-access$/, /Product A: 2027 Digital Devotional Access/i],
       [/^Bulk Orders$/i, /5174\/bulk-orders$/, /Bulk.*Institutional/i],
       [/^Payments$/i, /5174\/payments$/, /Payments.*Financial Administration/i],
+      [/^Payment Settings$/i, /5174\/payment-settings$/, /Payment Settings/i],
       [/^Notifications/i, /5174\/notifications$/, /Operational Notifications/i],
       [/^Settings$/i, /5174\/settings$/, /Brand Identity.*Headlines/i],
     ] as const) {

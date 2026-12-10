@@ -166,6 +166,50 @@ export function registerPublicRoutes(
         ...settings,
         bankAccounts: settings.bankTransferEnabled ? settings.bankAccounts : [],
       },
+      onlineAccessPayment: (() => {
+        const ngnAcc = settings.bankAccounts.find((a) => a.currency === "NGN");
+        const countries =
+          settings.bankTransferEnabled && ngnAcc && settings.digitalEditionPriceKobo > 0
+            ? [
+                {
+                  country: "NG" as const,
+                  countryName: "Nigeria",
+                  currency: "NGN" as const,
+                  priceMinor: settings.digitalEditionPriceKobo,
+                  formattedPrice: new Intl.NumberFormat("en-NG", {
+                    style: "currency",
+                    currency: "NGN",
+                    maximumFractionDigits: 0,
+                  }).format(settings.digitalEditionPriceKobo / 100),
+                  bankAccount: {
+                    id: 1,
+                    bankName: ngnAcc.bankName,
+                    accountName: ngnAcc.accountName,
+                    accountNumber: ngnAcc.accountNumber,
+                    routingNumber: "",
+                    sortCode: "",
+                    accountType: "",
+                    iban: "",
+                    swiftBic: "",
+                    instructions: settings.bankTransferInstructions,
+                  },
+                },
+              ]
+            : [];
+        const whatsappDigits = (settings.whatsappSupportNumber || "+2349055002143").replace(/\D/g, "") || "2349055002143";
+        return {
+          enabled: Boolean(
+            settings.digitalEditionAvailability === "available" &&
+              settings.bankTransferEnabled &&
+              countries.length > 0,
+          ),
+          durationMonths: settings.digitalAccessDurationMonths || 12,
+          whatsappNumber: settings.whatsappSupportNumber || "+2349055002143",
+          whatsappDisplay: settings.whatsappSupportDisplay || "0905 500 2143",
+          whatsappDigits,
+          countries,
+        };
+      })(),
       payments: {
         configured: Boolean(settings.bankTransferEnabled),
         mode: settings.bankTransferEnabled ? "live" : "disabled",

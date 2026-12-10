@@ -33,11 +33,15 @@ export type AppSettings = {
   defaultDeliveryFeeKobo: number | null;
   deliveryPolicyNote: string;
   digitalEditionPriceKobo: number;
+  digitalPriceUsdCents: number | null;
+  digitalPriceGbpPence: number | null;
   digitalEditionAvailability: "available" | "unavailable";
   digitalEditionScope: "edition_2027" | "includes_membership_updates";
   digitalAccessDurationMonths: number;
   digitalEditionNote: string;
   bulkDiscountNote: string;
+  whatsappSupportNumber: string;
+  whatsappSupportDisplay: string;
   bankTransferEnabled: boolean;
   bankTransferInstructions: string;
   bankAccounts: BankAccountSetting[];
@@ -72,6 +76,8 @@ const DEFAULT_SETTINGS: Record<string, string> = {
   hardcoverNote:
     "Printed copies of the 2027 edition are available at ₦5,000 for individual readers, parents, schools, churches, and youth organizations.",
   digitalEditionPriceKobo: "350000",
+  digitalPriceUsdCents: "300",
+  digitalPriceGbpPence: "",
   digitalEditionAvailability: "available",
   digitalEditionScope: "edition_2027",
   digitalAccessDurationMonths: "12",
@@ -84,6 +90,8 @@ const DEFAULT_SETTINGS: Record<string, string> = {
     "Delivery charges depend on your delivery address and quantity. Submit your order details to receive a delivery quotation for your approval before payment.",
   bulkDiscountNote:
     "Bulk orders for parents, schools, churches, youth groups, and organizations qualify for a custom discount approved by the author.",
+  whatsappSupportNumber: "+2349055002143",
+  whatsappSupportDisplay: "0905 500 2143",
   bankTransferEnabled: "false",
   bankTransferInstructions:
     "Transfer the exact approved amount to one of the official Cossy Teens Consult accounts below, then submit your payment reference.",
@@ -147,6 +155,8 @@ export async function getAppSettings(sql: SqlClient): Promise<AppSettings> {
     defaultDeliveryFeeKobo: parseNullableInt(map.defaultDeliveryFeeKobo),
     deliveryPolicyNote: map.deliveryPolicyNote,
     digitalEditionPriceKobo: Number(map.digitalEditionPriceKobo) || 350000,
+    digitalPriceUsdCents: parseNullableInt(map.digitalPriceUsdCents),
+    digitalPriceGbpPence: parseNullableInt(map.digitalPriceGbpPence),
     digitalEditionAvailability:
       map.digitalEditionAvailability === "unavailable"
         ? "unavailable"
@@ -161,6 +171,8 @@ export async function getAppSettings(sql: SqlClient): Promise<AppSettings> {
     ),
     digitalEditionNote: map.digitalEditionNote,
     bulkDiscountNote: map.bulkDiscountNote,
+    whatsappSupportNumber: (map.whatsappSupportNumber || "+2349055002143").trim(),
+    whatsappSupportDisplay: (map.whatsappSupportDisplay || "0905 500 2143").trim(),
     bankTransferEnabled: map.bankTransferEnabled === "true",
     bankTransferInstructions: map.bankTransferInstructions,
     bankAccounts: parseBankAccounts(map.bankAccountsJson),

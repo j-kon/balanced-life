@@ -26,6 +26,7 @@ import { ReadersPage } from "./pages/ReadersPage";
 import { DevotionalsPage } from "./pages/DevotionalsPage";
 import { BulkOrdersPage } from "./pages/BulkOrdersPage";
 import { PaymentsPage } from "./pages/PaymentsPage";
+import { PaymentSettingsPage } from "./pages/PaymentSettingsPage";
 import { NotificationsPage } from "./pages/NotificationsPage";
 import { EmailManagementPage } from "./pages/EmailManagementPage";
 import { SettingsPage } from "./pages/SettingsPage";
@@ -157,6 +158,12 @@ function AdminWorkspace({ section }: { section: AdminSectionId }) {
                       save={save}
                       onRefresh={reload}
                     />
+                  ) : (
+                    <PermissionDenied />
+                  ))}
+                {section === "Payment Settings" &&
+                  (hasPermission("payments.read") || hasPermission("settings.read") ? (
+                    <PaymentSettingsPage onRefreshOverview={reload} />
                   ) : (
                     <PermissionDenied />
                   ))}
@@ -437,6 +444,14 @@ export default function App() {
           element={
             <RequireVerifiedAdmin>
               <AdminWorkspace section="Payments" />
+            </RequireVerifiedAdmin>
+          }
+        />
+        <Route
+          path="/payment-settings"
+          element={
+            <RequireVerifiedAdmin>
+              <AdminWorkspace section="Payment Settings" />
             </RequireVerifiedAdmin>
           }
         />

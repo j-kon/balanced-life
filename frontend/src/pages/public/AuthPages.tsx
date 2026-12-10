@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ClipboardEvent, type FormEvent, type KeyboardEvent } from "react";
-import { Link, useLocation, useNavigate } from "react-router-dom";
+import { Link, useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import {
   ArrowLeft,
   ArrowRight,
@@ -190,10 +190,14 @@ function formatCountdown(seconds: number): string {
 
 export function ForgotPasswordPage() {
   const { config, toast } = useApp();
+  const [searchParams] = useSearchParams();
+  const initialEmail = (searchParams.get("email") || "").trim().toLowerCase();
+  const isAccountSetup = searchParams.get("setup") === "1";
+
   const [step, setStep] = useState<"email" | "code" | "password" | "done">(
-    "email",
+    isAccountSetup && initialEmail ? "code" : "email",
   );
-  const [email, setEmail] = useState("");
+  const [email, setEmail] = useState(initialEmail);
   const [digits, setDigits] = useState<string[]>(["", "", "", "", "", ""]);
   const [resetProofToken, setResetProofToken] = useState("");
   const [password, setPassword] = useState("");
@@ -203,7 +207,9 @@ export function ForgotPasswordPage() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [cooldownSeconds, setCooldownSeconds] = useState(0);
-  const [expirySeconds, setExpirySeconds] = useState(0);
+  const [expirySeconds, setExpirySeconds] = useState(
+    isAccountSetup && initialEmail ? 24 * 60 * 60 : 0,
+  );
 
   const digitRefs = useRef<Array<HTMLInputElement | null>>([]);
   const firstDigitFocusTimeout = useRef<number | null>(null);
@@ -386,15 +392,28 @@ export function ForgotPasswordPage() {
   return (
     <div className="auth-layout container">
       <aside>
-        <span className="eyebrow">Account recovery</span>
+        <span className="eyebrow">
+          {isAccountSetup ? "Welcome to Balanced Life" : "Account recovery"}
+        </span>
         <h1>
-          Restore your
-          <br />
-          quiet space.
+          {isAccountSetup ? (
+            <>
+              Complete your
+              <br />
+              account setup.
+            </>
+          ) : (
+            <>
+              Restore your
+              <br />
+              quiet space.
+            </>
+          )}
         </h1>
         <p>
-          Verify your email with a single-use 6-digit code right inside the app—no
-          browser redirects required.
+          {isAccountSetup
+            ? "Enter the 6-digit verification code from your payment confirmation email to choose your private password and start reading."
+            : "Verify your email with a single-use 6-digit code right inside the app—no browser redirects required."}
         </p>
       </aside>
       <section className="auth-card recovery-card">
@@ -471,7 +490,11 @@ export function ForgotPasswordPage() {
         {step === "code" && (
           <form className="stack" onSubmit={submitCodeStep}>
             <div className="recovery-heading-row">
-              <h2>Check your email.</h2>
+              <h2>
+                {isAccountSetup
+                  ? "Enter your setup code."
+                  : "Check your email."}
+              </h2>
               <button
                 type="button"
                 className="link-btn"

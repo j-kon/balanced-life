@@ -61,8 +61,8 @@ function makeConfig(overrides: Partial<EdgeEnvConfig["email"]> = {}, isProductio
   };
 }
 
-test("All 13 branded email templates render valid responsive HTML, plain-text, and escape XSS", () => {
-  assert.equal(EMAIL_TEMPLATE_CATALOG.length, 13);
+test("All 14 branded email templates render valid responsive HTML, plain-text, and escape XSS", () => {
+  assert.equal(EMAIL_TEMPLATE_CATALOG.length, 14);
 
   const xss = `<script>alert("xss")</script>`;
   for (const tpl of EMAIL_TEMPLATE_CATALOG) {

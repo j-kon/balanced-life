@@ -140,17 +140,50 @@ export type AppSettings = {
   defaultDeliveryFeeKobo?: number | null;
   deliveryPolicyNote?: string;
   digitalEditionPriceKobo: number;
+  digitalPriceUsdCents?: number | null;
+  digitalPriceGbpPence?: number | null;
   digitalAccessDurationMonths?: number;
   digitalEditionAvailability: "available" | "unavailable";
   digitalEditionScope: "edition_2027" | "includes_membership_updates";
   digitalEditionNote: string;
   bulkDiscountNote: string;
+  whatsappSupportNumber?: string;
+  whatsappSupportDisplay?: string;
   bankTransferEnabled: boolean;
   bankTransferInstructions?: string;
   bankAccounts: BankAccountSetting[];
   allowRegistration: boolean;
   enableAutoRenewal: boolean;
   renewalReminderDays: number;
+};
+
+export type OnlineAccessPaymentCountryOption = {
+  country: "NG" | "US" | "GB";
+  countryName: string;
+  currency: "NGN" | "USD" | "GBP";
+  priceMinor: number;
+  formattedPrice: string;
+  bankAccount: {
+    id: number;
+    bankName: string;
+    accountName: string;
+    accountNumber: string;
+    routingNumber: string;
+    sortCode: string;
+    accountType: string;
+    iban: string;
+    swiftBic: string;
+    instructions: string;
+  };
+};
+
+export type OnlineAccessPaymentConfig = {
+  enabled: boolean;
+  durationMonths: number;
+  whatsappNumber: string;
+  whatsappDisplay: string;
+  whatsappDigits: string;
+  countries: OnlineAccessPaymentCountryOption[];
 };
 
 export type AppConfig = {
@@ -167,6 +200,7 @@ export type AppConfig = {
   } | null;
   themes: MonthlyTheme[];
   settings: AppSettings;
+  onlineAccessPayment?: OnlineAccessPaymentConfig;
   payments: {
     configured: boolean;
     provider: "bank_transfer";

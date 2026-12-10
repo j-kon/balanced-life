@@ -60,6 +60,7 @@ export function formatAdminDigitalPurchase(row: Record<string, unknown>) {
     productName: String(row.product_name || "The Balanced Life Devotional — 2027 Digital Edition"),
     amountKobo: Number(row.amount_kobo || 0),
     currency: String(row.currency || "NGN"),
+    paymentCountry: String(row.payment_country || (row.currency === "USD" ? "US" : row.currency === "GBP" ? "GB" : "NG")),
     paymentMethod: String(row.payment_method || "bank_transfer"),
     reference: String(row.reference || ""),
     authorizationUrl: row.authorization_url ? String(row.authorization_url) : null,

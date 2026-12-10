@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import {
+  buildOnlineAccessPaymentConfig,
   decodeBase64ToBytes,
   encodeBytesToBase64,
+  formatCurrencyAmount,
+  isBankAccountCompleteForCustomer,
   sha256Hex,
   submitBankTransferProof,
   utf8ByteLength,
@@ -355,4 +358,71 @@ denoTest("4. Edge routes, crypto, and Resend Svix webhook modules load and execu
     sharedSecretHeader: "whsec_test_secret",
   });
   assert.equal(validShared, true);
+});
+
+denoTest("5. Simplified Online Access payment config enforces completeness and formats NGN/USD/GBP cleanly in Deno", () => {
+  withNoGlobalBuffer(() => {
+    assert.equal(formatCurrencyAmount(350000, "NGN"), "₦3,500");
+    assert.equal(formatCurrencyAmount(300, "USD"), "$3");
+    assert.equal(formatCurrencyAmount(350, "GBP"), "£3.50");
+
+    assert.equal(
+      isBankAccountCompleteForCustomer({
+        country: "US",
+        bank_name: "US Bank",
+        account_name: "Cossy Teens",
+        account_number: "12345678",
+        routing_number: "",
+      }),
+      false,
+      "US account without routing number must be considered incomplete",
+    );
+    assert.equal(
+      isBankAccountCompleteForCustomer({
+        country: "GB",
+        bank_name: "UK Bank",
+        account_name: "Cossy Teens",
+        account_number: "12345678",
+        sort_code: "04-00-75",
+      }),
+      true,
+    );
+
+    const cfg = buildOnlineAccessPaymentConfig(
+      {
+        digitalEditionPriceKobo: 350000,
+        digitalPriceUsdCents: 300,
+        digitalPriceGbpPence: null,
+        digitalEditionAvailability: "available",
+        digitalAccessDurationMonths: 12,
+        bankTransferEnabled: true,
+        whatsappSupportNumber: "+2349055002143",
+        whatsappSupportDisplay: "0905 500 2143",
+      },
+      [
+        {
+          id: 1,
+          country: "NG",
+          currency: "NGN",
+          bank_name: "Access Bank",
+          account_name: "Cossy Teens Consult Enterprises",
+          account_number: "1996043204",
+          enabled: true,
+          is_default: true,
+        },
+        {
+          id: 2,
+          country: "US",
+          currency: "USD",
+          bank_name: "Access Bank",
+          account_name: "Cossy Teens Consult",
+          account_number: "2002256283",
+          routing_number: "",
+          enabled: true,
+        },
+      ],
+    );
+    assert.equal(cfg.enabled, true);
+    assert.deepEqual(cfg.countries.map((c) => c.country), ["NG"]);
+  });
 });

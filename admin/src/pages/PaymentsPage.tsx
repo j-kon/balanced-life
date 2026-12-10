@@ -1,9 +1,11 @@
 import { useEffect, useState } from "react";
+import { Link } from "react-router-dom";
 import { CheckCircle2, CreditCard, Landmark, Search } from "lucide-react";
 import { useAdminAuth } from "../context/AdminAuthContext";
 import { ConfirmDialog, Empty, ErrorBox, PaginationBar } from "../components/Common";
 import { BankTransferVerificationSection } from "../components/BankTransferVerificationSection";
-import { money } from "../api";
+import { ManualPaymentActivationCard } from "../components/ManualPaymentActivationCard";
+import { formatCurrency, money } from "../api";
 import type { AdminOverviewData, AdminSaveFn } from "./AdminTypes";
 
 const PAGE_SIZE = 15;
@@ -19,6 +21,7 @@ type LedgerRow = {
   paymentMethod: string;
   amountKobo: number;
   currency: string;
+  country: string;
   status: "verified" | "pending" | "failed" | "refunded";
   rawStatus: string;
   createdAt: string;
@@ -47,6 +50,8 @@ export function PaymentsPage({
 
   const [search, setSearch] = useState("");
   const [kindFilter, setKindFilter] = useState("all");
+  const [currencyFilter, setCurrencyFilter] = useState("all");
+  const [countryFilter, setCountryFilter] = useState("all");
   const [statusFilter, setStatusFilter] = useState("all");
   const [startDate, setStartDate] = useState("");
   const [endDate, setEndDate] = useState("");
@@ -56,6 +61,7 @@ export function PaymentsPage({
     reference: string;
     nonce: number;
   } | null>(null);
+  const [transferQueueRefreshNonce, setTransferQueueRefreshNonce] = useState(0);
 
   const openBankTransferReview = (reference: string) => {
     setReviewRequest({ reference, nonce: Date.now() });
@@ -66,7 +72,17 @@ export function PaymentsPage({
 
   useEffect(() => {
     setPage(1);
-  }, [search, kindFilter, statusFilter, startDate, endDate]);
+  }, [search, kindFilter, currencyFilter, countryFilter, statusFilter, startDate, endDate]);
+
+  const inferCountry = (currency: string, explicit?: string): string => {
+    if (explicit && ["NG", "US", "GB"].includes(explicit.toUpperCase())) {
+      return explicit.toUpperCase();
+    }
+    const c = (currency || "NGN").toUpperCase();
+    if (c === "USD") return "US";
+    if (c === "GBP") return "GB";
+    return "NG";
+  };
 
   const digitalRows: LedgerRow[] = data.digitalPurchases.map((dp) => ({
     key: `dig_${dp.id}`,
@@ -80,6 +96,7 @@ export function PaymentsPage({
       dp.paymentMethod === "complimentary" ? "Complimentary" : "Bank Transfer",
     amountKobo: dp.amountKobo,
     currency: dp.currency,
+    country: inferCountry(dp.currency, dp.paymentCountry),
     status:
       dp.status === "succeeded"
         ? "verified"
@@ -108,6 +125,7 @@ export function PaymentsPage({
         : "Unselected",
     amountKobo: po.finalTotalKobo ?? po.subtotalKobo,
     currency: po.currency,
+    country: inferCountry(po.currency),
     status:
       po.paymentStatus === "paid"
         ? "verified"
@@ -134,6 +152,7 @@ export function PaymentsPage({
       p.provider === "complimentary" ? "Complimentary" : "Bank Transfer",
     amountKobo: p.amountKobo,
     currency: p.currency,
+    country: inferCountry(p.currency),
     status:
       p.status === "succeeded"
         ? "verified"
@@ -154,6 +173,8 @@ export function PaymentsPage({
 
   const filtered = allLedger.filter((row) => {
     if (kindFilter !== "all" && row.kind !== kindFilter) return false;
+    if (currencyFilter !== "all" && row.currency.toUpperCase() !== currencyFilter) return false;
+    if (countryFilter !== "all" && row.country !== countryFilter) return false;
     if (statusFilter === "awaiting_transfer") {
       if (
         row.rawStatus !== "awaiting_transfer" &&
@@ -203,17 +224,30 @@ export function PaymentsPage({
             counted as revenue.
           </p>
         </div>
-        <span className="pill">
-          Direct Bank Transfer:{" "}
-          {data.paymentsConfig.configured
-            ? "Enabled"
-            : "Disabled (safe mode)"}
-        </span>
+        <div className="actions">
+          <Link className="button outline small" to="/payment-settings">
+            <Landmark size={14} /> Payment Settings
+          </Link>
+          <span className="pill">
+            Direct Bank Transfer:{" "}
+            {data.paymentsConfig.configured
+              ? "Enabled"
+              : "Disabled (safe mode)"}
+          </span>
+        </div>
       </div>
+
+      <ManualPaymentActivationCard
+        onActivated={() => {
+          setTransferQueueRefreshNonce((n) => n + 1);
+          onRefresh?.();
+        }}
+      />
 
       <BankTransferVerificationSection
         onMutated={onRefresh}
         reviewRequest={reviewRequest}
+        refreshNonce={transferQueueRefreshNonce}
       />
 
       {/* Financial Summary Cards */}
@@ -292,7 +326,11 @@ export function PaymentsPage({
                         </>
                       ) : null}
                     </td>
-                    <td>{money(item.amountKobo)}</td>
+                    <td>
+                      {formatCurrency(item.amountKobo, item.currency)}
+                      <br />
+                      <small className="muted">{item.country} · {item.currency}</small>
+                    </td>
                     <td>
                       <div className="actions">
                         {item.kind === "digital" && (canWriteDigital || canWritePayments) && (
@@ -344,8 +382,8 @@ export function PaymentsPage({
       )}
 
       {/* Ledger Filters */}
-      <div className="filters">
-        <label className="search-box">
+      <div className="filters" style={{ flexWrap: "wrap", alignItems: "center" }}>
+        <label className="search-box" style={{ flex: "1 1 240px", minWidth: 200 }}>
           <Search size={18} />
           <input
             aria-label="Search payment ledger"
@@ -363,6 +401,26 @@ export function PaymentsPage({
           <option value="digital">2027 Digital Access</option>
           <option value="printed">Printed Book Orders</option>
           <option value="membership">Earlier Memberships</option>
+        </select>
+        <select
+          aria-label="Filter payments by currency"
+          value={currencyFilter}
+          onChange={(e) => setCurrencyFilter(e.target.value)}
+        >
+          <option value="all">All currencies</option>
+          <option value="NGN">NGN (₦)</option>
+          <option value="USD">USD ($)</option>
+          <option value="GBP">GBP (£)</option>
+        </select>
+        <select
+          aria-label="Filter payments by country"
+          value={countryFilter}
+          onChange={(e) => setCountryFilter(e.target.value)}
+        >
+          <option value="all">All countries</option>
+          <option value="NG">Nigeria</option>
+          <option value="US">United States</option>
+          <option value="GB">United Kingdom</option>
         </select>
         <select
           aria-label="Filter payments by status"
@@ -436,7 +494,9 @@ export function PaymentsPage({
                   </td>
                   <td>{row.paymentMethod}</td>
                   <td>
-                    <strong>{money(row.amountKobo)}</strong>
+                    <strong>{formatCurrency(row.amountKobo, row.currency)}</strong>
+                    <br />
+                    <small className="muted">{row.country} · {row.currency}</small>
                   </td>
                   <td>
                     <span className="pill">{row.rawStatus}</span>

@@ -2910,5 +2910,133 @@ export function registerAdminRoutes(
 
     return { ok: true };
   });
+
+  app.get(prefix + "/admin/payment-settings", async (req) => {
+    requireAdminPermission(req, "settings.read");
+    const settings = getAppSettings(store);
+    const accounts = settings.bankAccounts.map((acc, idx) => {
+      const country =
+        acc.currency === "USD" ? "US" : acc.currency === "GBP" ? "GB" : "NG";
+      const countryName =
+        country === "US"
+          ? "United States"
+          : country === "GB"
+            ? "United Kingdom"
+            : "Nigeria";
+      const missingFields =
+        country === "US"
+          ? ["US routing number"]
+          : country === "GB"
+            ? ["UK sort code", "GBP price"]
+            : [];
+      return {
+        id: idx + 1,
+        country,
+        countryName,
+        currency: acc.currency,
+        bankName: acc.bankName,
+        accountName: acc.accountName,
+        accountNumber: acc.accountNumber,
+        routingNumber: "",
+        sortCode: "",
+        accountType: "",
+        iban: "",
+        swiftBic: "",
+        version: 1,
+        isDefault: true,
+        enabled: country === "NG" && settings.bankTransferEnabled,
+        instructions: settings.bankTransferInstructions,
+        referenced: false,
+        completeForCustomer: missingFields.length === 0,
+        missingFields,
+        updatedAt: new Date().toISOString(),
+      };
+    });
+    const ngAcc = accounts.find((a) => a.country === "NG");
+    const countries =
+      settings.bankTransferEnabled && ngAcc && settings.digitalEditionPriceKobo > 0
+        ? [
+            {
+              country: "NG" as const,
+              countryName: "Nigeria",
+              currency: "NGN" as const,
+              priceMinor: settings.digitalEditionPriceKobo,
+              formattedPrice: new Intl.NumberFormat("en-NG", {
+                style: "currency",
+                currency: "NGN",
+                maximumFractionDigits: 0,
+              }).format(settings.digitalEditionPriceKobo / 100),
+              bankAccount: ngAcc,
+            },
+          ]
+        : [];
+    const whatsappDigits =
+      (settings.whatsappSupportNumber || "+2349055002143").replace(/\D/g, "") ||
+      "2349055002143";
+    return {
+      settings: {
+        digitalEditionPriceKobo: settings.digitalEditionPriceKobo,
+        digitalPriceUsdCents: settings.digitalPriceUsdCents,
+        digitalPriceGbpPence: settings.digitalPriceGbpPence,
+        digitalAccessDurationMonths: settings.digitalAccessDurationMonths,
+        whatsappSupportNumber: settings.whatsappSupportNumber,
+        whatsappSupportDisplay: settings.whatsappSupportDisplay,
+        bankTransferEnabled: settings.bankTransferEnabled,
+      },
+      accounts,
+      auditLogs: [],
+      customerPreview: {
+        enabled: Boolean(
+          settings.digitalEditionAvailability === "available" &&
+            settings.bankTransferEnabled &&
+            countries.length > 0,
+        ),
+        durationMonths: settings.digitalAccessDurationMonths || 12,
+        whatsappNumber: settings.whatsappSupportNumber || "+2349055002143",
+        whatsappDisplay: settings.whatsappSupportDisplay || "0905 500 2143",
+        whatsappDigits,
+        countries,
+      },
+    };
+  });
+
+  app.put(prefix + "/admin/payment-settings", async (req) => {
+    const admin = requireAdminPermission(req, "settings.write");
+    const body = (req.body || {}) as Record<string, unknown>;
+    const updates: Record<string, string> = {};
+    if (body.digitalEditionPriceKobo !== undefined) {
+      updates.digitalEditionPriceKobo = String(Number(body.digitalEditionPriceKobo));
+    }
+    if (body.digitalPriceUsdCents !== undefined) {
+      updates.digitalPriceUsdCents =
+        body.digitalPriceUsdCents === null ? "" : String(Number(body.digitalPriceUsdCents));
+    }
+    if (body.digitalPriceGbpPence !== undefined) {
+      updates.digitalPriceGbpPence =
+        body.digitalPriceGbpPence === null ? "" : String(Number(body.digitalPriceGbpPence));
+    }
+    if (body.digitalAccessDurationMonths !== undefined) {
+      updates.digitalAccessDurationMonths = String(
+        Number(body.digitalAccessDurationMonths),
+      );
+    }
+    if (typeof body.whatsappSupportNumber === "string") {
+      updates.whatsappSupportNumber = body.whatsappSupportNumber.trim();
+    }
+    if (typeof body.whatsappSupportDisplay === "string") {
+      updates.whatsappSupportDisplay = body.whatsappSupportDisplay.trim();
+    }
+    if (typeof body.bankTransferEnabled === "boolean") {
+      updates.bankTransferEnabled = String(body.bankTransferEnabled);
+    }
+    for (const [key, value] of Object.entries(updates)) {
+      db.insert(s.settings)
+        .values({ key, value })
+        .onConflictDoUpdate({ target: s.settings.key, set: { value } })
+        .run();
+    }
+    audit(admin, "Updated payment settings", "settings", "payment-settings");
+    return { ok: true, settings: getAppSettings(store) };
+  });
 }
 

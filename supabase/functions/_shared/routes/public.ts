@@ -3,6 +3,7 @@ import type { SqlClient } from "../db.ts";
 import { EdgeRouter, HttpError } from "../http.ts";
 import { getAppSettings } from "../settings.ts";
 import { isBankTransferAllowedForUser } from "../config.ts";
+import { buildOnlineAccessPaymentConfig } from "../bankTransfers.ts";
 import { getReaderAccessSummary } from "../access.ts";
 import { newToken, tokenHash } from "../crypto.ts";
 import {
@@ -81,7 +82,7 @@ export function registerPublicRoutes(router: EdgeRouter, sql: SqlClient) {
   router.get("/api/v1/ready", readinessHandler);
 
   router.get("/api/v1/config", async (ctx) => {
-    const [settings, themes, counts, enabledAccounts, sampleRows] = await Promise.all([
+    const [settings, themes, counts, allBankAccounts, sampleRows] = await Promise.all([
       getAppSettings(sql),
       sql`SELECT month, title, description FROM public.monthly_themes ORDER BY month ASC`,
       sql`
@@ -91,9 +92,9 @@ export function registerPublicRoutes(router: EdgeRouter, sql: SqlClient) {
         FROM public.devotionals
       `,
       sql`
-        SELECT COUNT(*)::int AS enabled_count
+        SELECT *
         FROM public.bank_accounts
-        WHERE enabled = true AND currency = 'NGN'
+        ORDER BY country ASC, is_default DESC, id ASC
       `,
       sql`
         SELECT id, date, title
@@ -104,9 +105,13 @@ export function registerPublicRoutes(router: EdgeRouter, sql: SqlClient) {
       `,
     ]);
     const currentDate = new Date().toISOString().slice(0, 10);
+    const onlineAccessPayment = buildOnlineAccessPaymentConfig(settings, allBankAccounts);
+    const ngnEnabledCount = allBankAccounts.filter(
+      (a) => Boolean(a.enabled) && String(a.currency) === "NGN",
+    ).length;
     const paymentsAvailable = Boolean(
       settings.bankTransferEnabled &&
-        Number(enabledAccounts[0]?.enabled_count || 0) > 0 &&
+        ngnEnabledCount > 0 &&
         isBankTransferAllowedForUser(ctx.config, ctx.user),
     );
     const sampleRow = sampleRows[0];
@@ -126,6 +131,7 @@ export function registerPublicRoutes(router: EdgeRouter, sql: SqlClient) {
         : null,
       themes,
       settings,
+      onlineAccessPayment,
       payments: {
         configured: paymentsAvailable,
         mode: paymentsAvailable ? "live" : "disabled",

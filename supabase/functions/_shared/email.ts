@@ -17,6 +17,7 @@ export type EmailTemplateId =
   | "password_reset_code"
   | "password_changed"
   | "online_access_confirmed"
+  | "online_access_account_setup"
   | "online_access_expiry_reminder"
   | "online_access_renewed"
   | "printed_order_received"
@@ -37,6 +38,7 @@ export const EMAIL_TEMPLATE_CATALOG: Array<{
   { id: "password_reset_code", name: "Password Reset Verification Code", category: "transactional", description: "6-digit security verification code for password recovery." },
   { id: "password_changed", name: "Password Changed Security Notice", category: "transactional", description: "Confirms a password update and session revocation." },
   { id: "online_access_confirmed", name: "Online Reading Access Confirmed", category: "transactional", description: "Confirms 12-month 2027 digital edition activation." },
+  { id: "online_access_account_setup", name: "Online Access Confirmed & Account Setup", category: "transactional", description: "Confirms payment and provides secure password setup instructions for new accounts." },
   { id: "online_access_expiry_reminder", name: "Online Access Expiry Reminder", category: "optional", description: "Reminds reader before 12-month online access expires." },
   { id: "online_access_renewed", name: "Online Reading Access Renewed", category: "transactional", description: "Confirms manual 12-month renewal extension." },
   { id: "printed_order_received", name: "Printed Order Received", category: "transactional", description: "Acknowledges a printed book order awaiting delivery quotation." },
@@ -240,19 +242,45 @@ export function renderEmailTemplate(
       preheader: "Your 2027 Digital Edition payment and official receipt are confirmed.",
       paragraphs: [
         `Hello ${name},`,
-        "Your one-time digital edition payment has been confirmed. You now have 12 calendar months of online reading access with no automatic recurring charges. You can view or print your Official Digital Receipt anytime from your Access & Payments page.",
+        "Your one-time digital edition payment has been confirmed. You now have 12 calendar months of online reading access with no automatic recurring charges. Sign in anytime to start reading or view your Official Digital Receipt from your Access & Payments page.",
       ],
       details: [
         ["Edition", "2027 Digital Edition (12 Months)"],
         ["Amount Paid", vars.amount || "₦3,500"],
+        ["Payment Country", vars.country || ""],
         ["Payment Method", vars.paymentMethod || "Direct Bank Transfer"],
         ["Official Receipt", vars.receiptNumber || ""],
         ["Payment Reference", vars.reference || "Confirmed"],
         ["Valid Until", vars.expiresAt || "12 months from activation"],
       ],
-      ctaLabel: "Open Reading Library",
-      ctaUrl: `${appUrl}/library`,
+      ctaLabel: "Sign In & Open Library",
+      ctaUrl: `${appUrl}/login`,
       note: `View or print your official digital receipt anytime at ${appUrl}/subscription.`,
+    },
+    online_access_account_setup: {
+      subject: "Online Reading Access Confirmed — Complete Your Account Setup",
+      eyebrow: "Payment Confirmed & Account Setup",
+      heading: "Your 12-Month Online Access Is Ready",
+      preheader: "Your payment is confirmed. Set your password securely to start reading.",
+      paragraphs: [
+        `Hello ${name},`,
+        "Your bank transfer payment for The Balanced Life Devotional (2027 Online Access) has been verified, and your 12-month subscription is now active.",
+        "We created your Balanced Life reader account using this email address. For your security, we never send passwords by email. Use the one-time 6-digit verification code below on the account setup page to choose your password and sign in immediately.",
+      ],
+      details: [
+        ["Edition", "2027 Digital Edition (12 Months)"],
+        ["Account Email", vars.email || ""],
+        ["Amount Paid", vars.amount || ""],
+        ["Payment Country", vars.country || ""],
+        ["Payment Method", vars.paymentMethod || "WhatsApp-Assisted Bank Transfer"],
+        ["Official Receipt", vars.receiptNumber || ""],
+        ["Payment Reference", vars.reference || "Confirmed"],
+        ["Valid Until", vars.expiresAt || "12 months from activation"],
+        ["One-Time Setup Code", vars.setupCode || ""],
+      ],
+      ctaLabel: "Set Your Password & Start Reading",
+      ctaUrl: vars.setupUrl || `${appUrl}/forgot-password`,
+      note: "Your setup verification code is single-use and expires in 24 hours. If it expires before you use it, simply visit the Sign In page and select 'Forgot password?' with this email address to request a fresh 6-digit code.",
     },
     online_access_expiry_reminder: {
       subject: "Reminder: Your Balanced Life Online Access Expires Soon",
@@ -282,6 +310,7 @@ export function renderEmailTemplate(
       details: [
         ["Renewal Term", "12 Calendar Months"],
         ["Amount Paid", vars.amount || ""],
+        ["Payment Country", vars.country || ""],
         ["Payment Method", vars.paymentMethod || "Direct Bank Transfer"],
         ["Official Receipt", vars.receiptNumber || ""],
         ["Payment Reference", vars.reference || ""],

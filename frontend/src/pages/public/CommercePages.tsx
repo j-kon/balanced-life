@@ -20,7 +20,8 @@ import {
 import { useApp } from "../../context/AppContext";
 import { Cover, ErrorBox, Loading } from "../../components/Common";
 import { BankTransferPanel } from "../../components/BankTransferCheckout";
-import { api, money } from "../../api";
+import { OnlineAccessPaymentCard } from "../../components/OnlineAccessPayment";
+import { api, formatCurrency, money } from "../../api";
 import type {
   BankAccountSetting,
   DigitalEntitlementRecord,
@@ -136,7 +137,7 @@ type DigitalEditionResponse = {
 };
 
 export function DigitalEditionPage() {
-  const { user, config, refresh } = useApp();
+  const { user, config } = useApp();
   const [data, setData] = useState<DigitalEditionResponse | null>(null);
   const [loading, setLoading] = useState(Boolean(user));
   const [error, setError] = useState("");
@@ -202,56 +203,14 @@ export function DigitalEditionPage() {
           </div>
           <h2>{money(priceKobo)}</h2>
           <p>{config.settings.digitalEditionNote}</p>
-          <p>Need help with online access or payment?</p>
-          <WhatsAppSupport />
-
-          <div className="panel stack" style={{ marginTop: "20px" }}>
-            <h3>Everything you need for your daily reading</h3>
-            <ul className="check-list">
-              <li>
-                <CheckCircle2 size={16} /> {durationMonths} calendar months of
-                online reading access to all published 2027 devotionals (early
-                purchases before Jan 1, 2027 run through Jan 1, 2028)
-              </li>
-              <li>
-                <CheckCircle2 size={16} /> Full 5-step Daily Growth &amp;
-                Accountability check-ins (Lesson, Reflection, Action Step &amp;
-                Progress)
-              </li>
-              <li>
-                <CheckCircle2 size={16} /> Private Growth Journal and saved
-                bookmarks preserved permanently on your account
-              </li>
-              <li>
-                <CheckCircle2 size={16} /> Manual 12-month renewal anytime —
-                extends from your current expiration date without losing data
-              </li>
-            </ul>
-          </div>
 
           <ErrorBox message={error} />
 
           {loading ? (
             <Loading />
-          ) : !user ? (
-            <div className="panel stack">
-              <h3>Sign in or create an account to purchase</h3>
-              <p>
-                Your online reading access is linked to your personal reader
-                account so you can read on any device.
-              </p>
-              <div className="actions">
-                <Link className="button" to="/login">
-                  Sign in to purchase <ArrowRight size={17} />
-                </Link>
-                <Link className="button outline" to="/register">
-                  Create reader account
-                </Link>
-              </div>
-            </div>
           ) : (
             <div className="stack">
-              {data?.active && ent && (
+              {user && data?.active && ent && (
                 <div className="notice success">
                   <CheckCircle2 size={22} />
                   <div>
@@ -294,8 +253,8 @@ export function DigitalEditionPage() {
                           }
                         >
                           {showRenewalCheckout
-                            ? "Hide 12-Month Renewal Options"
-                            : `Renew / Extend by ${durationMonths} Months (${money(priceKobo)})`}
+                            ? "Hide 12-Month Renewal Details"
+                            : `Renew / Extend by ${durationMonths} Months`}
                         </button>
                       )}
                     </div>
@@ -303,7 +262,7 @@ export function DigitalEditionPage() {
                 </div>
               )}
 
-              {isScheduled && ent && (
+              {user && isScheduled && ent && (
                 <div className="notice success">
                   <CheckCircle2 size={22} />
                   <div>
@@ -344,14 +303,14 @@ export function DigitalEditionPage() {
                       >
                         {showRenewalCheckout
                           ? "Hide Additional 12-Month Extension"
-                          : `Extend by Another ${durationMonths} Months (${money(priceKobo)})`}
+                          : `Extend by Another ${durationMonths} Months`}
                       </button>
                     </div>
                   </div>
                 </div>
               )}
 
-              {isExpired && ent && (
+              {user && isExpired && ent && (
                 <div className="notice">
                   <AlertCircle size={22} />
                   <div>
@@ -363,13 +322,13 @@ export function DigitalEditionPage() {
                         : "your account"}
                       . Your Growth Journal reflections, saved bookmarks, and
                       reading progress are safely preserved. Renew below for
-                      another {durationMonths} calendar months ({money(priceKobo)}).
+                      another {durationMonths} calendar months.
                     </p>
                   </div>
                 </div>
               )}
 
-              {(ent?.status === "revoked" || ent?.status === "refunded") && (
+              {user && (ent?.status === "revoked" || ent?.status === "refunded") && (
                 <div className="notice">
                   <AlertCircle size={22} />
                   <div>
@@ -386,45 +345,38 @@ export function DigitalEditionPage() {
                 </div>
               )}
 
-              {(!data?.active && !isScheduled) || showRenewalCheckout ? (
-                (data?.bankTransfer?.enabled ?? config.payments.configured) ? (
-                  <BankTransferPanel
-                    orderKind="digital_edition"
-                    onCompleted={() => {
-                      setShowRenewalCheckout(false);
-                      void loadDigitalStatus();
-                      void refresh();
-                    }}
-                  />
-                ) : (
-                  <div className="panel stack">
-                    <div className="section-title" style={{ margin: 0 }}>
-                      <h3>
-                        {data?.active
-                          ? `Extend Online Access by ${durationMonths} Months`
-                          : "Direct Bank Transfer Checkout"}
-                      </h3>
-                      <Building2 size={20} />
-                    </div>
-                    <div className="notice">
-                      <AlertCircle size={20} />
-                      <div>
-                        <strong>Direct bank transfer checkout is currently disabled</strong>
-                        <p>
-                          Purchases are settled exclusively by direct bank
-                          transfer to official{" "}
-                          {config.settings.organizationName} accounts. Checkout
-                          will open once receiving bank accounts are activated.
-                          Existing paid and administrator-granted access remains
-                          active; no payment has been taken.
-                        </p>
-                      </div>
-                    </div>
-                  </div>
-                )
-              ) : null}
+              {(!user || (!data?.active && !isScheduled) || showRenewalCheckout) && (
+                <OnlineAccessPaymentCard id="online-access-payment" />
+              )}
             </div>
           )}
+
+          <div className="panel stack" style={{ marginTop: "20px" }}>
+            <h3>Everything you need for your daily reading</h3>
+            <ul className="check-list">
+              <li>
+                <CheckCircle2 size={16} /> {durationMonths} calendar months of
+                online reading access to all published 2027 devotionals (early
+                purchases before Jan 1, 2027 run through Jan 1, 2028)
+              </li>
+              <li>
+                <CheckCircle2 size={16} /> Full 5-step Daily Growth &amp;
+                Accountability check-ins (Lesson, Reflection, Action Step &amp;
+                Progress)
+              </li>
+              <li>
+                <CheckCircle2 size={16} /> Private Growth Journal and saved
+                bookmarks preserved permanently on your account
+              </li>
+              <li>
+                <CheckCircle2 size={16} /> Manual 12-month renewal anytime —
+                extends from your current expiration date without losing data
+              </li>
+            </ul>
+          </div>
+
+          <p>Need general assistance with online access or payment?</p>
+          <WhatsAppSupport />
 
           {user && data && data.purchases.length > 0 && (
             <div className="panel stack" style={{ marginTop: "24px" }}>
@@ -467,7 +419,9 @@ export function DigitalEditionPage() {
                               ? "Complimentary"
                               : `Bank Transfer (${dp.currency || "NGN"})`}
                           </td>
-                          <td data-label="Amount">{money(dp.amountKobo)}</td>
+                          <td data-label="Amount">
+                            {formatCurrency(dp.amountKobo, dp.currency || "NGN")}
+                          </td>
                           <td data-label="Status">
                             <span className="pill">{displayStatus}</span>
                           </td>

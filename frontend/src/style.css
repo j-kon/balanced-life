@@ -1177,17 +1177,19 @@ footer.marketing-footer {
   margin: 15.4% auto 14%;
 }
 
-.store-art > picture,
-.store-art > .author-profile {
+.store-art>picture,
+.store-art>.author-profile {
   display: block;
 }
+
 .store-art .real-cover {
   width: 100%;
   height: auto;
   display: block;
   box-shadow: 0 18px 32px rgba(30, 15, 10, 0.25);
 }
-.store-art > .cover-missing {
+
+.store-art>.cover-missing {
   box-shadow: 0 18px 32px rgba(30, 15, 10, 0.25);
 }
 
@@ -5729,4 +5731,263 @@ main[tabindex="-1"]:focus {
   display: grid;
   gap: 6px;
   margin-block: 12px;
+}
+
+/* Simplified WhatsApp-Assisted Online Access Payment Component (strictly scoped) */
+.oa-home-section {
+  padding-top: 32px;
+  padding-bottom: 40px;
+}
+
+.oa-home-heading {
+  margin-bottom: 24px;
+}
+
+.oa-payment-card {
+  display: grid;
+  gap: 20px;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.oa-payment-card.oa-payment-compact {
+  padding: 22px;
+}
+
+.oa-payment-head {
+  display: grid;
+  gap: 8px;
+}
+
+.oa-payment-head h3 {
+  margin: 0;
+  font-size: clamp(1.3rem, 2.6vw, 1.7rem);
+  line-height: 1.25;
+}
+
+.oa-payment-sub {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 0.92rem;
+  line-height: 1.55;
+}
+
+.oa-country-block {
+  display: grid;
+  gap: 8px;
+}
+
+.oa-field-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--text-muted);
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+}
+
+.oa-country-tabs {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 10px;
+}
+
+.oa-country-btn {
+  display: grid;
+  gap: 3px;
+  text-align: left;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1.5px solid var(--border);
+  background: var(--bg-surface-soft);
+  color: var(--text-primary);
+  cursor: pointer;
+  transition: border-color 0.15s ease, background-color 0.15s ease, box-shadow 0.15s ease;
+  min-height: 54px;
+}
+
+.oa-country-btn span {
+  font-weight: 600;
+  font-size: 0.92rem;
+}
+
+.oa-country-btn small {
+  color: var(--text-muted);
+  font-size: 0.78rem;
+}
+
+.oa-country-btn:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-surface-alt);
+}
+
+.oa-country-btn.active {
+  border-color: var(--wine);
+  background: var(--bg-surface-alt);
+  box-shadow: inset 0 0 0 1px var(--wine);
+}
+
+.oa-country-btn.active span {
+  color: var(--wine-ink);
+}
+
+.oa-bank-box {
+  display: grid;
+  gap: 12px;
+  padding: 18px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface-soft);
+}
+
+.oa-kv {
+  display: grid;
+  gap: 4px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--border);
+}
+
+.oa-kv:last-child {
+  padding-bottom: 0;
+  border-bottom: 0;
+}
+
+.oa-kv-label {
+  font-size: 0.76rem;
+  color: var(--text-muted);
+  font-weight: 500;
+}
+
+.oa-kv-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-width: 0;
+}
+
+.oa-kv-row > strong {
+  font-size: 1rem;
+  color: var(--text-primary);
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow-wrap: anywhere;
+}
+
+.oa-copy-btn {
+  flex: 0 0 auto;
+  white-space: nowrap;
+  min-height: 36px;
+  padding: 6px 12px;
+  font-size: 0.8rem;
+}
+
+.oa-whatsapp-step {
+  display: grid;
+  gap: 12px;
+}
+
+.oa-email-label {
+  display: grid;
+  gap: 6px;
+  font-size: 0.88rem;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.oa-email-label input {
+  width: 100%;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.oa-field-error {
+  margin: -4px 0 0;
+  font-size: 0.84rem;
+  color: var(--error-text);
+}
+
+.oa-receipt-reminder {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--notice-border);
+  background: var(--notice-bg);
+  color: var(--notice-text);
+  font-size: 0.86rem;
+  line-height: 1.5;
+}
+
+.oa-receipt-reminder svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.oa-whatsapp-cta {
+  width: 100%;
+  justify-content: center;
+  min-height: 48px;
+  font-size: 0.96rem;
+  gap: 10px;
+}
+
+.oa-whatsapp-cta:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.oa-verification-note {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 0.82rem;
+  line-height: 1.5;
+}
+
+.oa-verification-note svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+  color: var(--gold-ink);
+}
+
+.oa-payment-signin {
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+  font-size: 0.88rem;
+  color: var(--text-muted);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.oa-payment-signin a {
+  color: var(--wine-ink);
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+@media (max-width: 640px) {
+  .oa-payment-card {
+    padding: 18px;
+    gap: 16px;
+  }
+
+  .oa-bank-box {
+    padding: 14px;
+  }
+
+  .oa-country-tabs {
+    grid-template-columns: 1fr;
+  }
 }

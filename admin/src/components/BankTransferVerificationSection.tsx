@@ -14,7 +14,7 @@ import {
   X,
   XCircle,
 } from "lucide-react";
-import { api as adminApi, money } from "../api";
+import { api as adminApi, formatCurrency } from "../api";
 import { useAdminAuth } from "../context/AdminAuthContext";
 import { ErrorBox } from "./Common";
 
@@ -41,6 +41,8 @@ type AdminBankTransferItem = {
   submittedAmountKobo: number | null;
   verifiedAmountKobo: number | null;
   currency: string;
+  paymentCountry?: string;
+  paymentChannel?: string;
   status: string;
   senderName: string;
   senderBank: string;
@@ -114,9 +116,11 @@ function statusDescription(status: string): string {
 export function BankTransferVerificationSection({
   onMutated,
   reviewRequest,
+  refreshNonce = 0,
 }: {
   onMutated?: () => void;
   reviewRequest?: { reference: string; nonce: number } | null;
+  refreshNonce?: number;
 }) {
   const { admin, hasPermission } = useAdminAuth();
   const canWrite = hasPermission("payments.write");
@@ -134,6 +138,11 @@ export function BankTransferVerificationSection({
   const [accounts, setAccounts] = useState<AdminBankAccount[]>([]);
   const [statementLines, setStatementLines] = useState<StatementLine[]>([]);
   const [statusFilter, setStatusFilter] = useState("all");
+  const [currencyFilter, setCurrencyFilter] = useState("all");
+  const [countryFilter, setCountryFilter] = useState("all");
+  const [emailFilter, setEmailFilter] = useState("");
+  const [startDate, setStartDate] = useState("");
+  const [endDate, setEndDate] = useState("");
   const [search, setSearch] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -219,6 +228,11 @@ export function BankTransferVerificationSection({
     try {
       const qs = new URLSearchParams();
       if (statusFilter !== "all") qs.set("status", statusFilter);
+      if (currencyFilter !== "all") qs.set("currency", currencyFilter);
+      if (countryFilter !== "all") qs.set("country", countryFilter);
+      if (emailFilter.trim()) qs.set("email", emailFilter.trim());
+      if (startDate) qs.set("startDate", startDate);
+      if (endDate) qs.set("endDate", endDate);
       if (search.trim()) qs.set("search", search.trim());
       const [queueRes, accRes, stmtRes] = await Promise.all([
         adminApi<{
@@ -240,11 +254,11 @@ export function BankTransferVerificationSection({
     } catch {
       // Graceful fallback when running against legacy local SQLite server
     }
-  }, [csvAccountId, search, statusFilter]);
+  }, [countryFilter, csvAccountId, currencyFilter, emailFilter, endDate, search, startDate, statusFilter]);
 
   useEffect(() => {
     void loadAll();
-  }, [loadAll]);
+  }, [loadAll, refreshNonce]);
 
   const openPaymentDetails = useCallback(async (item: AdminBankTransferItem) => {
     setDetailItem(item);
@@ -574,14 +588,40 @@ export function BankTransferVerificationSection({
 
       {tab === "queue" && (
         <div style={{ marginTop: "1rem", display: "grid", gap: "1rem" }}>
-          <div style={{ display: "flex", gap: "0.75rem", flexWrap: "wrap" }}>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(170px, 1fr))", gap: "0.65rem" }}>
             <input
               type="search"
-              placeholder="Search reference, customer, sender, NIP ID…"
+              placeholder="Search reference, customer, sender, tx ref…"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              style={{ flex: "1 1 240px" }}
             />
+            <input
+              type="email"
+              placeholder="Filter by customer email…"
+              aria-label="Filter bank transfers by customer email"
+              value={emailFilter}
+              onChange={(e) => setEmailFilter(e.target.value)}
+            />
+            <select
+              value={countryFilter}
+              onChange={(e) => setCountryFilter(e.target.value)}
+              aria-label="Filter bank transfers by country"
+            >
+              <option value="all">All countries</option>
+              <option value="NG">Nigeria (NG)</option>
+              <option value="US">United States (US)</option>
+              <option value="GB">United Kingdom (GB)</option>
+            </select>
+            <select
+              value={currencyFilter}
+              onChange={(e) => setCurrencyFilter(e.target.value)}
+              aria-label="Filter bank transfers by currency"
+            >
+              <option value="all">All currencies</option>
+              <option value="NGN">NGN</option>
+              <option value="USD">USD</option>
+              <option value="GBP">GBP</option>
+            </select>
             <select
               value={statusFilter}
               onChange={(e) => setStatusFilter(e.target.value)}
@@ -598,6 +638,20 @@ export function BankTransferVerificationSection({
               <option value="rejected">Rejected</option>
               <option value="refunded">Refunded</option>
             </select>
+            <input
+              type="date"
+              aria-label="Filter payments from date"
+              title="From date"
+              value={startDate}
+              onChange={(e) => setStartDate(e.target.value)}
+            />
+            <input
+              type="date"
+              aria-label="Filter payments to date"
+              title="To date"
+              value={endDate}
+              onChange={(e) => setEndDate(e.target.value)}
+            />
           </div>
 
           <div className="table-wrap">
@@ -624,7 +678,11 @@ export function BankTransferVerificationSection({
                     <tr key={item.id}>
                       <td>
                         <strong className="mono">{item.paymentReference}</strong>
-                        <div className="muted">{item.orderKind.replace(/_/g, " ")}</div>
+                        <div className="muted">
+                          {item.orderKind.replace(/_/g, " ")}
+                          {item.paymentCountry ? ` · ${item.paymentCountry}` : ""}
+                          {item.paymentChannel === "whatsapp_manual" ? " · WhatsApp" : ""}
+                        </div>
                         {item.receiptNumber && (
                           <div className="muted mono">{item.receiptNumber}</div>
                         )}
@@ -634,10 +692,10 @@ export function BankTransferVerificationSection({
                         <div className="muted">{item.customerEmail}</div>
                       </td>
                       <td>
-                        <strong>{money(item.expectedAmountKobo)}</strong>
+                        <strong>{formatCurrency(item.expectedAmountKobo, item.currency)}</strong>
                         {item.submittedAmountKobo !== null && (
                           <div className="muted">
-                            Submitted: {money(item.submittedAmountKobo)}
+                            Submitted: {formatCurrency(item.submittedAmountKobo, item.currency)}
                           </div>
                         )}
                       </td>
@@ -823,7 +881,7 @@ export function BankTransferVerificationSection({
                       <tr key={l.id || idx}>
                         <td>{l.txDate || l.tx_date}</td>
                         <td>
-                          <strong>{money(l.amountKobo ?? l.amount_kobo ?? 0)}</strong>
+                          <strong>{formatCurrency(l.amountKobo ?? l.amount_kobo ?? 0, l.currency || "NGN")}</strong>
                         </td>
                         <td>
                           <div className="mono">{l.referenceToken || l.reference_token || "—"}</div>
@@ -924,7 +982,7 @@ export function BankTransferVerificationSection({
           <h3>Refund Payment {selectedForRefund.paymentReference}</h3>
           <p>
             Customer: <strong>{selectedForRefund.customerName}</strong> · Verified Amount:{" "}
-            <strong>{money(selectedForRefund.verifiedAmountKobo || selectedForRefund.expectedAmountKobo)}</strong>.
+            <strong>{formatCurrency(selectedForRefund.verifiedAmountKobo || selectedForRefund.expectedAmountKobo, selectedForRefund.currency)}</strong>.
             The original bank transaction reference will remain permanently allocated and cannot be reused.
           </p>
           <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: "0.75rem", margin: "0.75rem 0" }}>
@@ -1037,16 +1095,16 @@ export function BankTransferVerificationSection({
                 <div>
                   <span className="bt-detail-label">Expected Amount</span>
                   <strong>
-                    {money(detailItem.expectedAmountKobo)} ({detailItem.currency})
+                    {formatCurrency(detailItem.expectedAmountKobo, detailItem.currency)} ({detailItem.currency})
                   </strong>
                   {detailItem.submittedAmountKobo !== null && (
                     <div className="muted">
-                      Submitted: {money(detailItem.submittedAmountKobo)}
+                      Submitted: {formatCurrency(detailItem.submittedAmountKobo, detailItem.currency)}
                     </div>
                   )}
                   {detailItem.verifiedAmountKobo !== null && (
                     <div className="muted">
-                      Verified: {money(detailItem.verifiedAmountKobo)}
+                      Verified: {formatCurrency(detailItem.verifiedAmountKobo, detailItem.currency)}
                     </div>
                   )}
                 </div>
@@ -1148,7 +1206,7 @@ export function BankTransferVerificationSection({
           <p>
             Customer: <strong>{selectedForVerify.customerName}</strong> (
             {selectedForVerify.customerEmail}) · Expected:{" "}
-            <strong>{money(selectedForVerify.expectedAmountKobo)}</strong> ({selectedForVerify.currency}) ·
+            <strong>{formatCurrency(selectedForVerify.expectedAmountKobo, selectedForVerify.currency)}</strong> ({selectedForVerify.currency}) ·
             Customer-Submitted Ref:{" "}
             <strong className="mono">{selectedForVerify.transactionReference || "—"}</strong>
           </p>
@@ -1204,7 +1262,7 @@ export function BankTransferVerificationSection({
               <div className="panel" style={{ background: "#fffbeb", border: "1px solid #f59e0b", marginBottom: "0.75rem" }}>
                 <strong>Overpayment Detected</strong>
                 <p className="muted" style={{ margin: "0.25rem 0 0.5rem" }}>
-                  Verified amount exceeds expected payable amount ({money(selectedForVerify.expectedAmountKobo)}). Explicit acknowledgement and handling instructions are required.
+                  Verified amount exceeds expected payable amount ({formatCurrency(selectedForVerify.expectedAmountKobo, selectedForVerify.currency)}). Explicit acknowledgement and handling instructions are required.
                 </p>
                 <label style={{ display: "flex", gap: "0.5rem", alignItems: "center", marginBottom: "0.5rem" }}>
                   <input

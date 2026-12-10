@@ -149,11 +149,15 @@ export type AppSettings = {
   defaultDeliveryFeeKobo?: number | null;
   deliveryPolicyNote?: string;
   digitalEditionPriceKobo: number;
+  digitalPriceUsdCents?: number | null;
+  digitalPriceGbpPence?: number | null;
   digitalAccessDurationMonths?: number;
   digitalEditionAvailability: "available" | "unavailable";
   digitalEditionScope: "edition_2027" | "includes_membership_updates";
   digitalEditionNote: string;
   bulkDiscountNote: string;
+  whatsappSupportNumber?: string;
+  whatsappSupportDisplay?: string;
   bankTransferEnabled: boolean;
   bankTransferInstructions?: string;
   bankAccounts: BankAccountSetting[];
@@ -245,6 +249,7 @@ export type DigitalPurchaseRecord = {
   editionYear?: number;
   amountKobo: number;
   currency: "NGN" | "USD" | "GBP";
+  paymentCountry?: "NG" | "US" | "GB";
   paymentMethod: "bank_transfer" | "complimentary";
   reference: string;
   authorizationUrl?: string | null;

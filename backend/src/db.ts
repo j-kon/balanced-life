@@ -151,6 +151,8 @@ export const DEFAULT_SETTINGS: Record<string, string> = {
   hardcoverNote:
     "Printed copies of the 2027 edition are available at ₦5,000 for individual readers, parents, schools, churches, and youth organizations.",
   digitalEditionPriceKobo: "350000",
+  digitalPriceUsdCents: "300",
+  digitalPriceGbpPence: "",
   digitalEditionAvailability: "available",
   digitalEditionScope: "edition_2027",
   digitalAccessDurationMonths: "12",
@@ -163,6 +165,8 @@ export const DEFAULT_SETTINGS: Record<string, string> = {
     "Delivery charges depend on your delivery address and quantity. Submit your order details to receive a delivery quotation for your approval before payment.",
   bulkDiscountNote:
     "Bulk orders for parents, schools, churches, youth groups, and organizations qualify for a custom discount approved by the author.",
+  whatsappSupportNumber: "+2349055002143",
+  whatsappSupportDisplay: "0905 500 2143",
   bankTransferEnabled: "false",
   bankTransferInstructions:
     "Transfer the exact approved amount to one of the official Cossy Teens Consult Access Bank accounts below, then submit your payment reference. Orders are activated or dispatched only after an administrator confirms settled funds.",
