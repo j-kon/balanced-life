@@ -133,7 +133,11 @@ export function OnlineAccessPaymentCard({
 
   if (!paymentCfg?.enabled || !anyCountryAvailable) {
     return (
-      <div className="panel oa-payment-card" id={id}>
+      <div
+        className={`panel oa-payment-card${compact ? " oa-payment-compact" : ""}`}
+        id={id}
+        data-testid="online-access-payment-card"
+      >
         <div className="oa-payment-head">
           <span className="pill">
             <Landmark size={13} aria-hidden="true" /> Online Access · WhatsApp Bank Transfer
