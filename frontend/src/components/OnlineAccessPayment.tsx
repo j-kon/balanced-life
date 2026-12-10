@@ -199,8 +199,8 @@ export function OnlineAccessPaymentCard({
   )}`;
 
   const headingTitle = isSelectedAvailable
-    ? `Get 2027 Online Access · ${formattedAmount}`
-    : `Get 2027 Online Access · ${activeOption.countryName} (${activeOption.currency})`;
+    ? `Online Access · ${formattedAmount}`
+    : `Online Access · ${activeOption.countryName} (${activeOption.currency})`;
 
   return (
     <div
@@ -210,20 +210,20 @@ export function OnlineAccessPaymentCard({
     >
       <div className="oa-payment-head">
         <span className="pill">
-          <Landmark size={13} aria-hidden="true" /> WhatsApp-Assisted Bank Transfer
+          <Landmark size={13} aria-hidden="true" /> Bank Transfer · WhatsApp Verification
         </span>
         <h3>{headingTitle}</h3>
         <p className="oa-payment-sub">
           {isSelectedAvailable ? (
             <>
-              No registration or login required before payment. Transfer{" "}
-              <strong>{formattedAmount}</strong> ({activeOption.currency}) for{" "}
-              {durationMonths} calendar months of online access, then send your receipt on WhatsApp.
+              {durationMonths} months of 2027 online access. No account needed before
+              paying—transfer <strong>{formattedAmount}</strong> below and send your
+              receipt on WhatsApp.
             </>
           ) : (
             <>
-              Select an available payment country below to view official bank transfer details for{" "}
-              {durationMonths} calendar months of online access.
+              Choose an available country below for {durationMonths} months of 2027
+              online access.
             </>
           )}
         </p>
@@ -277,7 +277,7 @@ export function OnlineAccessPaymentCard({
           {/* Dynamic Bank Account Details with Copy Buttons */}
           <div className="oa-bank-box" aria-label={`${activeOption.countryName} bank transfer details`}>
             <div className="oa-kv">
-              <span className="oa-kv-label">Amount to Transfer ({activeOption.currency})</span>
+              <span className="oa-kv-label">Amount ({activeOption.currency})</span>
               <div className="oa-kv-row">
                 <strong>{formattedAmount}</strong>
                 <button
@@ -292,7 +292,7 @@ export function OnlineAccessPaymentCard({
             </div>
 
             <div className="oa-kv">
-              <span className="oa-kv-label">Bank Name</span>
+              <span className="oa-kv-label">Bank</span>
               <div className="oa-kv-row">
                 <strong>{bank.bankName}</strong>
                 <button
@@ -422,7 +422,7 @@ export function OnlineAccessPaymentCard({
           {/* Email Requirement & WhatsApp Receipt Handoff */}
           <div className="oa-whatsapp-step">
             <label className="oa-email-label">
-              <span>Your email address (for activating your Online Access) *</span>
+              <span>Your email address *</span>
               <input
                 type="email"
                 autoComplete="email"
@@ -439,15 +439,15 @@ export function OnlineAccessPaymentCard({
             </label>
             {emailTouched && !emailValid && (
               <p className="oa-field-error" role="alert">
-                Please enter a valid email address before opening WhatsApp so we can activate your account.
+                Enter a valid email address so we can activate your Online Access.
               </p>
             )}
 
             <div className="oa-receipt-reminder">
               <Paperclip size={16} aria-hidden="true" />
               <span>
-                <strong>Important:</strong> WhatsApp will open with your payment summary pre-filled. Please{" "}
-                <strong>attach your payment receipt screenshot or PDF manually</strong> before sending the message.
+                <strong>Attach your payment receipt</strong> before sending in WhatsApp—your
+                payment details are pre-filled automatically.
               </span>
             </div>
 
@@ -465,7 +465,8 @@ export function OnlineAccessPaymentCard({
             <p className="oa-verification-note">
               <ShieldCheck size={15} aria-hidden="true" />
               <span>
-                Official WhatsApp: <strong>{whatsappDisplay}</strong>. Your {durationMonths}-month access is activated after our team confirms cleared funds and sends your confirmation email.
+                WhatsApp: <strong>{whatsappDisplay}</strong> · {durationMonths}-month access
+                activates after payment verification and email confirmation.
               </span>
             </p>
 
@@ -475,7 +476,8 @@ export function OnlineAccessPaymentCard({
                 <div>
                   <strong>WhatsApp opened for {cleanEmail}.</strong>
                   <p style={{ margin: "4px 0 0" }}>
-                    Remember to attach your payment receipt before pressing send. Once verified, we will email your activation confirmation (and secure password setup instructions if you are new).
+                    Attach your receipt before sending. Once verified, we&apos;ll email your
+                    confirmation (and account setup instructions if you are new).
                   </p>
                 </div>
               </div>
@@ -518,8 +520,7 @@ export function OnlineAccessPaymentCard({
 
       {!user && (
         <div className="oa-payment-signin">
-          Already have an account or Online Access?{" "}
-          <Link to="/login">Sign in here</Link>
+          Already have Online Access? <Link to="/login">Sign in</Link>
         </div>
       )}
     </div>

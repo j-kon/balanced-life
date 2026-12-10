@@ -21,7 +21,7 @@ import {
 import { api } from "../api";
 import { unsubscribeCurrentBrowserPush } from "../utils/pwa";
 
-export function Header() {
+export function Header({ minimal = false }: { minimal?: boolean }) {
   const { user, unreadNotificationsCount, refresh, toast } = useApp();
   const { preference, resolvedTheme, cyclePreference } = useTheme();
   const navigate = useNavigate();
@@ -57,11 +57,12 @@ export function Header() {
           aria-label="Primary"
         >
           <NavLink to="/about">The devotional</NavLink>
-          <NavLink to="/about-author">The author</NavLink>
-          <NavLink to="/library">Library</NavLink>
-          <NavLink to="/pricing">Get access</NavLink>
+          {!minimal && <NavLink to="/about-author">The author</NavLink>}
+          {!minimal && <NavLink to="/library">Library</NavLink>}
+          {!minimal && <NavLink to="/pricing">Get access</NavLink>}
+          {minimal && <NavLink to="/sample">Sample</NavLink>}
           <NavLink to="/bookstore">Printed Book</NavLink>
-          <NavLink to="/install">Install App</NavLink>
+          {!minimal && <NavLink to="/install">Install App</NavLink>}
           <NavLink to="/contact">Contact</NavLink>
           <div className="mobile-nav-legal">
             <NavLink to="/privacy">Privacy policy</NavLink>
@@ -70,9 +71,11 @@ export function Header() {
           <div className="public-nav-mobile-actions">
             {!user ? (
               <>
-                <NavLink className="button outline small" to="/register">
-                  Register
-                </NavLink>
+                {!minimal && (
+                  <NavLink className="button outline small" to="/register">
+                    Register
+                  </NavLink>
+                )}
                 <Link className="button small" to="/login">
                   Sign in <ArrowUpRight size={15} aria-hidden="true" />
                 </Link>
@@ -147,9 +150,11 @@ export function Header() {
             </>
           ) : (
             <div className="header-desktop-auth">
-              <NavLink className="header-register-link" to="/register">
-                Register
-              </NavLink>
+              {!minimal && (
+                <NavLink className="header-register-link" to="/register">
+                  Register
+                </NavLink>
+              )}
               <Link className="button small" to="/login">
                 Sign in <ArrowUpRight size={15} aria-hidden="true" />
               </Link>
@@ -171,8 +176,43 @@ export function Header() {
   );
 }
 
-export function Footer() {
+export function Footer({ minimal = false }: { minimal?: boolean }) {
   const { config } = useApp();
+  if (minimal) {
+    return (
+      <footer className="marketing-footer marketing-footer-minimal">
+        <div className="container footer-inner">
+          <div className="footer-brand-block">
+            <Brand />
+          </div>
+
+          <nav className="footer-nav-col" aria-label="Footer">
+            <div className="footer-links">
+              <Link to="/about">About</Link>
+              <Link to="/about-author">Author</Link>
+              <Link to="/bookstore">Printed Book</Link>
+              <Link to="/install">Install App</Link>
+              <Link to="/contact">Contact</Link>
+              <Link to="/privacy">Privacy</Link>
+              <Link to="/terms">Terms</Link>
+            </div>
+          </nav>
+
+          <div className="footer-contact-block">
+            <WhatsAppSupport />
+            <p className="footer-copyright">
+              © 2027 {config.settings.organizationName}
+            </p>
+            <p className="footer-contact-meta">
+              <span>
+                {config.settings.contactEmail} · {config.settings.contactAddress}
+              </span>
+            </p>
+          </div>
+        </div>
+      </footer>
+    );
+  }
   return (
     <footer className="marketing-footer">
       <div className="container footer-inner">
@@ -225,7 +265,13 @@ export function Footer() {
   );
 }
 
-export function PublicLayout({ children }: { children: ReactNode }) {
+export function PublicLayout({
+  children,
+  minimal = false,
+}: {
+  children: ReactNode;
+  minimal?: boolean;
+}) {
   const isStandalone = useIsStandalonePwa();
   const isCompact = useIsCompactViewport();
   const showFooter = !isStandalone && !isCompact;
@@ -235,11 +281,11 @@ export function PublicLayout({ children }: { children: ReactNode }) {
       <a href="#main" className="skip-link">
         Skip to main content
       </a>
-      <Header />
+      <Header minimal={minimal} />
       <main id="main" className="app-main" tabIndex={-1}>
         {children}
       </main>
-      {showFooter && <Footer />}
+      {showFooter && <Footer minimal={minimal} />}
     </div>
   );
 }

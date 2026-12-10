@@ -332,7 +332,7 @@ test.describe("End-to-End Production Workflows", () => {
     await expect(page.locator(".preview-bar")).toHaveCount(0);
     await expect(page.getByText(/quick-login|demo mode/i)).toHaveCount(0);
 
-    // Verify owner's approved homepage headline, organization, and simplified 2-option offering
+    // Verify owner's approved simplified homepage: hero, Online Access payment card, compact printed book card, and removed bloated sections
     await expect(
       page.getByRole("heading", {
         level: 1,
@@ -342,9 +342,13 @@ test.describe("End-to-End Production Workflows", () => {
     await expect(
       page.getByText(/Cossy Teens Consult Enterprises/i).first(),
     ).toBeVisible();
-    await expect(
-      page.getByRole("heading", { name: /One devotional\. Two ways to grow\./i }),
-    ).toBeVisible();
+    await expect(page.getByTestId("online-access-payment-card")).toBeVisible();
+    await expect(page.locator(".home-printed-card")).toBeVisible();
+    await expect(page.locator(".journey-strip")).toHaveCount(0);
+    await expect(page.locator(".five-step-grid")).toHaveCount(0);
+    await expect(page.locator(".pricing-section")).toHaveCount(0);
+    await expect(page.locator(".author-band")).toHaveCount(0);
+    await expect(page.locator(".install-invite")).toHaveCount(0);
 
     // Navigate public pages
     await page.goto("/about");

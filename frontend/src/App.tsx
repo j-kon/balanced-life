@@ -217,7 +217,7 @@ export default function App() {
             <Route
               path="/"
               element={
-                <PublicLayout>
+                <PublicLayout minimal>
                   <HomePage />
                 </PublicLayout>
               }

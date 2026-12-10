@@ -5733,43 +5733,146 @@ main[tabindex="-1"]:focus {
   margin-block: 12px;
 }
 
-/* Simplified WhatsApp-Assisted Online Access Payment Component (strictly scoped) */
-.oa-home-section {
-  padding-top: 32px;
-  padding-bottom: 40px;
+/* Simplified Homepage & WhatsApp-Assisted Online Access Payment (strictly scoped) */
+.hero.hero-compact {
+  min-height: 0;
+  gap: 36px;
+  padding-block: 28px 24px;
 }
 
-.oa-home-heading {
-  margin-bottom: 24px;
+.hero.hero-compact .eyebrow {
+  margin-bottom: 14px;
+}
+
+.hero.hero-compact h1 {
+  font-size: clamp(2.15rem, 1.45rem + 2.4vw, 3.35rem);
+  line-height: 1.08;
+  margin-bottom: 14px;
+}
+
+.hero.hero-compact .hero-copy .lead {
+  margin-bottom: 0;
+  font-size: 0.98rem;
+  line-height: 1.6;
+}
+
+.hero.hero-compact .hero-copy .actions {
+  margin-top: 20px;
+  gap: 12px;
+}
+
+.hero.hero-compact .hero-art {
+  min-height: 290px;
+  padding-bottom: 0;
+}
+
+.hero.hero-compact .orbit {
+  width: min(290px, 100%);
+}
+
+.hero.hero-compact .book-display {
+  width: 210px;
+}
+
+.oa-home-section {
+  padding-block: 6px 24px;
+}
+
+.oa-home-section .oa-payment-card {
+  scroll-margin-top: 84px;
+}
+
+.home-printed-section {
+  padding-block: 0 36px;
+}
+
+.home-printed-card {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px 20px;
+  padding: 18px 22px;
+}
+
+.home-printed-copy {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  min-inline-size: 0;
+  flex: 1 1 260px;
+}
+
+.home-printed-icon {
+  width: 40px;
+  height: 40px;
+  border-radius: 10px;
+  background: var(--bg-surface-alt);
+  border: 1px solid var(--border);
+  color: var(--wine-ink);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+}
+
+.home-printed-copy h2 {
+  margin: 0;
+  font-size: 1.08rem;
+  line-height: 1.25;
+}
+
+.home-printed-copy p {
+  margin: 3px 0 0;
+  font-size: 0.85rem;
+  color: var(--text-muted);
+  line-height: 1.45;
+}
+
+footer.marketing-footer.marketing-footer-minimal {
+  padding-block: 24px;
+}
+
+footer.marketing-footer-minimal .footer-inner {
+  align-items: center;
+  gap: 20px 32px;
+}
+
+footer.marketing-footer-minimal .footer-links {
+  gap: 8px 16px;
 }
 
 .oa-payment-card {
   display: grid;
-  gap: 20px;
+  gap: 16px;
   max-width: 100%;
   box-sizing: border-box;
 }
 
 .oa-payment-card.oa-payment-compact {
-  padding: 22px;
+  padding: 20px 22px;
 }
 
 .oa-payment-head {
   display: grid;
-  gap: 8px;
+  gap: 6px;
+}
+
+.oa-payment-head .pill {
+  justify-self: start;
 }
 
 .oa-payment-head h3 {
   margin: 0;
-  font-size: clamp(1.3rem, 2.6vw, 1.7rem);
+  font-size: clamp(1.25rem, 1rem + 1.1vw, 1.6rem);
   line-height: 1.25;
 }
 
 .oa-payment-sub {
   margin: 0;
   color: var(--text-muted);
-  font-size: 0.92rem;
-  line-height: 1.55;
+  font-size: 0.9rem;
+  line-height: 1.5;
 }
 
 .oa-country-block {
@@ -5781,7 +5884,7 @@ main[tabindex="-1"]:focus {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  font-size: 0.8rem;
+  font-size: 0.78rem;
   font-weight: 600;
   color: var(--text-muted);
   letter-spacing: 0.02em;
@@ -5796,26 +5899,26 @@ main[tabindex="-1"]:focus {
 
 .oa-country-btn {
   display: grid;
-  gap: 3px;
+  gap: 2px;
   text-align: left;
-  padding: 12px 14px;
+  padding: 10px 13px;
   border-radius: 10px;
   border: 1.5px solid var(--border);
   background: var(--bg-surface-soft);
   color: var(--text-primary);
   cursor: pointer;
   transition: border-color 0.15s ease, background-color 0.15s ease, box-shadow 0.15s ease;
-  min-height: 54px;
+  min-height: 48px;
 }
 
 .oa-country-btn span {
   font-weight: 600;
-  font-size: 0.92rem;
+  font-size: 0.9rem;
 }
 
 .oa-country-btn small {
   color: var(--text-muted);
-  font-size: 0.78rem;
+  font-size: 0.77rem;
 }
 
 .oa-country-btn:hover {
@@ -5846,13 +5949,13 @@ main[tabindex="-1"]:focus {
   display: flex;
   align-items: flex-start;
   gap: 8px;
-  padding: 11px 13px;
+  padding: 10px 12px;
   border-radius: 8px;
   border: 1px solid var(--border);
   background: var(--bg-surface-alt);
   color: var(--text-reading);
-  font-size: 0.84rem;
-  line-height: 1.5;
+  font-size: 0.82rem;
+  line-height: 1.48;
 }
 
 .oa-bank-instructions svg {
@@ -5863,8 +5966,8 @@ main[tabindex="-1"]:focus {
 
 .oa-bank-box {
   display: grid;
-  gap: 12px;
-  padding: 18px;
+  gap: 10px;
+  padding: 15px 16px;
   border-radius: 10px;
   border: 1px solid var(--border);
   background: var(--bg-surface-soft);
@@ -5872,8 +5975,8 @@ main[tabindex="-1"]:focus {
 
 .oa-kv {
   display: grid;
-  gap: 4px;
-  padding-bottom: 12px;
+  gap: 3px;
+  padding-bottom: 10px;
   border-bottom: 1px solid var(--border);
 }
 
@@ -5883,7 +5986,7 @@ main[tabindex="-1"]:focus {
 }
 
 .oa-kv-label {
-  font-size: 0.76rem;
+  font-size: 0.74rem;
   color: var(--text-muted);
   font-weight: 500;
 }
@@ -5897,7 +6000,7 @@ main[tabindex="-1"]:focus {
 }
 
 .oa-kv-row>strong {
-  font-size: 1rem;
+  font-size: 0.98rem;
   color: var(--text-primary);
   min-width: 0;
   flex: 1 1 auto;
@@ -5914,13 +6017,13 @@ main[tabindex="-1"]:focus {
 
 .oa-whatsapp-step {
   display: grid;
-  gap: 12px;
+  gap: 10px;
 }
 
 .oa-email-label {
   display: grid;
   gap: 6px;
-  font-size: 0.88rem;
+  font-size: 0.86rem;
   font-weight: 600;
   color: var(--text-primary);
 }
@@ -5940,14 +6043,14 @@ main[tabindex="-1"]:focus {
 .oa-receipt-reminder {
   display: flex;
   align-items: flex-start;
-  gap: 10px;
-  padding: 12px 14px;
+  gap: 9px;
+  padding: 10px 12px;
   border-radius: 10px;
   border: 1px solid var(--notice-border);
   background: var(--notice-bg);
   color: var(--notice-text);
-  font-size: 0.86rem;
-  line-height: 1.5;
+  font-size: 0.84rem;
+  line-height: 1.48;
 }
 
 .oa-receipt-reminder svg {
@@ -5959,7 +6062,7 @@ main[tabindex="-1"]:focus {
   width: 100%;
   justify-content: center;
   min-height: 48px;
-  font-size: 0.96rem;
+  font-size: 0.95rem;
   gap: 10px;
 }
 
@@ -5974,8 +6077,8 @@ main[tabindex="-1"]:focus {
   gap: 8px;
   margin: 0;
   color: var(--text-muted);
-  font-size: 0.82rem;
-  line-height: 1.5;
+  font-size: 0.81rem;
+  line-height: 1.48;
 }
 
 .oa-verification-note svg {
@@ -5985,9 +6088,9 @@ main[tabindex="-1"]:focus {
 }
 
 .oa-payment-signin {
-  padding-top: 14px;
+  padding-top: 12px;
   border-top: 1px solid var(--border);
-  font-size: 0.88rem;
+  font-size: 0.86rem;
   color: var(--text-muted);
   display: flex;
   flex-wrap: wrap;
@@ -6005,17 +6108,92 @@ main[tabindex="-1"]:focus {
   gap: 5px;
 }
 
+@media (max-width: 800px) {
+  .hero.hero-compact {
+    padding-block: 20px 16px;
+    gap: 20px;
+  }
+
+  .hero.hero-compact .hero-art {
+    min-height: 230px;
+  }
+
+  .hero.hero-compact .orbit {
+    width: 225px;
+  }
+
+  .hero.hero-compact .book-display {
+    width: 165px;
+  }
+}
+
 @media (max-width: 640px) {
-  .oa-payment-card {
-    padding: 18px;
-    gap: 16px;
+  .hero.hero-compact {
+    padding-block: 16px 14px;
+    gap: 18px;
+  }
+
+  .hero.hero-compact h1 {
+    font-size: clamp(1.85rem, 1.25rem + 3vw, 2.35rem);
+    margin-bottom: 10px;
+  }
+
+  .hero.hero-compact .eyebrow {
+    margin-bottom: 10px;
+  }
+
+  .hero.hero-compact .hero-copy .lead {
+    font-size: 0.92rem;
+    max-width: 100%;
+  }
+
+  .hero.hero-compact .hero-copy .actions {
+    margin-top: 14px;
+    gap: 10px;
+  }
+
+  .hero.hero-compact .hero-art {
+    width: 205px;
+    min-height: 215px;
+  }
+
+  .hero.hero-compact .orbit {
+    width: 200px;
+  }
+
+  .hero.hero-compact .book-display {
+    width: 148px;
+  }
+
+  .oa-home-section {
+    padding-block: 4px 16px;
+  }
+
+  .oa-payment-card,
+  .oa-payment-card.oa-payment-compact {
+    padding: 16px;
+    gap: 14px;
   }
 
   .oa-bank-box {
-    padding: 14px;
+    padding: 13px;
   }
 
   .oa-country-tabs {
     grid-template-columns: 1fr;
+    gap: 8px;
+  }
+
+  .home-printed-section {
+    padding-block: 0 28px;
+  }
+
+  .home-printed-card {
+    padding: 15px 16px;
+  }
+
+  .home-printed-card .button {
+    width: 100%;
+    justify-content: center;
   }
 }

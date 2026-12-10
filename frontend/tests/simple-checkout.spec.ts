@@ -139,8 +139,20 @@ for (const width of [320, 390, 768, 1280]) {
       await route.fulfill({ json: {} });
     });
 
-    // 1. Homepage: Nigeria is selected by default; all 3 countries are visible
+    // 1. Homepage: simplified layout (shortened hero, payment card immediately after hero, compact printed book card, no removed sections)
     await page.goto("/");
+    await expect(page.locator(".hero.hero-compact .real-cover")).toBeVisible();
+    await expect(page.getByRole("link", { name: /Get Online Access/i })).toBeVisible();
+    await expect(page.getByRole("link", { name: /Read Free Sample/i })).toBeVisible();
+    await expect(page.locator(".home-printed-card")).toBeVisible();
+    await expect(page.locator(".home-printed-card").getByRole("link", { name: /Order Printed Book/i })).toBeVisible();
+    await expect(page.locator(".journey-strip")).toHaveCount(0);
+    await expect(page.locator(".five-step-grid")).toHaveCount(0);
+    await expect(page.locator(".pricing-section")).toHaveCount(0);
+    await expect(page.locator(".author-band")).toHaveCount(0);
+    await expect(page.locator(".install-invite")).toHaveCount(0);
+    await expect(page.locator(".upcoming-banner")).toHaveCount(0);
+
     const homeCard = page.getByTestId("online-access-payment-card");
     await expect(homeCard).toBeVisible();
 
