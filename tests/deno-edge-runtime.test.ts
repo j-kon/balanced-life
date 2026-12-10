@@ -366,27 +366,36 @@ denoTest("5. Simplified Online Access payment config enforces completeness and f
     assert.equal(formatCurrencyAmount(300, "USD"), "$3");
     assert.equal(formatCurrencyAmount(350, "GBP"), "£3.50");
 
-    assert.equal(
-      isBankAccountCompleteForCustomer({
+    const usCheck = isBankAccountCompleteForCustomer(
+      {
         country: "US",
-        bank_name: "US Bank",
-        account_name: "Cossy Teens",
-        account_number: "12345678",
-        routing_number: "",
-      }),
+        currency: "USD",
+        bankName: "US Bank",
+        accountName: "Cossy Teens",
+        accountNumber: "12345678",
+        routingNumber: "",
+      },
+      300,
+    );
+    assert.equal(
+      usCheck.complete,
       false,
       "US account without routing number must be considered incomplete",
     );
-    assert.equal(
-      isBankAccountCompleteForCustomer({
+    assert.ok(usCheck.missingFields.includes("US routing number"));
+
+    const gbCheck = isBankAccountCompleteForCustomer(
+      {
         country: "GB",
-        bank_name: "UK Bank",
-        account_name: "Cossy Teens",
-        account_number: "12345678",
-        sort_code: "04-00-75",
-      }),
-      true,
+        currency: "GBP",
+        bankName: "UK Bank",
+        accountName: "Cossy Teens",
+        accountNumber: "12345678",
+        sortCode: "04-00-75",
+      },
+      300,
     );
+    assert.equal(gbCheck.complete, true);
 
     const cfg = buildOnlineAccessPaymentConfig(
       {
@@ -398,7 +407,7 @@ denoTest("5. Simplified Online Access payment config enforces completeness and f
         bankTransferEnabled: true,
         whatsappSupportNumber: "+2349055002143",
         whatsappSupportDisplay: "0905 500 2143",
-      },
+      } as Parameters<typeof buildOnlineAccessPaymentConfig>[0],
       [
         {
           id: 1,
