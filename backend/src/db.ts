@@ -151,8 +151,8 @@ export const DEFAULT_SETTINGS: Record<string, string> = {
   hardcoverNote:
     "Printed copies of the 2027 edition are available at ₦5,000 for individual readers, parents, schools, churches, and youth organizations.",
   digitalEditionPriceKobo: "350000",
-  digitalPriceUsdCents: "300",
-  digitalPriceGbpPence: "",
+  digitalPriceUsdCents: "500",
+  digitalPriceGbpPence: "400",
   digitalEditionAvailability: "available",
   digitalEditionScope: "edition_2027",
   digitalAccessDurationMonths: "12",

@@ -119,9 +119,9 @@ export function ManualPaymentActivationCard({
     if (next === "NG") {
       setAmountMajor(String((s?.digitalEditionPriceKobo || 350000) / 100));
     } else if (next === "US") {
-      setAmountMajor(s?.digitalPriceUsdCents ? String(s.digitalPriceUsdCents / 100) : "3");
+      setAmountMajor(s?.digitalPriceUsdCents ? (s.digitalPriceUsdCents / 100).toFixed(2) : "5.00");
     } else {
-      setAmountMajor(s?.digitalPriceGbpPence ? String(s.digitalPriceGbpPence / 100) : "");
+      setAmountMajor(s?.digitalPriceGbpPence ? (s.digitalPriceGbpPence / 100).toFixed(2) : "4.00");
     }
   };
 

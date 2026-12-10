@@ -5,6 +5,7 @@ import {
   Check,
   Copy,
   Globe,
+  Info,
   Landmark,
   LogIn,
   MessageCircle,
@@ -16,6 +17,16 @@ import { formatCurrency } from "../api";
 import type { OnlineAccessPaymentCountryOption } from "../types";
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+const CANONICAL_COUNTRIES: Array<{
+  country: "NG" | "US" | "GB";
+  countryName: string;
+  currency: "NGN" | "USD" | "GBP";
+}> = [
+  { country: "NG", countryName: "Nigeria", currency: "NGN" },
+  { country: "US", countryName: "United States", currency: "USD" },
+  { country: "GB", countryName: "United Kingdom", currency: "GBP" },
+];
 
 export function buildOnlineAccessWhatsAppMessage(params: {
   email: string;
@@ -44,13 +55,44 @@ export function OnlineAccessPaymentCard({
   const { config, user, toast } = useApp();
   const paymentCfg = config.onlineAccessPayment;
 
+  // Always present Nigeria, United States, and United Kingdom in canonical order (Nigeria first)
   const countries: OnlineAccessPaymentCountryOption[] = useMemo(() => {
-    if (paymentCfg && Array.isArray(paymentCfg.countries)) {
-      return paymentCfg.countries;
-    }
-    return [];
+    const incoming = Array.isArray(paymentCfg?.countries) ? paymentCfg.countries : [];
+    return CANONICAL_COUNTRIES.map((meta) => {
+      const match = incoming.find((c) => c.country === meta.country);
+      if (match) {
+        const isAvailable =
+          match.available !== undefined
+            ? Boolean(match.available && match.bankAccount && match.priceMinor && match.priceMinor > 0)
+            : Boolean(match.bankAccount && match.priceMinor && match.priceMinor > 0);
+        return {
+          ...match,
+          country: meta.country,
+          countryName: match.countryName || meta.countryName,
+          currency: match.currency || meta.currency,
+          available: isAvailable,
+          unavailableReason:
+            match.unavailableReason ||
+            (isAvailable
+              ? ""
+              : `${meta.countryName} (${meta.currency}) bank transfer account is temporarily unavailable.`),
+          bankAccount: isAvailable ? match.bankAccount : null,
+        };
+      }
+      return {
+        country: meta.country,
+        countryName: meta.countryName,
+        currency: meta.currency,
+        available: false,
+        unavailableReason: `${meta.countryName} (${meta.currency}) bank transfer account is temporarily unavailable. Please select another available country or contact us on WhatsApp.`,
+        priceMinor: null,
+        formattedPrice: "",
+        bankAccount: null,
+      };
+    });
   }, [paymentCfg]);
 
+  // Nigeria must always be selected by default on initial page load
   const [selectedCountry, setSelectedCountry] = useState<"NG" | "US" | "GB">("NG");
   const [email, setEmail] = useState(user?.email || "");
   const [emailTouched, setEmailTouched] = useState(false);
@@ -63,14 +105,9 @@ export function OnlineAccessPaymentCard({
     }
   }, [user?.email, email]);
 
-  useEffect(() => {
-    if (countries.length > 0 && !countries.some((c) => c.country === selectedCountry)) {
-      setSelectedCountry(countries[0].country);
-    }
-  }, [countries, selectedCountry]);
-
   const activeOption =
-    countries.find((c) => c.country === selectedCountry) || countries[0] || null;
+    countries.find((c) => c.country === selectedCountry) || countries[0];
+  const anyCountryAvailable = countries.some((c) => c.available);
   const durationMonths =
     paymentCfg?.durationMonths || config.settings.digitalAccessDurationMonths || 12;
   const whatsappDigits =
@@ -94,7 +131,7 @@ export function OnlineAccessPaymentCard({
     }
   };
 
-  if (!paymentCfg?.enabled || !activeOption) {
+  if (!paymentCfg?.enabled || !anyCountryAvailable) {
     return (
       <div className="panel oa-payment-card" id={id}>
         <div className="oa-payment-head">
@@ -124,30 +161,46 @@ export function OnlineAccessPaymentCard({
     );
   }
 
+  const isSelectedAvailable = Boolean(
+    activeOption.available && activeOption.bankAccount && activeOption.priceMinor && activeOption.priceMinor > 0,
+  );
+  const bank = isSelectedAvailable ? activeOption.bankAccount : null;
+
   const formattedAmount =
     activeOption.formattedPrice ||
-    formatCurrency(activeOption.priceMinor, activeOption.currency);
-  const amountCopyValue =
-    activeOption.priceMinor % 100 === 0
+    (activeOption.priceMinor ? formatCurrency(activeOption.priceMinor, activeOption.currency) : "");
+  const amountCopyValue = activeOption.priceMinor
+    ? activeOption.currency === "NGN" && activeOption.priceMinor % 100 === 0
       ? String(activeOption.priceMinor / 100)
-      : (activeOption.priceMinor / 100).toFixed(2);
+      : (activeOption.priceMinor / 100).toFixed(2)
+    : "";
 
-  const whatsappMessage = buildOnlineAccessWhatsAppMessage({
-    email: cleanEmail || "[your-email@example.com]",
-    countryName: activeOption.countryName,
-    currency: activeOption.currency,
-    formattedAmount,
-  });
-  const whatsappUrl = `https://wa.me/${whatsappDigits}?text=${encodeURIComponent(whatsappMessage)}`;
+  const whatsappMessage = isSelectedAvailable
+    ? buildOnlineAccessWhatsAppMessage({
+        email: cleanEmail || "[your-email@example.com]",
+        countryName: activeOption.countryName,
+        currency: activeOption.currency,
+        formattedAmount,
+      })
+    : "";
+  const whatsappUrl = isSelectedAvailable
+    ? `https://wa.me/${whatsappDigits}?text=${encodeURIComponent(whatsappMessage)}`
+    : "";
 
   const handleOpenWhatsApp = () => {
     setEmailTouched(true);
-    if (!emailValid) return;
+    if (!emailValid || !isSelectedAvailable) return;
     setHandoffNotice(true);
     window.open(whatsappUrl, "_blank", "noopener,noreferrer");
   };
 
-  const bank = activeOption.bankAccount;
+  const supportWhatsappUrl = `https://wa.me/${whatsappDigits}?text=${encodeURIComponent(
+    `Hello, I would like to inquire about paying in ${activeOption.currency} (${activeOption.countryName}) for The Balanced Life Devotional 2027 Online Access.`,
+  )}`;
+
+  const headingTitle = isSelectedAvailable
+    ? `Get 2027 Online Access · ${formattedAmount}`
+    : `Get 2027 Online Access · ${activeOption.countryName} (${activeOption.currency})`;
 
   return (
     <div
@@ -159,15 +212,24 @@ export function OnlineAccessPaymentCard({
         <span className="pill">
           <Landmark size={13} aria-hidden="true" /> WhatsApp-Assisted Bank Transfer
         </span>
-        <h3>Get 2027 Online Access · {formattedAmount}</h3>
+        <h3>{headingTitle}</h3>
         <p className="oa-payment-sub">
-          No registration or login required before payment. Transfer{" "}
-          <strong>{formattedAmount}</strong> ({activeOption.currency}) for{" "}
-          {durationMonths} calendar months of online access, then send your receipt on WhatsApp.
+          {isSelectedAvailable ? (
+            <>
+              No registration or login required before payment. Transfer{" "}
+              <strong>{formattedAmount}</strong> ({activeOption.currency}) for{" "}
+              {durationMonths} calendar months of online access, then send your receipt on WhatsApp.
+            </>
+          ) : (
+            <>
+              Select an available payment country below to view official bank transfer details for{" "}
+              {durationMonths} calendar months of online access.
+            </>
+          )}
         </p>
       </div>
 
-      {/* Country Selector (only enabled & complete countries are shown) */}
+      {/* Country Selector: Always displays Nigeria, United States, and United Kingdom (Nigeria selected by default) */}
       <div className="oa-country-block">
         <span className="oa-field-label" id="oa-country-label">
           <Globe size={14} aria-hidden="true" /> Payment Country
@@ -179,21 +241,30 @@ export function OnlineAccessPaymentCard({
         >
           {countries.map((opt) => {
             const active = opt.country === activeOption.country;
+            const available = Boolean(opt.available && opt.bankAccount);
+            const optPrice =
+              opt.formattedPrice ||
+              (opt.priceMinor ? formatCurrency(opt.priceMinor, opt.currency) : "");
             return (
               <button
                 key={opt.country}
                 type="button"
                 role="radio"
                 aria-checked={active}
-                className={`oa-country-btn${active ? " active" : ""}`}
+                data-country={opt.country}
+                data-available={available ? "true" : "false"}
+                className={`oa-country-btn${active ? " active" : ""}${!available ? " unavailable" : ""}`}
                 onClick={() => {
                   setSelectedCountry(opt.country);
+                  setCopiedKey("");
                   setHandoffNotice(false);
                 }}
               >
                 <span>{opt.countryName}</span>
                 <small>
-                  {opt.currency} · {opt.formattedPrice}
+                  {available
+                    ? `${opt.currency} · ${optPrice}`
+                    : `${opt.currency} · Temporarily unavailable`}
                 </small>
               </button>
             );
@@ -201,206 +272,249 @@ export function OnlineAccessPaymentCard({
         </div>
       </div>
 
-      {/* Dynamic Bank Account Details with Copy Buttons */}
-      <div className="oa-bank-box" aria-label={`${activeOption.countryName} bank transfer details`}>
-        <div className="oa-kv">
-          <span className="oa-kv-label">Amount to Transfer ({activeOption.currency})</span>
-          <div className="oa-kv-row">
-            <strong>{formattedAmount}</strong>
-            <button
-              type="button"
-              className="button outline small oa-copy-btn"
-              onClick={() => copyValue("amount", "Amount", amountCopyValue)}
-            >
-              {copiedKey === "amount" ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}{" "}
-              {copiedKey === "amount" ? "Copied" : "Copy"}
-            </button>
-          </div>
-        </div>
-
-        <div className="oa-kv">
-          <span className="oa-kv-label">Bank Name</span>
-          <div className="oa-kv-row">
-            <strong>{bank.bankName}</strong>
-            <button
-              type="button"
-              className="button outline small oa-copy-btn"
-              onClick={() => copyValue("bankName", "Bank name", bank.bankName)}
-            >
-              {copiedKey === "bankName" ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}{" "}
-              {copiedKey === "bankName" ? "Copied" : "Copy"}
-            </button>
-          </div>
-        </div>
-
-        <div className="oa-kv">
-          <span className="oa-kv-label">Account Name</span>
-          <div className="oa-kv-row">
-            <strong>{bank.accountName}</strong>
-            <button
-              type="button"
-              className="button outline small oa-copy-btn"
-              onClick={() => copyValue("accountName", "Account name", bank.accountName)}
-            >
-              {copiedKey === "accountName" ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}{" "}
-              {copiedKey === "accountName" ? "Copied" : "Copy"}
-            </button>
-          </div>
-        </div>
-
-        {activeOption.country === "US" && bank.routingNumber && (
-          <div className="oa-kv">
-            <span className="oa-kv-label">Routing Number (ABA)</span>
-            <div className="oa-kv-row">
-              <strong className="mono">{bank.routingNumber}</strong>
-              <button
-                type="button"
-                className="button outline small oa-copy-btn"
-                onClick={() => copyValue("routingNumber", "Routing number", bank.routingNumber)}
-              >
-                {copiedKey === "routingNumber" ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}{" "}
-                {copiedKey === "routingNumber" ? "Copied" : "Copy"}
-              </button>
+      {isSelectedAvailable && bank ? (
+        <>
+          {/* Dynamic Bank Account Details with Copy Buttons */}
+          <div className="oa-bank-box" aria-label={`${activeOption.countryName} bank transfer details`}>
+            <div className="oa-kv">
+              <span className="oa-kv-label">Amount to Transfer ({activeOption.currency})</span>
+              <div className="oa-kv-row">
+                <strong>{formattedAmount}</strong>
+                <button
+                  type="button"
+                  className="button outline small oa-copy-btn"
+                  onClick={() => copyValue("amount", "Amount", amountCopyValue)}
+                >
+                  {copiedKey === "amount" ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}{" "}
+                  {copiedKey === "amount" ? "Copied" : "Copy"}
+                </button>
+              </div>
             </div>
-          </div>
-        )}
 
-        {activeOption.country === "GB" && bank.sortCode && (
-          <div className="oa-kv">
-            <span className="oa-kv-label">Sort Code</span>
-            <div className="oa-kv-row">
-              <strong className="mono">{bank.sortCode}</strong>
-              <button
-                type="button"
-                className="button outline small oa-copy-btn"
-                onClick={() => copyValue("sortCode", "Sort code", bank.sortCode)}
-              >
-                {copiedKey === "sortCode" ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}{" "}
-                {copiedKey === "sortCode" ? "Copied" : "Copy"}
-              </button>
+            <div className="oa-kv">
+              <span className="oa-kv-label">Bank Name</span>
+              <div className="oa-kv-row">
+                <strong>{bank.bankName}</strong>
+                <button
+                  type="button"
+                  className="button outline small oa-copy-btn"
+                  onClick={() => copyValue("bankName", "Bank name", bank.bankName)}
+                >
+                  {copiedKey === "bankName" ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}{" "}
+                  {copiedKey === "bankName" ? "Copied" : "Copy"}
+                </button>
+              </div>
             </div>
-          </div>
-        )}
 
-        <div className="oa-kv">
-          <span className="oa-kv-label">Account Number</span>
-          <div className="oa-kv-row">
-            <strong className="mono">{bank.accountNumber}</strong>
-            <button
-              type="button"
-              className="button outline small oa-copy-btn"
-              onClick={() => copyValue("accountNumber", "Account number", bank.accountNumber)}
-            >
-              {copiedKey === "accountNumber" ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}{" "}
-              {copiedKey === "accountNumber" ? "Copied" : "Copy"}
-            </button>
-          </div>
-        </div>
-
-        {bank.accountType && (
-          <div className="oa-kv">
-            <span className="oa-kv-label">Account Type</span>
-            <strong>{bank.accountType}</strong>
-          </div>
-        )}
-
-        {bank.iban && (
-          <div className="oa-kv">
-            <span className="oa-kv-label">IBAN</span>
-            <div className="oa-kv-row">
-              <strong className="mono">{bank.iban}</strong>
-              <button
-                type="button"
-                className="button outline small oa-copy-btn"
-                onClick={() => copyValue("iban", "IBAN", bank.iban)}
-              >
-                {copiedKey === "iban" ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}{" "}
-                {copiedKey === "iban" ? "Copied" : "Copy"}
-              </button>
+            <div className="oa-kv">
+              <span className="oa-kv-label">Account Name</span>
+              <div className="oa-kv-row">
+                <strong>{bank.accountName}</strong>
+                <button
+                  type="button"
+                  className="button outline small oa-copy-btn"
+                  onClick={() => copyValue("accountName", "Account name", bank.accountName)}
+                >
+                  {copiedKey === "accountName" ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}{" "}
+                  {copiedKey === "accountName" ? "Copied" : "Copy"}
+                </button>
+              </div>
             </div>
-          </div>
-        )}
 
-        {bank.swiftBic && (
-          <div className="oa-kv">
-            <span className="oa-kv-label">SWIFT / BIC</span>
-            <div className="oa-kv-row">
-              <strong className="mono">{bank.swiftBic}</strong>
-              <button
-                type="button"
-                className="button outline small oa-copy-btn"
-                onClick={() => copyValue("swiftBic", "SWIFT / BIC", bank.swiftBic)}
-              >
-                {copiedKey === "swiftBic" ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}{" "}
-                {copiedKey === "swiftBic" ? "Copied" : "Copy"}
-              </button>
+            {bank.routingNumber && (
+              <div className="oa-kv">
+                <span className="oa-kv-label">Routing Number (ABA)</span>
+                <div className="oa-kv-row">
+                  <strong className="mono">{bank.routingNumber}</strong>
+                  <button
+                    type="button"
+                    className="button outline small oa-copy-btn"
+                    onClick={() => copyValue("routingNumber", "Routing number", bank.routingNumber)}
+                  >
+                    {copiedKey === "routingNumber" ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}{" "}
+                    {copiedKey === "routingNumber" ? "Copied" : "Copy"}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {bank.sortCode && (
+              <div className="oa-kv">
+                <span className="oa-kv-label">Sort Code</span>
+                <div className="oa-kv-row">
+                  <strong className="mono">{bank.sortCode}</strong>
+                  <button
+                    type="button"
+                    className="button outline small oa-copy-btn"
+                    onClick={() => copyValue("sortCode", "Sort code", bank.sortCode)}
+                  >
+                    {copiedKey === "sortCode" ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}{" "}
+                    {copiedKey === "sortCode" ? "Copied" : "Copy"}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            <div className="oa-kv">
+              <span className="oa-kv-label">Account Number</span>
+              <div className="oa-kv-row">
+                <strong className="mono">{bank.accountNumber}</strong>
+                <button
+                  type="button"
+                  className="button outline small oa-copy-btn"
+                  onClick={() => copyValue("accountNumber", "Account number", bank.accountNumber)}
+                >
+                  {copiedKey === "accountNumber" ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}{" "}
+                  {copiedKey === "accountNumber" ? "Copied" : "Copy"}
+                </button>
+              </div>
             </div>
+
+            {(bank.accountType || bank.accountRailLabel) && (
+              <div className="oa-kv">
+                <span className="oa-kv-label">Account Type</span>
+                <strong>{bank.accountType || bank.accountRailLabel}</strong>
+              </div>
+            )}
+
+            {bank.iban && (
+              <div className="oa-kv">
+                <span className="oa-kv-label">IBAN</span>
+                <div className="oa-kv-row">
+                  <strong className="mono">{bank.iban}</strong>
+                  <button
+                    type="button"
+                    className="button outline small oa-copy-btn"
+                    onClick={() => copyValue("iban", "IBAN", bank.iban)}
+                  >
+                    {copiedKey === "iban" ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}{" "}
+                    {copiedKey === "iban" ? "Copied" : "Copy"}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {bank.swiftBic && (
+              <div className="oa-kv">
+                <span className="oa-kv-label">SWIFT / BIC</span>
+                <div className="oa-kv-row">
+                  <strong className="mono">{bank.swiftBic}</strong>
+                  <button
+                    type="button"
+                    className="button outline small oa-copy-btn"
+                    onClick={() => copyValue("swiftBic", "SWIFT / BIC", bank.swiftBic)}
+                  >
+                    {copiedKey === "swiftBic" ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}{" "}
+                    {copiedKey === "swiftBic" ? "Copied" : "Copy"}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {bank.instructions && (
+              <div className="oa-bank-instructions">
+                <Info size={15} aria-hidden="true" />
+                <span>{bank.instructions}</span>
+              </div>
+            )}
           </div>
-        )}
-      </div>
 
-      {/* Email Requirement & WhatsApp Receipt Handoff */}
-      <div className="oa-whatsapp-step">
-        <label className="oa-email-label">
-          <span>Your email address (for activating your Online Access) *</span>
-          <input
-            type="email"
-            autoComplete="email"
-            placeholder="you@example.com"
-            value={email}
-            onChange={(e) => {
-              setEmail(e.target.value);
-              setHandoffNotice(false);
-            }}
-            onBlur={() => setEmailTouched(true)}
-            aria-invalid={emailTouched && !emailValid}
-            required
-          />
-        </label>
-        {emailTouched && !emailValid && (
-          <p className="oa-field-error" role="alert">
-            Please enter a valid email address before opening WhatsApp so we can activate your account.
-          </p>
-        )}
-
-        <div className="oa-receipt-reminder">
-          <Paperclip size={16} aria-hidden="true" />
-          <span>
-            <strong>Important:</strong> WhatsApp will open with your payment summary pre-filled. Please{" "}
-            <strong>attach your payment receipt screenshot or PDF manually</strong> before sending the message.
-          </span>
-        </div>
-
-        <button
-          type="button"
-          className="button oa-whatsapp-cta"
-          onClick={handleOpenWhatsApp}
-          disabled={!emailValid}
-          data-whatsapp-url={emailValid ? whatsappUrl : ""}
-        >
-          <MessageCircle size={18} aria-hidden="true" />
-          <span>Send Payment Receipt on WhatsApp</span>
-        </button>
-
-        <p className="oa-verification-note">
-          <ShieldCheck size={15} aria-hidden="true" />
-          <span>
-            Official WhatsApp: <strong>{whatsappDisplay}</strong>. Your {durationMonths}-month access is activated after our team confirms cleared funds and sends your confirmation email.
-          </span>
-        </p>
-
-        {handoffNotice && (
-          <div className="notice" role="status">
-            <MessageCircle size={17} aria-hidden="true" />
-            <div>
-              <strong>WhatsApp opened for {cleanEmail}.</strong>
-              <p style={{ margin: "4px 0 0" }}>
-                Remember to attach your payment receipt before pressing send. Once verified, we will email your activation confirmation (and secure password setup instructions if you are new).
+          {/* Email Requirement & WhatsApp Receipt Handoff */}
+          <div className="oa-whatsapp-step">
+            <label className="oa-email-label">
+              <span>Your email address (for activating your Online Access) *</span>
+              <input
+                type="email"
+                autoComplete="email"
+                placeholder="you@example.com"
+                value={email}
+                onChange={(e) => {
+                  setEmail(e.target.value);
+                  setHandoffNotice(false);
+                }}
+                onBlur={() => setEmailTouched(true)}
+                aria-invalid={emailTouched && !emailValid}
+                required
+              />
+            </label>
+            {emailTouched && !emailValid && (
+              <p className="oa-field-error" role="alert">
+                Please enter a valid email address before opening WhatsApp so we can activate your account.
               </p>
+            )}
+
+            <div className="oa-receipt-reminder">
+              <Paperclip size={16} aria-hidden="true" />
+              <span>
+                <strong>Important:</strong> WhatsApp will open with your payment summary pre-filled. Please{" "}
+                <strong>attach your payment receipt screenshot or PDF manually</strong> before sending the message.
+              </span>
+            </div>
+
+            <button
+              type="button"
+              className="button oa-whatsapp-cta"
+              onClick={handleOpenWhatsApp}
+              disabled={!emailValid}
+              data-whatsapp-url={emailValid ? whatsappUrl : ""}
+            >
+              <MessageCircle size={18} aria-hidden="true" />
+              <span>Send Payment Receipt on WhatsApp</span>
+            </button>
+
+            <p className="oa-verification-note">
+              <ShieldCheck size={15} aria-hidden="true" />
+              <span>
+                Official WhatsApp: <strong>{whatsappDisplay}</strong>. Your {durationMonths}-month access is activated after our team confirms cleared funds and sends your confirmation email.
+              </span>
+            </p>
+
+            {handoffNotice && (
+              <div className="notice" role="status">
+                <MessageCircle size={17} aria-hidden="true" />
+                <div>
+                  <strong>WhatsApp opened for {cleanEmail}.</strong>
+                  <p style={{ margin: "4px 0 0" }}>
+                    Remember to attach your payment receipt before pressing send. Once verified, we will email your activation confirmation (and secure password setup instructions if you are new).
+                  </p>
+                </div>
+              </div>
+            )}
+          </div>
+        </>
+      ) : (
+        <div className="notice" role="status" data-testid="oa-country-unavailable">
+          <AlertCircle size={19} aria-hidden="true" />
+          <div style={{ display: "grid", gap: "8px" }}>
+            <strong>
+              {activeOption.countryName} ({activeOption.currency}) bank transfer is currently unavailable
+            </strong>
+            <p style={{ margin: 0 }}>
+              {activeOption.unavailableReason ||
+                `Our ${activeOption.countryName} (${activeOption.currency}) receiving account is not currently active.`}
+            </p>
+            <div className="actions" style={{ marginTop: "4px" }}>
+              {countries.some((c) => c.country === "NG" && c.available) && activeOption.country !== "NG" && (
+                <button
+                  type="button"
+                  className="button small"
+                  onClick={() => setSelectedCountry("NG")}
+                >
+                  Pay in Nigeria (NGN)
+                </button>
+              )}
+              <a
+                className="button outline small"
+                href={supportWhatsappUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                <MessageCircle size={15} aria-hidden="true" /> Ask Support on WhatsApp ({whatsappDisplay})
+              </a>
             </div>
           </div>
-        )}
-      </div>
+        </div>
+      )}
 
       {!user && (
         <div className="oa-payment-signin">

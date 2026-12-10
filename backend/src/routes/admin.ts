@@ -2923,28 +2923,41 @@ export function registerAdminRoutes(
           : country === "GB"
             ? "United Kingdom"
             : "Nigeria";
-      const missingFields =
+      const accountRail = country === "NG" ? "ng_local" : "domiciliary";
+      const accountRailLabel =
+        country === "NG"
+          ? "Nigerian Local Bank Account"
+          : "Foreign-Currency Domiciliary Account";
+      const priceMinor =
         country === "US"
-          ? ["US routing number"]
+          ? settings.digitalPriceUsdCents
           : country === "GB"
-            ? ["UK sort code", "GBP price"]
-            : [];
+            ? settings.digitalPriceGbpPence
+            : settings.digitalEditionPriceKobo;
+      const missingFields = !priceMinor || priceMinor <= 0 ? [`${acc.currency} price`] : [];
       return {
         id: idx + 1,
         country,
         countryName,
+        accountRail,
+        accountRailLabel,
         currency: acc.currency,
         bankName: acc.bankName,
         accountName: acc.accountName,
         accountNumber: acc.accountNumber,
         routingNumber: "",
         sortCode: "",
-        accountType: "",
+        accountType:
+          country === "US"
+            ? "USD Domiciliary Account"
+            : country === "GB"
+              ? "GBP Domiciliary Account"
+              : "Nigerian Local Bank Account",
         iban: "",
         swiftBic: "",
         version: 1,
         isDefault: true,
-        enabled: country === "NG" && settings.bankTransferEnabled,
+        enabled: settings.bankTransferEnabled && missingFields.length === 0,
         instructions: settings.bankTransferInstructions,
         referenced: false,
         completeForCustomer: missingFields.length === 0,
@@ -2952,24 +2965,47 @@ export function registerAdminRoutes(
         updatedAt: new Date().toISOString(),
       };
     });
-    const ngAcc = accounts.find((a) => a.country === "NG");
-    const countries =
-      settings.bankTransferEnabled && ngAcc && settings.digitalEditionPriceKobo > 0
-        ? [
-            {
-              country: "NG" as const,
-              countryName: "Nigeria",
-              currency: "NGN" as const,
-              priceMinor: settings.digitalEditionPriceKobo,
-              formattedPrice: new Intl.NumberFormat("en-NG", {
+    const countries = (["NG", "US", "GB"] as const).map((country) => {
+      const acc = accounts.find((a) => a.country === country);
+      const currency = country === "US" ? "USD" : country === "GB" ? "GBP" : "NGN";
+      const countryName =
+        country === "US"
+          ? "United States"
+          : country === "GB"
+            ? "United Kingdom"
+            : "Nigeria";
+      const priceMinor =
+        country === "US"
+          ? settings.digitalPriceUsdCents
+          : country === "GB"
+            ? settings.digitalPriceGbpPence
+            : settings.digitalEditionPriceKobo;
+      const available = Boolean(settings.bankTransferEnabled && acc?.enabled && priceMinor && priceMinor > 0);
+      const formattedPrice =
+        priceMinor && priceMinor > 0
+          ? new Intl.NumberFormat(
+              currency === "USD" ? "en-US" : currency === "GBP" ? "en-GB" : "en-NG",
+              {
                 style: "currency",
-                currency: "NGN",
-                maximumFractionDigits: 0,
-              }).format(settings.digitalEditionPriceKobo / 100),
-              bankAccount: ngAcc,
-            },
-          ]
-        : [];
+                currency,
+                minimumFractionDigits: currency === "NGN" && Number.isInteger(priceMinor / 100) ? 0 : 2,
+                maximumFractionDigits: 2,
+              },
+            ).format(priceMinor / 100)
+          : "";
+      return {
+        country,
+        countryName,
+        currency,
+        available,
+        unavailableReason: available
+          ? ""
+          : `${countryName} (${currency}) bank transfer account is temporarily unavailable.`,
+        priceMinor: priceMinor && priceMinor > 0 ? priceMinor : null,
+        formattedPrice,
+        bankAccount: available && acc ? acc : null,
+      };
+    });
     const whatsappDigits =
       (settings.whatsappSupportNumber || "+2349055002143").replace(/\D/g, "") ||
       "2349055002143";
@@ -2989,8 +3025,9 @@ export function registerAdminRoutes(
         enabled: Boolean(
           settings.digitalEditionAvailability === "available" &&
             settings.bankTransferEnabled &&
-            countries.length > 0,
+            countries.some((c) => c.available),
         ),
+        defaultCountry: "NG" as const,
         durationMonths: settings.digitalAccessDurationMonths || 12,
         whatsappNumber: settings.whatsappSupportNumber || "+2349055002143",
         whatsappDisplay: settings.whatsappSupportDisplay || "0905 500 2143",

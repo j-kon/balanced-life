@@ -157,28 +157,39 @@ export type AppSettings = {
   renewalReminderDays: number;
 };
 
+export type BankAccountRail =
+  | "ng_local"
+  | "domiciliary"
+  | "us_domestic"
+  | "uk_domestic";
+
 export type OnlineAccessPaymentCountryOption = {
   country: "NG" | "US" | "GB";
   countryName: string;
   currency: "NGN" | "USD" | "GBP";
-  priceMinor: number;
+  available?: boolean;
+  unavailableReason?: string;
+  priceMinor: number | null;
   formattedPrice: string;
   bankAccount: {
     id: number;
     bankName: string;
     accountName: string;
     accountNumber: string;
+    accountRail?: BankAccountRail;
+    accountRailLabel?: string;
     routingNumber: string;
     sortCode: string;
     accountType: string;
     iban: string;
     swiftBic: string;
     instructions: string;
-  };
+  } | null;
 };
 
 export type OnlineAccessPaymentConfig = {
   enabled: boolean;
+  defaultCountry?: "NG" | "US" | "GB";
   durationMonths: number;
   whatsappNumber: string;
   whatsappDisplay: string;

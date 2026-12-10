@@ -5833,6 +5833,34 @@ main[tabindex="-1"]:focus {
   color: var(--wine-ink);
 }
 
+.oa-country-btn.unavailable {
+  opacity: 0.8;
+  border-style: dashed;
+}
+
+.oa-country-btn.unavailable small {
+  color: var(--notice-text);
+}
+
+.oa-bank-instructions {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 11px 13px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface-alt);
+  color: var(--text-reading);
+  font-size: 0.84rem;
+  line-height: 1.5;
+}
+
+.oa-bank-instructions svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+  color: var(--gold-ink);
+}
+
 .oa-bank-box {
   display: grid;
   gap: 12px;
@@ -5868,7 +5896,7 @@ main[tabindex="-1"]:focus {
   min-width: 0;
 }
 
-.oa-kv-row > strong {
+.oa-kv-row>strong {
   font-size: 1rem;
   color: var(--text-primary);
   min-width: 0;

@@ -5,6 +5,7 @@ test.use({ serviceWorkers: "block" });
 
 const MOCK_ONLINE_ACCESS_PAYMENT = {
   enabled: true,
+  defaultCountry: "NG" as const,
   durationMonths: 12,
   whatsappNumber: "+2349055002143",
   whatsappDisplay: "0905 500 2143",
@@ -14,6 +15,8 @@ const MOCK_ONLINE_ACCESS_PAYMENT = {
       country: "NG" as const,
       countryName: "Nigeria",
       currency: "NGN" as const,
+      available: true,
+      unavailableReason: "",
       priceMinor: 350000,
       formattedPrice: "₦3,500",
       bankAccount: {
@@ -21,9 +24,11 @@ const MOCK_ONLINE_ACCESS_PAYMENT = {
         bankName: "Access Bank",
         accountName: "Cossy Teens Consult Enterprises",
         accountNumber: "1996043204",
+        accountRail: "ng_local" as const,
+        accountRailLabel: "Nigerian Local Bank Account",
         routingNumber: "",
         sortCode: "",
-        accountType: "",
+        accountType: "Nigerian Local Bank Account",
         iban: "",
         swiftBic: "",
         instructions: "",
@@ -33,27 +38,59 @@ const MOCK_ONLINE_ACCESS_PAYMENT = {
       country: "US" as const,
       countryName: "United States",
       currency: "USD" as const,
-      priceMinor: 300,
-      formattedPrice: "$3",
+      available: true,
+      unavailableReason: "",
+      priceMinor: 500,
+      formattedPrice: "$5.00",
       bankAccount: {
         id: 2,
-        bankName: "Community Federal Savings Bank",
-        accountName: "Cossy Teens Consult Enterprises",
-        accountNumber: "8392019482",
-        routingNumber: "026073150",
+        bankName: "Access Bank",
+        accountName: "Cossy Teens Consult",
+        accountNumber: "2002256283",
+        accountRail: "domiciliary" as const,
+        accountRailLabel: "Foreign-Currency Domiciliary Account",
+        routingNumber: "",
         sortCode: "",
-        accountType: "Checking",
+        accountType: "USD Domiciliary Account",
         iban: "",
         swiftBic: "",
-        instructions: "",
+        instructions:
+          "Transfer $5.00 (USD) to this Access Bank USD Domiciliary Account, then send your payment receipt on WhatsApp for verification.",
+      },
+    },
+    {
+      country: "GB" as const,
+      countryName: "United Kingdom",
+      currency: "GBP" as const,
+      available: true,
+      unavailableReason: "",
+      priceMinor: 400,
+      formattedPrice: "£4.00",
+      bankAccount: {
+        id: 3,
+        bankName: "Access Bank",
+        accountName: "Cossy Teens Consult",
+        accountNumber: "2002391667",
+        accountRail: "domiciliary" as const,
+        accountRailLabel: "Foreign-Currency Domiciliary Account",
+        routingNumber: "",
+        sortCode: "",
+        accountType: "GBP Domiciliary Account",
+        iban: "",
+        swiftBic: "",
+        instructions:
+          "Transfer £4.00 (GBP) to this Access Bank GBP Domiciliary Account, then send your payment receipt on WhatsApp for verification.",
       },
     },
   ],
 };
 
 for (const width of [320, 390, 768, 1280]) {
-  test(`Simplified WhatsApp Online Access payment on Homepage and Digital Edition at ${width}px`, async ({ page }) => {
+  test(`All 3 countries (NG default, US $5.00, UK £4.00) on Homepage, Digital Edition and My Online Access at ${width}px`, async ({
+    page,
+  }) => {
     await page.setViewportSize({ width, height: 900 });
+    let signedIn = false;
 
     await page.route("**/api/v1/**", async (route) => {
       const path = new URL(route.request().url()).pathname.replace("/api/v1", "");
@@ -64,7 +101,8 @@ for (const width of [320, 390, 768, 1280]) {
             settings: {
               ...defaultConfig.settings,
               bankTransferEnabled: true,
-              digitalPriceUsdCents: 300,
+              digitalPriceUsdCents: 500,
+              digitalPriceGbpPence: 400,
             },
             onlineAccessPayment: MOCK_ONLINE_ACCESS_PAYMENT,
             payments: { configured: true, mode: "live", provider: "bank_transfer", publicKey: null },
@@ -73,62 +111,99 @@ for (const width of [320, 390, 768, 1280]) {
         return;
       }
       if (path === "/auth/me") {
-        await route.fulfill({ json: { user: null } });
+        await route.fulfill({
+          json: {
+            user: signedIn
+              ? {
+                  id: 42,
+                  name: "Reader Demo",
+                  email: "reader.demo@example.com",
+                  role: "reader",
+                  status: "active",
+                  onboardingCompletedAt: "2026-12-01T00:00:00.000Z",
+                  createdAt: "2026-12-01T00:00:00.000Z",
+                }
+              : null,
+          },
+        });
+        return;
+      }
+      if (path === "/me/digital-edition") {
+        await route.fulfill({ json: { active: false, entitlement: null, purchases: [] } });
+        return;
+      }
+      if (path === "/me/subscription") {
+        await route.fulfill({ json: { subscription: null, payments: [], printedOrders: [] } });
         return;
       }
       await route.fulfill({ json: {} });
     });
 
-    // 1. Homepage prominently displays Online Access payment details without requiring login
+    // 1. Homepage: Nigeria is selected by default; all 3 countries are visible
     await page.goto("/");
     const homeCard = page.getByTestId("online-access-payment-card");
     await expect(homeCard).toBeVisible();
+
+    const ngRadio = homeCard.getByRole("radio", { name: /Nigeria/i });
+    const usRadio = homeCard.getByRole("radio", { name: /United States/i });
+    const gbRadio = homeCard.getByRole("radio", { name: /United Kingdom/i });
+    await expect(ngRadio).toHaveAttribute("aria-checked", "true");
+    await expect(usRadio).toBeVisible();
+    await expect(gbRadio).toBeVisible();
+
     await expect(homeCard.getByText("1996043204")).toBeVisible();
     await expect(homeCard.getByText("Cossy Teens Consult Enterprises")).toBeVisible();
     await expect(homeCard.getByText("₦3,500").first()).toBeVisible();
-
-    // Incomplete/disabled United Kingdom option must NOT be displayed
-    await expect(homeCard.getByRole("radio", { name: /United Kingdom/i })).toHaveCount(0);
-
-    // Existing subscriber sign-in option is retained
     await expect(homeCard.getByRole("link", { name: /Sign in/i })).toBeVisible();
 
-    // Switch to United States -> dynamically displays USD price, routing number & account number
-    await homeCard.getByRole("radio", { name: /United States/i }).click();
-    await expect(homeCard.getByText("$3").first()).toBeVisible();
-    await expect(homeCard.getByText("026073150")).toBeVisible();
-    await expect(homeCard.getByText("8392019482")).toBeVisible();
-
-    // WhatsApp CTA stays disabled until a valid email address is entered
+    // Email validation required before opening WhatsApp
     const waBtn = homeCard.getByRole("button", { name: /Send Payment Receipt on WhatsApp/i });
     await expect(waBtn).toBeDisabled();
-    await homeCard.getByLabel(/Your email address/i).fill("invalid-email");
-    await homeCard.getByLabel(/Your email address/i).blur();
-    await expect(homeCard.getByRole("alert")).toBeVisible();
-    await expect(waBtn).toBeDisabled();
-
-    // Enter valid email -> WhatsApp URL contains email, country, currency, and expected amount + receipt instruction
-    await homeCard.getByLabel(/Your email address/i).fill("reader.us@example.com");
+    await homeCard.getByLabel(/Your email address/i).fill("reader.intl@example.com");
     await expect(waBtn).toBeEnabled();
-    const waHref = await waBtn.getAttribute("data-whatsapp-url");
-    expect(waHref).toContain("https://wa.me/2349055002143?text=");
-    const decodedText = decodeURIComponent(waHref!.split("?text=")[1]);
-    expect(decodedText).toContain("reader.us@example.com");
+
+    // Verify Nigeria WhatsApp message
+    let decodedText = decodeURIComponent((await waBtn.getAttribute("data-whatsapp-url"))!.split("?text=")[1]);
+    expect(decodedText).toContain("reader.intl@example.com");
+    expect(decodedText).toContain("Nigeria");
+    expect(decodedText).toContain("NGN");
+    expect(decodedText).toContain("₦3,500");
+
+    // Switch to United States -> $5.00, Access Bank 2002256283, Cossy Teens Consult, USD Domiciliary Account
+    await usRadio.click();
+    await expect(usRadio).toHaveAttribute("aria-checked", "true");
+    await expect(homeCard.getByText("$5.00").first()).toBeVisible();
+    await expect(homeCard.getByText("2002256283")).toBeVisible();
+    await expect(homeCard.getByText("Cossy Teens Consult", { exact: true })).toBeVisible();
+    await expect(homeCard.getByText("USD Domiciliary Account").first()).toBeVisible();
+    decodedText = decodeURIComponent((await waBtn.getAttribute("data-whatsapp-url"))!.split("?text=")[1]);
     expect(decodedText).toContain("United States");
     expect(decodedText).toContain("USD");
-    expect(decodedText).toContain("$3");
-    await expect(homeCard.getByText(/attach your payment receipt/i)).toBeVisible();
+    expect(decodedText).toContain("$5.00");
 
-    // No horizontal overflow on Homepage
+    // Switch to United Kingdom -> £4.00, Access Bank 2002391667, Cossy Teens Consult, GBP Domiciliary Account
+    await gbRadio.click();
+    await expect(gbRadio).toHaveAttribute("aria-checked", "true");
+    await expect(homeCard.getByText("£4.00").first()).toBeVisible();
+    await expect(homeCard.getByText("2002391667")).toBeVisible();
+    await expect(homeCard.getByText("GBP Domiciliary Account").first()).toBeVisible();
+    decodedText = decodeURIComponent((await waBtn.getAttribute("data-whatsapp-url"))!.split("?text=")[1]);
+    expect(decodedText).toContain("United Kingdom");
+    expect(decodedText).toContain("GBP");
+    expect(decodedText).toContain("£4.00");
+
+    await expect(homeCard.getByText(/attach your payment receipt/i)).toBeVisible();
     const homeOverflow = await page.evaluate(
       () => document.documentElement.scrollWidth > window.innerWidth + 1,
     );
     expect(homeOverflow).toBe(false);
 
-    // 2. Digital Edition page uses the same WhatsApp payment card (old checkout removed) & preserves 72% book cover arch
+    // 2. Digital Edition page: Nigeria default, all 3 countries work, old checkout removed, 72% book cover arch intact
     await page.goto("/digital-edition");
     await expect(page.getByRole("button", { name: "Show bank details" })).toHaveCount(0);
-    await expect(page.getByTestId("online-access-payment-card")).toBeVisible();
+    const digCard = page.getByTestId("online-access-payment-card");
+    await expect(digCard).toBeVisible();
+    await expect(digCard.getByRole("radio", { name: /Nigeria/i })).toHaveAttribute("aria-checked", "true");
     await expect(page.locator(".store-art")).toBeVisible();
     await expect(page.locator(".store-art .real-cover")).toBeVisible();
 
@@ -181,5 +256,67 @@ for (const width of [320, 390, 768, 1280]) {
       copyAligned: true,
       coverAlignedInArch: true,
     });
+
+    // 3. My Online Access (/subscription) for signed-in reader shows all 3 countries with Nigeria default
+    signedIn = true;
+    await page.goto("/subscription");
+    const subCard = page.getByTestId("online-access-payment-card");
+    await expect(subCard).toBeVisible();
+    await expect(subCard.getByRole("radio", { name: /Nigeria/i })).toHaveAttribute("aria-checked", "true");
+    await subCard.getByRole("radio", { name: /United Kingdom/i }).click();
+    await expect(subCard.getByText("2002391667")).toBeVisible();
+    await expect(subCard.getByText("£4.00").first()).toBeVisible();
   });
 }
+
+test("Unavailable country is clearly identified in selector rather than silently hidden", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.route("**/api/v1/**", async (route) => {
+    const path = new URL(route.request().url()).pathname.replace("/api/v1", "");
+    if (path === "/config") {
+      await route.fulfill({
+        json: {
+          ...defaultConfig,
+          settings: { ...defaultConfig.settings, bankTransferEnabled: true },
+          onlineAccessPayment: {
+            ...MOCK_ONLINE_ACCESS_PAYMENT,
+            countries: [
+              MOCK_ONLINE_ACCESS_PAYMENT.countries[0],
+              MOCK_ONLINE_ACCESS_PAYMENT.countries[1],
+              {
+                country: "GB",
+                countryName: "United Kingdom",
+                currency: "GBP",
+                available: false,
+                unavailableReason: "United Kingdom (GBP) bank transfer account is temporarily unavailable.",
+                priceMinor: 400,
+                formattedPrice: "£4.00",
+                bankAccount: null,
+              },
+            ],
+          },
+          payments: { configured: true, mode: "live", provider: "bank_transfer", publicKey: null },
+        },
+      });
+      return;
+    }
+    if (path === "/auth/me") {
+      await route.fulfill({ json: { user: null } });
+      return;
+    }
+    await route.fulfill({ json: {} });
+  });
+
+  await page.goto("/");
+  const card = page.getByTestId("online-access-payment-card");
+  await expect(card.getByRole("radio", { name: /Nigeria/i })).toHaveAttribute("aria-checked", "true");
+  const ukRadio = card.getByRole("radio", { name: /United Kingdom/i });
+  await expect(ukRadio).toBeVisible();
+  await expect(ukRadio).toContainText(/Temporarily unavailable/i);
+  await ukRadio.click();
+  await expect(card.getByTestId("oa-country-unavailable")).toBeVisible();
+  await expect(card.getByText("2002391667")).toHaveCount(0);
+  await card.getByRole("button", { name: /Pay in Nigeria/i }).click();
+  await expect(card.getByRole("radio", { name: /Nigeria/i })).toHaveAttribute("aria-checked", "true");
+  await expect(card.getByText("1996043204")).toBeVisible();
+});

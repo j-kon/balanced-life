@@ -25,13 +25,27 @@ import {
   manualVerifyAndActivateOnlineAccess,
   normalizeWhatsappDigits,
   pruneExpiredBankTransferReceipts,
+  resolveBankAccountRail,
   reviewBankTransferAction,
   submitBankTransferProof,
   verifyAndActivateBankTransfer,
   verifyBulkOrderAccess,
+  type BankAccountRail,
   type PaymentCountry,
   type PaymentCurrency,
 } from "../bankTransfers.ts";
+
+function validateRailForCountry(country: PaymentCountry, rail: BankAccountRail) {
+  if (country === "NG" && rail !== "ng_local") {
+    throw new HttpError(400, "Nigeria (NGN) bank accounts must use the Nigerian Local Bank Account rail.");
+  }
+  if (country === "US" && rail !== "domiciliary" && rail !== "us_domestic") {
+    throw new HttpError(400, "United States (USD) bank accounts must use either Foreign-Currency Domiciliary or US Domestic.");
+  }
+  if (country === "GB" && rail !== "domiciliary" && rail !== "uk_domestic") {
+    throw new HttpError(400, "United Kingdom (GBP) bank accounts must use either Foreign-Currency Domiciliary or UK Domestic.");
+  }
+}
 
 export function registerBankTransferRoutes(router: EdgeRouter, sql: SqlClient) {
   // --- Public / Customer Bank Transfer Configuration & Checkout ---
@@ -474,6 +488,7 @@ export function registerBankTransferRoutes(router: EdgeRouter, sql: SqlClient) {
       .object({
         country: z.enum(["NG", "US", "GB"]),
         currency: z.enum(["NGN", "USD", "GBP"]).optional(),
+        accountRail: z.enum(["ng_local", "domiciliary", "us_domestic", "uk_domestic"]).optional(),
         bankName: z.string().trim().min(2).max(120),
         accountName: z.string().trim().min(2).max(160),
         accountNumber: z.string().trim().min(4).max(34),
@@ -488,18 +503,30 @@ export function registerBankTransferRoutes(router: EdgeRouter, sql: SqlClient) {
       })
       .parse(ctx.body || {});
 
-    const currency = COUNTRY_CURRENCY_MAP[data.country as PaymentCountry];
+    const country = data.country as PaymentCountry;
+    const currency = COUNTRY_CURRENCY_MAP[country];
     if (data.currency && data.currency !== currency) {
-      throw new HttpError(400, `${COUNTRY_NAME_MAP[data.country as PaymentCountry]} bank accounts must use ${currency}.`);
+      throw new HttpError(400, `${COUNTRY_NAME_MAP[country]} bank accounts must use ${currency}.`);
     }
+    const accountRail = resolveBankAccountRail({
+      country,
+      accountRail: data.accountRail,
+      accountType: data.accountType,
+      bankName: data.bankName,
+      routingNumber: data.routingNumber,
+      sortCode: data.sortCode,
+    });
+    validateRailForCountry(country, accountRail);
 
     if (data.enabled) {
       const settings = await getAppSettings(sql);
       const priceMinor = getDigitalPriceForCurrency(settings, currency);
       const check = isBankAccountCompleteForCustomer(
         {
-          country: data.country as PaymentCountry,
+          country,
           currency,
+          accountRail,
+          accountType: data.accountType,
           bankName: data.bankName,
           accountName: data.accountName,
           accountNumber: data.accountNumber,
@@ -511,7 +538,7 @@ export function registerBankTransferRoutes(router: EdgeRouter, sql: SqlClient) {
       if (!check.complete) {
         throw new HttpError(
           400,
-          `Cannot enable incomplete ${COUNTRY_NAME_MAP[data.country as PaymentCountry]} bank account. Missing: ${check.missingFields.join(", ")}.`,
+          `Cannot enable incomplete ${COUNTRY_NAME_MAP[country]} bank account. Missing: ${check.missingFields.join(", ")}.`,
         );
       }
     }
@@ -533,12 +560,12 @@ export function registerBankTransferRoutes(router: EdgeRouter, sql: SqlClient) {
       const nextVersion = Number(maxVer?.max_version || 0) + 1;
       const [inserted] = await tx`
         INSERT INTO public.bank_accounts (
-          country, bank_name, account_name, account_number,
+          country, account_rail, bank_name, account_name, account_number,
           routing_number, sort_code, account_type, iban, swift_bic,
           currency, version, is_default, enabled, instructions,
           updated_by_admin_id, created_at, updated_at
         ) VALUES (
-          ${data.country}, ${data.bankName}, ${data.accountName}, ${data.accountNumber},
+          ${data.country}, ${accountRail}, ${data.bankName}, ${data.accountName}, ${data.accountNumber},
           ${data.routingNumber}, ${data.sortCode}, ${data.accountType}, ${data.iban}, ${data.swiftBic},
           ${currency}, ${nextVersion}, ${data.isDefault}, ${data.enabled}, ${data.instructions},
           ${owner.id}, ${nowIso}, ${nowIso}
@@ -583,6 +610,7 @@ export function registerBankTransferRoutes(router: EdgeRouter, sql: SqlClient) {
     const id = z.coerce.number().int().positive().parse(ctx.params.id);
     const data = z
       .object({
+        accountRail: z.enum(["ng_local", "domiciliary", "us_domestic", "uk_domestic"]).optional(),
         bankName: z.string().trim().min(2).max(120).optional(),
         accountName: z.string().trim().min(2).max(160).optional(),
         accountNumber: z.string().trim().min(4).max(34).optional(),
@@ -604,10 +632,15 @@ export function registerBankTransferRoutes(router: EdgeRouter, sql: SqlClient) {
       `;
       if (!existing) throw new HttpError(404, "Bank account not found.");
 
+      const existingFormatted = formatBankAccount(existing);
+      const nextRail = data.accountRail ?? existingFormatted.accountRail;
+      validateRailForCountry(existingFormatted.country, nextRail);
+
       const identityChanging =
         (data.bankName !== undefined && data.bankName !== String(existing.bank_name)) ||
         (data.accountName !== undefined && data.accountName !== String(existing.account_name)) ||
         (data.accountNumber !== undefined && data.accountNumber !== String(existing.account_number)) ||
+        (data.accountRail !== undefined && data.accountRail !== existingFormatted.accountRail) ||
         (data.routingNumber !== undefined && data.routingNumber !== String(existing.routing_number || "")) ||
         (data.sortCode !== undefined && data.sortCode !== String(existing.sort_code || ""));
 
@@ -630,13 +663,15 @@ export function registerBankTransferRoutes(router: EdgeRouter, sql: SqlClient) {
       const nextEnabled = data.enabled !== undefined ? data.enabled : Boolean(existing.enabled);
       const formattedCandidate = formatBankAccount({
         ...existing,
+        account_rail: nextRail,
+        account_type: data.accountType ?? existing.account_type,
         bank_name: data.bankName ?? existing.bank_name,
         account_name: data.accountName ?? existing.account_name,
         account_number: data.accountNumber ?? existing.account_number,
         routing_number: data.routingNumber ?? existing.routing_number,
         sort_code: data.sortCode ?? existing.sort_code,
       });
-      if (nextEnabled && formattedCandidate.country !== "NG") {
+      if (nextEnabled) {
         const settings = await getAppSettings(sql);
         const priceMinor = getDigitalPriceForCurrency(settings, formattedCandidate.currency);
         const check = isBankAccountCompleteForCustomer(formattedCandidate, priceMinor);
@@ -661,7 +696,8 @@ export function registerBankTransferRoutes(router: EdgeRouter, sql: SqlClient) {
 
       const [next] = await tx`
         UPDATE public.bank_accounts
-        SET bank_name = COALESCE(${data.bankName ?? null}, bank_name),
+        SET account_rail = COALESCE(${data.accountRail ?? null}, account_rail),
+            bank_name = COALESCE(${data.bankName ?? null}, bank_name),
             account_name = COALESCE(${data.accountName ?? null}, account_name),
             account_number = COALESCE(${data.accountNumber ?? null}, account_number),
             routing_number = COALESCE(${data.routingNumber ?? null}, routing_number),
@@ -701,6 +737,7 @@ export function registerBankTransferRoutes(router: EdgeRouter, sql: SqlClient) {
     const id = z.coerce.number().int().positive().parse(ctx.params.id);
     const data = z
       .object({
+        accountRail: z.enum(["ng_local", "domiciliary", "us_domestic", "uk_domestic"]).optional(),
         bankName: z.string().trim().min(2).max(120),
         accountName: z.string().trim().min(2).max(160),
         accountNumber: z.string().trim().min(4).max(34),
@@ -722,18 +759,30 @@ export function registerBankTransferRoutes(router: EdgeRouter, sql: SqlClient) {
       `;
       if (!existing) throw new HttpError(404, "Bank account not found.");
 
+      const existingFormatted = formatBankAccount(existing);
       const nextRouting = data.routingNumber ?? String(existing.routing_number || "");
       const nextSort = data.sortCode ?? String(existing.sort_code || "");
-      const nextCountry = String(existing.country || "NG") as PaymentCountry;
-      const nextCurrency = String(existing.currency || "NGN") as PaymentCurrency;
+      const nextCountry = existingFormatted.country;
+      const nextCurrency = existingFormatted.currency;
+      const nextRail = resolveBankAccountRail({
+        country: nextCountry,
+        accountRail: data.accountRail ?? existingFormatted.accountRail,
+        accountType: data.accountType ?? String(existing.account_type || ""),
+        bankName: data.bankName,
+        routingNumber: nextRouting,
+        sortCode: nextSort,
+      });
+      validateRailForCountry(nextCountry, nextRail);
 
-      if (data.enabled && nextCountry !== "NG") {
+      if (data.enabled) {
         const settings = await getAppSettings(sql);
         const priceMinor = getDigitalPriceForCurrency(settings, nextCurrency);
         const check = isBankAccountCompleteForCustomer(
           {
             country: nextCountry,
             currency: nextCurrency,
+            accountRail: nextRail,
+            accountType: data.accountType ?? String(existing.account_type || ""),
             bankName: data.bankName,
             accountName: data.accountName,
             accountNumber: data.accountNumber,
@@ -770,12 +819,12 @@ export function registerBankTransferRoutes(router: EdgeRouter, sql: SqlClient) {
 
       const [replacement] = await tx`
         INSERT INTO public.bank_accounts (
-          country, bank_name, account_name, account_number,
+          country, account_rail, bank_name, account_name, account_number,
           routing_number, sort_code, account_type, iban, swift_bic,
           currency, version, replaces_bank_account_id, is_default, enabled, instructions,
           updated_by_admin_id, created_at, updated_at
         ) VALUES (
-          ${nextCountry}, ${data.bankName}, ${data.accountName}, ${data.accountNumber},
+          ${nextCountry}, ${nextRail}, ${data.bankName}, ${data.accountName}, ${data.accountNumber},
           ${nextRouting}, ${nextSort}, ${data.accountType ?? String(existing.account_type || "")},
           ${data.iban ?? String(existing.iban || "")}, ${data.swiftBic ?? String(existing.swift_bic || "")},
           ${nextCurrency}, ${nextVersion}, ${id},
@@ -888,7 +937,8 @@ export function registerBankTransferRoutes(router: EdgeRouter, sql: SqlClient) {
 
     const rows = status && status !== "all"
       ? await sql`
-          SELECT p.*, ba.country AS ba_country, ba.bank_name, ba.account_name, ba.account_number,
+          SELECT p.*, ba.country AS ba_country, ba.account_rail AS ba_account_rail,
+                 ba.bank_name, ba.account_name, ba.account_number,
                  ba.routing_number, ba.sort_code, ba.account_type, ba.iban, ba.swift_bic,
                  ba.currency AS ba_currency, ba.is_default, ba.enabled AS ba_enabled, ba.instructions
           FROM public.bank_transfer_payments p
@@ -898,7 +948,8 @@ export function registerBankTransferRoutes(router: EdgeRouter, sql: SqlClient) {
           LIMIT 250
         `
       : await sql`
-          SELECT p.*, ba.country AS ba_country, ba.bank_name, ba.account_name, ba.account_number,
+          SELECT p.*, ba.country AS ba_country, ba.account_rail AS ba_account_rail,
+                 ba.bank_name, ba.account_name, ba.account_number,
                  ba.routing_number, ba.sort_code, ba.account_type, ba.iban, ba.swift_bic,
                  ba.currency AS ba_currency, ba.is_default, ba.enabled AS ba_enabled, ba.instructions
           FROM public.bank_transfer_payments p
@@ -939,6 +990,7 @@ export function registerBankTransferRoutes(router: EdgeRouter, sql: SqlClient) {
         ...formatBankTransferPayment(r, {
           id: r.bank_account_id,
           country: r.ba_country,
+          account_rail: r.ba_account_rail,
           bank_name: r.bank_name,
           account_name: r.account_name,
           account_number: r.account_number,

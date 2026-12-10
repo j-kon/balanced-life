@@ -360,48 +360,76 @@ denoTest("4. Edge routes, crypto, and Resend Svix webhook modules load and execu
   assert.equal(validShared, true);
 });
 
-denoTest("5. Simplified Online Access payment config enforces completeness and formats NGN/USD/GBP cleanly in Deno", () => {
+denoTest("5. Simplified Online Access payment config distinguishes domiciliary vs domestic accounts and returns all 3 countries cleanly in Deno", () => {
   withNoGlobalBuffer(() => {
     assert.equal(formatCurrencyAmount(350000, "NGN"), "₦3,500");
-    assert.equal(formatCurrencyAmount(300, "USD"), "$3");
-    assert.equal(formatCurrencyAmount(350, "GBP"), "£3.50");
+    assert.equal(formatCurrencyAmount(500, "USD"), "$5.00");
+    assert.equal(formatCurrencyAmount(400, "GBP"), "£4.00");
 
-    const usCheck = isBankAccountCompleteForCustomer(
+    // Foreign-currency domiciliary accounts do NOT require US ABA routing or UK sort code
+    const usDomiciliaryCheck = isBankAccountCompleteForCustomer(
       {
         country: "US",
         currency: "USD",
-        bankName: "US Bank",
+        accountRail: "domiciliary",
+        bankName: "Access Bank",
+        accountName: "Cossy Teens Consult",
+        accountNumber: "2002256283",
+        routingNumber: "",
+      },
+      500,
+    );
+    assert.equal(usDomiciliaryCheck.complete, true);
+
+    const gbDomiciliaryCheck = isBankAccountCompleteForCustomer(
+      {
+        country: "GB",
+        currency: "GBP",
+        accountRail: "domiciliary",
+        bankName: "Access Bank",
+        accountName: "Cossy Teens Consult",
+        accountNumber: "2002391667",
+        sortCode: "",
+      },
+      400,
+    );
+    assert.equal(gbDomiciliaryCheck.complete, true);
+
+    // Domestic US & UK accounts DO require ABA routing / UK sort code
+    const usDomesticCheck = isBankAccountCompleteForCustomer(
+      {
+        country: "US",
+        currency: "USD",
+        accountRail: "us_domestic",
+        bankName: "Mercury Bank",
         accountName: "Cossy Teens",
         accountNumber: "12345678",
         routingNumber: "",
       },
-      300,
+      500,
     );
-    assert.equal(
-      usCheck.complete,
-      false,
-      "US account without routing number must be considered incomplete",
-    );
-    assert.ok(usCheck.missingFields.includes("US routing number"));
+    assert.equal(usDomesticCheck.complete, false);
+    assert.ok(usDomesticCheck.missingFields.includes("US routing number (ABA)"));
 
-    const gbCheck = isBankAccountCompleteForCustomer(
+    const gbDomesticCheck = isBankAccountCompleteForCustomer(
       {
         country: "GB",
         currency: "GBP",
-        bankName: "UK Bank",
+        accountRail: "uk_domestic",
+        bankName: "Barclays UK",
         accountName: "Cossy Teens",
         accountNumber: "12345678",
         sortCode: "04-00-75",
       },
-      300,
+      400,
     );
-    assert.equal(gbCheck.complete, true);
+    assert.equal(gbDomesticCheck.complete, true);
 
     const cfg = buildOnlineAccessPaymentConfig(
       {
         digitalEditionPriceKobo: 350000,
-        digitalPriceUsdCents: 300,
-        digitalPriceGbpPence: null,
+        digitalPriceUsdCents: 500,
+        digitalPriceGbpPence: 400,
         digitalEditionAvailability: "available",
         digitalAccessDurationMonths: 12,
         bankTransferEnabled: true,
@@ -412,6 +440,7 @@ denoTest("5. Simplified Online Access payment config enforces completeness and f
         {
           id: 1,
           country: "NG",
+          account_rail: "ng_local",
           currency: "NGN",
           bank_name: "Access Bank",
           account_name: "Cossy Teens Consult Enterprises",
@@ -422,16 +451,36 @@ denoTest("5. Simplified Online Access payment config enforces completeness and f
         {
           id: 2,
           country: "US",
+          account_rail: "domiciliary",
           currency: "USD",
           bank_name: "Access Bank",
           account_name: "Cossy Teens Consult",
           account_number: "2002256283",
           routing_number: "",
           enabled: true,
+          is_default: true,
+        },
+        {
+          id: 3,
+          country: "GB",
+          account_rail: "domiciliary",
+          currency: "GBP",
+          bank_name: "Access Bank",
+          account_name: "Cossy Teens Consult",
+          account_number: "2002391667",
+          sort_code: "",
+          enabled: false,
+          is_default: true,
         },
       ],
     );
     assert.equal(cfg.enabled, true);
-    assert.deepEqual(cfg.countries.map((c) => c.country), ["NG"]);
+    assert.equal(cfg.defaultCountry, "NG");
+    assert.deepEqual(cfg.countries.map((c) => c.country), ["NG", "US", "GB"]);
+    assert.equal(cfg.countries[0].available, true);
+    assert.equal(cfg.countries[1].available, true);
+    assert.equal(cfg.countries[1].formattedPrice, "$5.00");
+    assert.equal(cfg.countries[2].available, false);
+    assert.equal(cfg.countries[2].bankAccount, null);
   });
 });

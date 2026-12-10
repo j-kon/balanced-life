@@ -17,11 +17,14 @@ import { ErrorBox, Loading } from "../components/Common";
 
 type PaymentCountry = "NG" | "US" | "GB";
 type PaymentCurrency = "NGN" | "USD" | "GBP";
+type BankAccountRail = "ng_local" | "domiciliary" | "us_domestic" | "uk_domestic";
 
 type ManagedBankAccount = {
   id: number;
   country: PaymentCountry;
   countryName: string;
+  accountRail?: BankAccountRail;
+  accountRailLabel?: string;
   currency: PaymentCurrency;
   bankName: string;
   accountName: string;
@@ -43,6 +46,7 @@ type ManagedBankAccount = {
 
 type CustomerPreview = {
   enabled: boolean;
+  defaultCountry?: PaymentCountry;
   durationMonths: number;
   whatsappNumber: string;
   whatsappDisplay: string;
@@ -51,20 +55,24 @@ type CustomerPreview = {
     country: PaymentCountry;
     countryName: string;
     currency: PaymentCurrency;
-    priceMinor: number;
+    available?: boolean;
+    unavailableReason?: string;
+    priceMinor: number | null;
     formattedPrice: string;
     bankAccount: {
       id: number;
       bankName: string;
       accountName: string;
       accountNumber: string;
+      accountRail?: BankAccountRail;
+      accountRailLabel?: string;
       routingNumber: string;
       sortCode: string;
       accountType: string;
       iban: string;
       swiftBic: string;
       instructions: string;
-    };
+    } | null;
   }>;
 };
 
@@ -123,8 +131,8 @@ export function PaymentSettingsPage({ onRefreshOverview }: { onRefreshOverview?:
 
   // Pricing & WhatsApp form state
   const [ngnPrice, setNgnPrice] = useState("3500");
-  const [usdPrice, setUsdPrice] = useState("3");
-  const [gbpPrice, setGbpPrice] = useState("");
+  const [usdPrice, setUsdPrice] = useState("5.00");
+  const [gbpPrice, setGbpPrice] = useState("4.00");
   const [durationMonths, setDurationMonths] = useState("12");
   const [whatsappNumber, setWhatsappNumber] = useState("+2349055002143");
   const [whatsappDisplay, setWhatsappDisplay] = useState("0905 500 2143");
@@ -134,6 +142,7 @@ export function PaymentSettingsPage({ onRefreshOverview }: { onRefreshOverview?:
   const [showAddForm, setShowAddForm] = useState(false);
   const [editingAccount, setEditingAccount] = useState<ManagedBankAccount | null>(null);
   const [accCountry, setAccCountry] = useState<PaymentCountry>("US");
+  const [accRail, setAccRail] = useState<BankAccountRail>("domiciliary");
   const [accBankName, setAccBankName] = useState("");
   const [accAccountName, setAccAccountName] = useState("");
   const [accAccountNumber, setAccAccountNumber] = useState("");
@@ -216,6 +225,7 @@ export function PaymentSettingsPage({ onRefreshOverview }: { onRefreshOverview?:
   const openAddAccount = () => {
     setEditingAccount(null);
     setAccCountry("US");
+    setAccRail("domiciliary");
     setAccBankName("");
     setAccAccountName("");
     setAccAccountNumber("");
@@ -234,6 +244,16 @@ export function PaymentSettingsPage({ onRefreshOverview }: { onRefreshOverview?:
     setShowAddForm(false);
     setEditingAccount(acc);
     setAccCountry(acc.country);
+    setAccRail(
+      acc.accountRail ||
+        (acc.country === "NG"
+          ? "ng_local"
+          : acc.routingNumber
+            ? "us_domestic"
+            : acc.sortCode
+              ? "uk_domestic"
+              : "domiciliary"),
+    );
     setAccBankName(acc.bankName);
     setAccAccountName(acc.accountName);
     setAccAccountNumber(acc.accountNumber);
@@ -247,6 +267,15 @@ export function PaymentSettingsPage({ onRefreshOverview }: { onRefreshOverview?:
     setAccDefault(acc.isDefault);
   };
 
+  const handleCountrySelect = (nextCountry: PaymentCountry) => {
+    setAccCountry(nextCountry);
+    if (nextCountry === "NG") {
+      setAccRail("ng_local");
+    } else if (accRail === "ng_local" || (nextCountry === "US" && accRail === "uk_domestic") || (nextCountry === "GB" && accRail === "us_domestic")) {
+      setAccRail("domiciliary");
+    }
+  };
+
   const handleSaveAccount = async (e: FormEvent) => {
     e.preventDefault();
     setBusy(true);
@@ -255,11 +284,12 @@ export function PaymentSettingsPage({ onRefreshOverview }: { onRefreshOverview?:
       const payload = {
         country: accCountry,
         currency: COUNTRY_META[accCountry].currency,
+        accountRail: accRail,
         bankName: accBankName.trim(),
         accountName: accAccountName.trim(),
         accountNumber: accAccountNumber.trim(),
-        routingNumber: accCountry === "US" ? accRoutingNumber.trim() : "",
-        sortCode: accCountry === "GB" ? accSortCode.trim() : "",
+        routingNumber: accCountry === "US" && accRail === "us_domestic" ? accRoutingNumber.trim() : "",
+        sortCode: accCountry === "GB" && accRail === "uk_domestic" ? accSortCode.trim() : "",
         accountType: accType.trim(),
         iban: accIban.trim(),
         swiftBic: accSwift.trim(),
@@ -312,8 +342,11 @@ export function PaymentSettingsPage({ onRefreshOverview }: { onRefreshOverview?:
     preview?.countries.find((c) => c.country === previewCountry) ||
     preview?.countries[0] ||
     null;
-  const hiddenCountries = (["NG", "US", "GB"] as PaymentCountry[]).filter(
-    (c) => !preview?.countries.some((p) => p.country === c),
+  const activeCountriesCount = (preview?.countries || []).filter(
+    (c) => (c.available !== undefined ? c.available : Boolean(c.bankAccount)),
+  ).length;
+  const unavailableCountries = (preview?.countries || []).filter(
+    (c) => !(c.available !== undefined ? c.available : Boolean(c.bankAccount)),
   );
 
   return (
@@ -456,7 +489,7 @@ export function PaymentSettingsPage({ onRefreshOverview }: { onRefreshOverview?:
               Receiving Bank Accounts (NGN, USD, GBP)
             </h3>
             <p className="muted" style={{ margin: "4px 0 0", fontSize: "0.86rem" }}>
-              Only complete, enabled accounts with a configured currency price are displayed to customers. US accounts require a routing number; UK accounts require a sort code.
+              Foreign-currency domiciliary accounts (e.g. Access Bank USD/GBP) do not require ABA routing numbers or UK sort codes. Domestic US accounts require an ABA routing number; domestic UK accounts require a UK sort code.
             </p>
           </div>
           {isOwner && (
@@ -496,7 +529,7 @@ export function PaymentSettingsPage({ onRefreshOverview }: { onRefreshOverview?:
                 Country &amp; Currency *
                 <select
                   value={accCountry}
-                  onChange={(e) => setAccCountry(e.target.value as PaymentCountry)}
+                  onChange={(e) => handleCountrySelect(e.target.value as PaymentCountry)}
                   disabled={Boolean(editingAccount) || busy}
                 >
                   <option value="NG">Nigeria (NGN · ₦)</option>
@@ -505,12 +538,34 @@ export function PaymentSettingsPage({ onRefreshOverview }: { onRefreshOverview?:
                 </select>
               </label>
               <label>
+                Account Type / Transfer Rail *
+                <select
+                  value={accRail}
+                  onChange={(e) => setAccRail(e.target.value as BankAccountRail)}
+                  disabled={busy}
+                >
+                  {accCountry === "NG" ? (
+                    <option value="ng_local">Nigerian Local Bank Account (NGN)</option>
+                  ) : accCountry === "US" ? (
+                    <>
+                      <option value="domiciliary">Foreign-Currency Domiciliary Account (USD — no ABA routing required)</option>
+                      <option value="us_domestic">US Domestic Bank Account (ABA routing required)</option>
+                    </>
+                  ) : (
+                    <>
+                      <option value="domiciliary">Foreign-Currency Domiciliary Account (GBP — no UK sort code required)</option>
+                      <option value="uk_domestic">UK Domestic Bank Account (UK sort code required)</option>
+                    </>
+                  )}
+                </select>
+              </label>
+              <label>
                 Bank Name *
                 <input
                   value={accBankName}
                   onChange={(e) => setAccBankName(e.target.value)}
                   required
-                  placeholder={accCountry === "NG" ? "Access Bank" : accCountry === "US" ? "e.g. Mercury / Chase" : "e.g. Monzo / Barclays"}
+                  placeholder={accRail === "domiciliary" || accCountry === "NG" ? "Access Bank" : accCountry === "US" ? "e.g. Mercury / Chase" : "e.g. Monzo / Barclays"}
                 />
               </label>
               <label>
@@ -519,7 +574,7 @@ export function PaymentSettingsPage({ onRefreshOverview }: { onRefreshOverview?:
                   value={accAccountName}
                   onChange={(e) => setAccAccountName(e.target.value)}
                   required
-                  placeholder="Cossy Teens Consult Enterprises"
+                  placeholder="Cossy Teens Consult"
                 />
               </label>
               <label>
@@ -531,36 +586,36 @@ export function PaymentSettingsPage({ onRefreshOverview }: { onRefreshOverview?:
                   placeholder="Account number"
                 />
               </label>
-              {accCountry === "US" && (
-                <>
-                  <label>
-                    US Routing Number (ABA) *
-                    <input
-                      value={accRoutingNumber}
-                      onChange={(e) => setAccRoutingNumber(e.target.value)}
-                      placeholder="9-digit routing number"
-                    />
-                  </label>
-                  <label>
-                    Account Type (optional)
-                    <input
-                      value={accType}
-                      onChange={(e) => setAccType(e.target.value)}
-                      placeholder="Checking / Business"
-                    />
-                  </label>
-                </>
+              {accCountry === "US" && accRail === "us_domestic" && (
+                <label>
+                  US Routing Number (ABA) *
+                  <input
+                    value={accRoutingNumber}
+                    onChange={(e) => setAccRoutingNumber(e.target.value)}
+                    placeholder="9-digit ABA routing number"
+                  />
+                </label>
               )}
-              {accCountry === "GB" && (
+              {accCountry === "GB" && accRail === "uk_domestic" && (
+                <label>
+                  UK Sort Code *
+                  <input
+                    value={accSortCode}
+                    onChange={(e) => setAccSortCode(e.target.value)}
+                    placeholder="e.g. 04-00-04"
+                  />
+                </label>
+              )}
+              <label>
+                Display Account Label (optional)
+                <input
+                  value={accType}
+                  onChange={(e) => setAccType(e.target.value)}
+                  placeholder={accRail === "domiciliary" ? `${COUNTRY_META[accCountry].currency} Domiciliary Account` : "Checking / Business"}
+                />
+              </label>
+              {accCountry !== "NG" && (
                 <>
-                  <label>
-                    UK Sort Code *
-                    <input
-                      value={accSortCode}
-                      onChange={(e) => setAccSortCode(e.target.value)}
-                      placeholder="e.g. 04-00-04"
-                    />
-                  </label>
                   <label>
                     IBAN (optional)
                     <input
@@ -569,17 +624,15 @@ export function PaymentSettingsPage({ onRefreshOverview }: { onRefreshOverview?:
                       placeholder="Optional IBAN"
                     />
                   </label>
+                  <label>
+                    SWIFT / BIC (optional)
+                    <input
+                      value={accSwift}
+                      onChange={(e) => setAccSwift(e.target.value)}
+                      placeholder="Optional SWIFT / BIC"
+                    />
+                  </label>
                 </>
-              )}
-              {accCountry !== "NG" && (
-                <label>
-                  SWIFT / BIC (optional)
-                  <input
-                    value={accSwift}
-                    onChange={(e) => setAccSwift(e.target.value)}
-                    placeholder="Optional SWIFT / BIC"
-                  />
-                </label>
               )}
             </div>
             <label>
@@ -658,6 +711,11 @@ export function PaymentSettingsPage({ onRefreshOverview }: { onRefreshOverview?:
                       {acc.routingNumber ? ` · Routing: ${acc.routingNumber}` : ""}
                       {acc.sortCode ? ` · Sort Code: ${acc.sortCode}` : ""}
                     </div>
+                    {(acc.accountRailLabel || acc.accountType) && (
+                      <div className="muted" style={{ fontSize: "0.78rem" }}>
+                        {acc.accountType || acc.accountRailLabel}
+                      </div>
+                    )}
                   </td>
                   <td>
                     <span className={`pill ${acc.enabled ? "success" : ""}`}>
@@ -730,17 +788,17 @@ export function PaymentSettingsPage({ onRefreshOverview }: { onRefreshOverview?:
           </div>
           <span className={`pill ${preview?.enabled ? "success" : ""}`}>
             {preview?.enabled
-              ? `${preview.countries.length} ${preview.countries.length === 1 ? "Country" : "Countries"} Active`
+              ? `${activeCountriesCount} of ${(preview?.countries || []).length} Countries Active`
               : "Offline"}
           </span>
         </div>
 
-        {hiddenCountries.length > 0 && (
+        {unavailableCountries.length > 0 && (
           <div className="notice">
             <AlertTriangle size={16} />
             <span>
-              Hidden from customers until bank details and pricing are completed and enabled:{" "}
-              <strong>{hiddenCountries.map((c) => COUNTRY_META[c].name).join(", ")}</strong>.
+              Shown as temporarily unavailable to customers until bank details and pricing are enabled:{" "}
+              <strong>{unavailableCountries.map((c) => c.countryName).join(", ")}</strong>.
             </span>
           </div>
         )}
@@ -748,45 +806,77 @@ export function PaymentSettingsPage({ onRefreshOverview }: { onRefreshOverview?:
         {activePreviewOption ? (
           <div className="panel stack" style={{ background: "var(--bg-surface-soft)" }}>
             <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-              {preview!.countries.map((opt) => (
-                <button
-                  key={opt.country}
-                  type="button"
-                  className={`button small ${previewCountry === opt.country ? "" : "outline"}`}
-                  onClick={() => setPreviewCountry(opt.country)}
-                >
-                  {opt.countryName} ({opt.formattedPrice})
-                </button>
-              ))}
+              {preview!.countries.map((opt) => {
+                const isAvail = opt.available !== undefined ? opt.available : Boolean(opt.bankAccount);
+                return (
+                  <button
+                    key={opt.country}
+                    type="button"
+                    className={`button small ${previewCountry === opt.country ? "" : "outline"}`}
+                    onClick={() => setPreviewCountry(opt.country)}
+                  >
+                    {opt.countryName} ({isAvail ? opt.formattedPrice : "Unavailable"})
+                  </button>
+                );
+              })}
             </div>
-            <div style={{ display: "grid", gap: 6, fontSize: "0.9rem" }}>
-              <div>
-                <strong>Amount:</strong> {formatCurrency(activePreviewOption.priceMinor, activePreviewOption.currency)} ({activePreviewOption.currency}) · {preview?.durationMonths || 12} calendar months
-              </div>
-              <div>
-                <strong>Bank Name:</strong> {activePreviewOption.bankAccount.bankName}
-              </div>
-              <div>
-                <strong>Account Name:</strong> {activePreviewOption.bankAccount.accountName}
-              </div>
-              <div>
-                <strong>Account Number:</strong> <span className="mono">{activePreviewOption.bankAccount.accountNumber}</span>
-              </div>
-              {activePreviewOption.bankAccount.routingNumber && (
+            {activePreviewOption.bankAccount && activePreviewOption.priceMinor ? (
+              <div style={{ display: "grid", gap: 6, fontSize: "0.9rem" }}>
                 <div>
-                  <strong>Routing Number:</strong> <span className="mono">{activePreviewOption.bankAccount.routingNumber}</span>
+                  <strong>Amount:</strong>{" "}
+                  {formatCurrency(activePreviewOption.priceMinor, activePreviewOption.currency)} (
+                  {activePreviewOption.currency}) · {preview?.durationMonths || 12} calendar months
                 </div>
-              )}
-              {activePreviewOption.bankAccount.sortCode && (
                 <div>
-                  <strong>Sort Code:</strong> <span className="mono">{activePreviewOption.bankAccount.sortCode}</span>
+                  <strong>Bank Name:</strong> {activePreviewOption.bankAccount.bankName}
                 </div>
-              )}
-              <div className="muted" style={{ fontSize: "0.84rem", marginTop: 4 }}>
-                <MessageCircle size={14} style={{ verticalAlign: "-2px", marginRight: 4 }} />
-                WhatsApp target: <strong>{preview?.whatsappDisplay}</strong> ({preview?.whatsappNumber}) → <code>https://wa.me/{preview?.whatsappDigits}</code>
+                <div>
+                  <strong>Account Name:</strong> {activePreviewOption.bankAccount.accountName}
+                </div>
+                <div>
+                  <strong>Account Number:</strong>{" "}
+                  <span className="mono">{activePreviewOption.bankAccount.accountNumber}</span>
+                </div>
+                {(activePreviewOption.bankAccount.accountType ||
+                  activePreviewOption.bankAccount.accountRailLabel) && (
+                  <div>
+                    <strong>Account Type:</strong>{" "}
+                    {activePreviewOption.bankAccount.accountType ||
+                      activePreviewOption.bankAccount.accountRailLabel}
+                  </div>
+                )}
+                {activePreviewOption.bankAccount.routingNumber && (
+                  <div>
+                    <strong>Routing Number:</strong>{" "}
+                    <span className="mono">{activePreviewOption.bankAccount.routingNumber}</span>
+                  </div>
+                )}
+                {activePreviewOption.bankAccount.sortCode && (
+                  <div>
+                    <strong>Sort Code:</strong>{" "}
+                    <span className="mono">{activePreviewOption.bankAccount.sortCode}</span>
+                  </div>
+                )}
+                {activePreviewOption.bankAccount.instructions && (
+                  <div className="muted" style={{ fontSize: "0.84rem" }}>
+                    <strong>Instructions:</strong> {activePreviewOption.bankAccount.instructions}
+                  </div>
+                )}
+                <div className="muted" style={{ fontSize: "0.84rem", marginTop: 4 }}>
+                  <MessageCircle size={14} style={{ verticalAlign: "-2px", marginRight: 4 }} />
+                  WhatsApp target: <strong>{preview?.whatsappDisplay}</strong> ({preview?.whatsappNumber}) →{" "}
+                  <code>https://wa.me/{preview?.whatsappDigits}</code>
+                </div>
               </div>
-            </div>
+            ) : (
+              <div className="notice">
+                <AlertTriangle size={16} />
+                <span>
+                  {activePreviewOption.unavailableReason ||
+                    `${activePreviewOption.countryName} (${activePreviewOption.currency}) is currently unavailable to customers.`}
+                </span>
+              </div>
+            )}
           </div>
         ) : (
           <div className="notice">

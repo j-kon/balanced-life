@@ -11,12 +11,14 @@ test.describe("Online Access WhatsApp Payment, Admin Payment Settings & Manual V
       id: 1,
       country: "NG" as const,
       countryName: "Nigeria",
+      accountRail: "ng_local" as const,
+      accountRailLabel: "Nigerian Local Bank Account",
       bankName: "Access Bank",
       accountName: "Cossy Teens Consult Enterprises",
       accountNumber: "1996043204",
       routingNumber: "",
       sortCode: "",
-      accountType: "",
+      accountType: "Nigerian Local Bank Account",
       iban: "",
       swiftBic: "",
       currency: "NGN" as const,
@@ -28,6 +30,56 @@ test.describe("Online Access WhatsApp Payment, Admin Payment Settings & Manual V
       missingFields: [] as string[],
       instructions: "",
       updatedAt: "2026-12-01T09:00:00.000Z",
+    };
+
+    const usdAccount = {
+      id: 2,
+      country: "US" as const,
+      countryName: "United States",
+      accountRail: "domiciliary" as const,
+      accountRailLabel: "Foreign-Currency Domiciliary Account",
+      bankName: "Access Bank",
+      accountName: "Cossy Teens Consult",
+      accountNumber: "2002256283",
+      routingNumber: "",
+      sortCode: "",
+      accountType: "USD Domiciliary Account",
+      iban: "",
+      swiftBic: "",
+      currency: "USD" as const,
+      version: 1,
+      isDefault: true,
+      enabled: true,
+      referenced: false,
+      completeForCustomer: true,
+      missingFields: [] as string[],
+      instructions: "Transfer $5.00 (USD) to this Access Bank USD Domiciliary Account.",
+      updatedAt: "2026-12-10T09:00:00.000Z",
+    };
+
+    const gbpAccount = {
+      id: 3,
+      country: "GB" as const,
+      countryName: "United Kingdom",
+      accountRail: "domiciliary" as const,
+      accountRailLabel: "Foreign-Currency Domiciliary Account",
+      bankName: "Access Bank",
+      accountName: "Cossy Teens Consult",
+      accountNumber: "2002391667",
+      routingNumber: "",
+      sortCode: "",
+      accountType: "GBP Domiciliary Account",
+      iban: "",
+      swiftBic: "",
+      currency: "GBP" as const,
+      version: 1,
+      isDefault: true,
+      enabled: true,
+      referenced: false,
+      completeForCustomer: true,
+      missingFields: [] as string[],
+      instructions: "Transfer £4.00 (GBP) to this Access Bank GBP Domiciliary Account.",
+      updatedAt: "2026-12-10T09:00:00.000Z",
     };
 
     const payments: Array<Record<string, unknown>> = [
@@ -76,6 +128,7 @@ test.describe("Online Access WhatsApp Payment, Admin Payment Settings & Manual V
       };
       json.onlineAccessPayment = {
         enabled: true,
+        defaultCountry: "NG",
         durationMonths: 12,
         whatsappNumber: "+2349055002143",
         whatsappDisplay: "0905 500 2143",
@@ -85,9 +138,31 @@ test.describe("Online Access WhatsApp Payment, Admin Payment Settings & Manual V
             country: "NG",
             countryName: "Nigeria",
             currency: "NGN",
+            available: true,
+            unavailableReason: "",
             priceMinor: 350000,
             formattedPrice: "₦3,500",
             bankAccount: ngnAccount,
+          },
+          {
+            country: "US",
+            countryName: "United States",
+            currency: "USD",
+            available: true,
+            unavailableReason: "",
+            priceMinor: 500,
+            formattedPrice: "$5.00",
+            bankAccount: usdAccount,
+          },
+          {
+            country: "GB",
+            countryName: "United Kingdom",
+            currency: "GBP",
+            available: true,
+            unavailableReason: "",
+            priceMinor: 400,
+            formattedPrice: "£4.00",
+            bankAccount: gbpAccount,
           },
         ],
       };
@@ -266,8 +341,8 @@ test.describe("Online Access WhatsApp Payment, Admin Payment Settings & Manual V
 
     let settingsState = {
       digitalEditionPriceKobo: 350000,
-      digitalPriceUsdCents: 300,
-      digitalPriceGbpPence: null as number | null,
+      digitalPriceUsdCents: 500,
+      digitalPriceGbpPence: 400 as number | null,
       digitalAccessDurationMonths: 12,
       whatsappSupportNumber: "+2349055002143",
       whatsappSupportDisplay: "0905 500 2143",
@@ -285,9 +360,10 @@ test.describe("Online Access WhatsApp Payment, Admin Payment Settings & Manual V
         contentType: "application/json",
         body: JSON.stringify({
           settings: settingsState,
-          accounts: [ngnAccount],
+          accounts: [ngnAccount, usdAccount, gbpAccount],
           customerPreview: {
             enabled: true,
+            defaultCountry: "NG",
             durationMonths: 12,
             whatsappNumber: settingsState.whatsappSupportNumber,
             whatsappDisplay: settingsState.whatsappSupportDisplay,
@@ -297,9 +373,31 @@ test.describe("Online Access WhatsApp Payment, Admin Payment Settings & Manual V
                 country: "NG",
                 countryName: "Nigeria",
                 currency: "NGN",
+                available: true,
+                unavailableReason: "",
                 priceMinor: settingsState.digitalEditionPriceKobo,
                 formattedPrice: `₦${(settingsState.digitalEditionPriceKobo / 100).toLocaleString("en-NG")}`,
                 bankAccount: ngnAccount,
+              },
+              {
+                country: "US",
+                countryName: "United States",
+                currency: "USD",
+                available: true,
+                unavailableReason: "",
+                priceMinor: settingsState.digitalPriceUsdCents,
+                formattedPrice: `$${(settingsState.digitalPriceUsdCents / 100).toFixed(2)}`,
+                bankAccount: usdAccount,
+              },
+              {
+                country: "GB",
+                countryName: "United Kingdom",
+                currency: "GBP",
+                available: true,
+                unavailableReason: "",
+                priceMinor: settingsState.digitalPriceGbpPence,
+                formattedPrice: `£${((settingsState.digitalPriceGbpPence || 400) / 100).toFixed(2)}`,
+                bankAccount: gbpAccount,
               },
             ],
           },
@@ -307,11 +405,17 @@ test.describe("Online Access WhatsApp Payment, Admin Payment Settings & Manual V
       });
     });
 
-    await adminPage.route("**/api/v1/admin/bank-accounts", async (route) => {
+    await adminPage.route("**/api/v1/admin/bank-accounts**", async (route) => {
+      if (route.request().method() === "PATCH") {
+        const patch = route.request().postDataJSON() as Record<string, unknown>;
+        if (typeof patch.instructions === "string") usdAccount.instructions = patch.instructions;
+        await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ account: usdAccount }) });
+        return;
+      }
       await route.fulfill({
         status: 200,
         contentType: "application/json",
-        body: JSON.stringify({ accounts: [ngnAccount], auditLogs: [] }),
+        body: JSON.stringify({ accounts: [ngnAccount, usdAccount, gbpAccount], auditLogs: [] }),
       });
     });
 
@@ -397,11 +501,22 @@ test.describe("Online Access WhatsApp Payment, Admin Payment Settings & Manual V
       await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ imports: [], lines: [] }) });
     });
 
-    // Visit Admin Payment Settings and verify live customer preview & editable pricing
+    // Visit Admin Payment Settings and verify all 3 accounts, live preview & account editing
     await adminPage.goto(`${ADMIN_URL}/payment-settings`);
-    await expect(adminPage.getByRole("heading", { name: /Payment Settings/i })).toBeVisible();
+    await expect(adminPage.getByRole("heading", { name: /Payment Settings/i }).first()).toBeVisible();
     await expect(adminPage.getByText("1996043204").first()).toBeVisible();
+    await expect(adminPage.getByText("2002256283").first()).toBeVisible();
+    await expect(adminPage.getByText("2002391667").first()).toBeVisible();
     await expect(adminPage.getByRole("heading", { name: /Live Customer Payment Preview/i })).toBeVisible();
+    await expect(adminPage.getByRole("button", { name: /United States \(\$5\.00\)/i })).toBeVisible();
+    await expect(adminPage.getByRole("button", { name: /United Kingdom \(£4\.00\)/i })).toBeVisible();
+
+    // Edit USD domiciliary account instructions without requiring ABA routing number
+    await adminPage.locator("tr", { hasText: "2002256283" }).getByRole("button", { name: /^Edit$/i }).click();
+    await expect(adminPage.getByLabel(/Account Type \/ Transfer Rail/i)).toHaveValue("domiciliary");
+    await adminPage.getByLabel(/Transfer Instructions/i).fill("Updated USD domiciliary transfer note.");
+    await adminPage.getByRole("button", { name: /Save Account/i }).click();
+    await expect(adminPage.getByRole("button", { name: /Save Account/i })).toHaveCount(0);
 
     // Visit Admin Payments -> use streamlined Manual Payment Verification & Access Activation
     await adminPage.goto(`${ADMIN_URL}/payments`);

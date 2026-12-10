@@ -21,6 +21,14 @@ import { logStructuredError } from "./telemetry.ts";
 
 export type PaymentCountry = "NG" | "US" | "GB";
 export type PaymentCurrency = "NGN" | "USD" | "GBP";
+export type BankAccountRail = "ng_local" | "domiciliary" | "us_domestic" | "uk_domestic";
+
+export const ACCOUNT_RAIL_LABELS: Record<BankAccountRail, string> = {
+  ng_local: "Nigerian Local Bank Account",
+  domiciliary: "Foreign-Currency Domiciliary Account",
+  us_domestic: "US Domestic Bank Account",
+  uk_domestic: "UK Domestic Bank Account",
+};
 
 export const COUNTRY_CURRENCY_MAP: Record<PaymentCountry, PaymentCurrency> = {
   NG: "NGN",
@@ -40,6 +48,40 @@ export const COUNTRY_NAME_MAP: Record<PaymentCountry, string> = {
   GB: "United Kingdom",
 };
 
+export function resolveBankAccountRail(account: {
+  country: PaymentCountry;
+  accountRail?: string;
+  accountType?: string;
+  bankName?: string;
+  routingNumber?: string;
+  sortCode?: string;
+}): BankAccountRail {
+  const raw = String(account.accountRail || "").trim().toLowerCase();
+  if (
+    raw === "ng_local" ||
+    raw === "domiciliary" ||
+    raw === "us_domestic" ||
+    raw === "uk_domestic"
+  ) {
+    return raw;
+  }
+  if (account.country === "NG") return "ng_local";
+  const bankLower = String(account.bankName || "").toLowerCase();
+  const typeLower = String(account.accountType || "").toLowerCase();
+  if (account.country === "US") {
+    if (String(account.routingNumber || "").trim()) return "us_domestic";
+    if (typeLower.includes("domiciliary") || bankLower.includes("access bank")) {
+      return "domiciliary";
+    }
+    return "us_domestic";
+  }
+  if (String(account.sortCode || "").trim()) return "uk_domestic";
+  if (typeLower.includes("domiciliary") || bankLower.includes("access bank")) {
+    return "domiciliary";
+  }
+  return "uk_domestic";
+}
+
 export function formatCurrencyAmount(
   minorUnits: number,
   currency: PaymentCurrency | string,
@@ -50,7 +92,7 @@ export function formatCurrencyAmount(
     return new Intl.NumberFormat("en-US", {
       style: "currency",
       currency: "USD",
-      minimumFractionDigits: Number.isInteger(major) ? 0 : 2,
+      minimumFractionDigits: 2,
       maximumFractionDigits: 2,
     }).format(major);
   }
@@ -58,7 +100,7 @@ export function formatCurrencyAmount(
     return new Intl.NumberFormat("en-GB", {
       style: "currency",
       currency: "GBP",
-      minimumFractionDigits: Number.isInteger(major) ? 0 : 2,
+      minimumFractionDigits: 2,
       maximumFractionDigits: 2,
     }).format(major);
   }
@@ -101,25 +143,28 @@ export function isBankAccountCompleteForCustomer(
     bankName: string;
     accountName: string;
     accountNumber: string;
+    accountRail?: string;
+    accountType?: string;
     routingNumber?: string;
     sortCode?: string;
   },
   priceMinor: number | null,
-): { complete: boolean; missingFields: string[] } {
+): { complete: boolean; missingFields: string[]; accountRail: BankAccountRail } {
+  const accountRail = resolveBankAccountRail(account);
   const missingFields: string[] = [];
   if (!account.bankName.trim()) missingFields.push("Bank name");
   if (!account.accountName.trim()) missingFields.push("Account name");
   if (!account.accountNumber.trim()) missingFields.push("Account number");
-  if (account.country === "US" && !String(account.routingNumber || "").trim()) {
-    missingFields.push("US routing number");
+  if (accountRail === "us_domestic" && !String(account.routingNumber || "").trim()) {
+    missingFields.push("US routing number (ABA)");
   }
-  if (account.country === "GB" && !String(account.sortCode || "").trim()) {
+  if (accountRail === "uk_domestic" && !String(account.sortCode || "").trim()) {
     missingFields.push("UK sort code");
   }
   if (!priceMinor || priceMinor <= 0) {
     missingFields.push(`${account.currency} price`);
   }
-  return { complete: missingFields.length === 0, missingFields };
+  return { complete: missingFields.length === 0, missingFields, accountRail };
 }
 
 export function buildOnlineAccessPaymentConfig(
@@ -132,64 +177,92 @@ export function buildOnlineAccessPaymentConfig(
     country: PaymentCountry;
     countryName: string;
     currency: PaymentCurrency;
-    priceMinor: number;
+    available: boolean;
+    unavailableReason: string;
+    priceMinor: number | null;
     formattedPrice: string;
     bankAccount: {
       id: number;
       bankName: string;
       accountName: string;
       accountNumber: string;
+      accountRail: BankAccountRail;
+      accountRailLabel: string;
       routingNumber: string;
       sortCode: string;
       accountType: string;
       iban: string;
       swiftBic: string;
       instructions: string;
-    };
+    } | null;
   }> = [];
 
   for (const country of countryOrder) {
     const currency = COUNTRY_CURRENCY_MAP[country];
+    const countryName = COUNTRY_NAME_MAP[country];
     const priceMinor = getDigitalPriceForCurrency(settings, currency);
-    if (!priceMinor || priceMinor <= 0) continue;
+    const formattedPrice = priceMinor && priceMinor > 0 ? formatCurrencyAmount(priceMinor, currency) : "";
+
     const candidates = formatted
       .filter((a) => a.enabled && a.country === country && a.currency === currency)
       .sort((a, b) => Number(b.isDefault) - Number(a.isDefault) || a.id - b.id);
-    const chosen = candidates.find(
-      (a) => isBankAccountCompleteForCustomer(a, priceMinor).complete,
-    );
-    if (!chosen) continue;
-    countries.push({
-      country,
-      countryName: COUNTRY_NAME_MAP[country],
-      currency,
-      priceMinor,
-      formattedPrice: formatCurrencyAmount(priceMinor, currency),
-      bankAccount: {
-        id: chosen.id,
-        bankName: chosen.bankName,
-        accountName: chosen.accountName,
-        accountNumber: chosen.accountNumber,
-        routingNumber: chosen.routingNumber,
-        sortCode: chosen.sortCode,
-        accountType: chosen.accountType,
-        iban: chosen.iban,
-        swiftBic: chosen.swiftBic,
-        instructions: chosen.instructions,
-      },
-    });
+    const chosen = priceMinor && priceMinor > 0
+      ? candidates.find((a) => isBankAccountCompleteForCustomer(a, priceMinor).complete)
+      : undefined;
+
+    if (chosen && priceMinor && priceMinor > 0) {
+      countries.push({
+        country,
+        countryName,
+        currency,
+        available: true,
+        unavailableReason: "",
+        priceMinor,
+        formattedPrice,
+        bankAccount: {
+          id: chosen.id,
+          bankName: chosen.bankName,
+          accountName: chosen.accountName,
+          accountNumber: chosen.accountNumber,
+          accountRail: chosen.accountRail,
+          accountRailLabel: chosen.accountRailLabel,
+          routingNumber: chosen.routingNumber,
+          sortCode: chosen.sortCode,
+          accountType: chosen.accountType,
+          iban: chosen.iban,
+          swiftBic: chosen.swiftBic,
+          instructions: chosen.instructions,
+        },
+      });
+    } else {
+      const reason = !priceMinor || priceMinor <= 0
+        ? `${countryName} (${currency}) pricing is currently being configured. Please select another available country or message us on WhatsApp for assistance.`
+        : `${countryName} (${currency}) bank transfer account is temporarily unavailable. Please select another available country or message us on WhatsApp for assistance.`;
+      countries.push({
+        country,
+        countryName,
+        currency,
+        available: false,
+        unavailableReason: reason,
+        priceMinor: priceMinor && priceMinor > 0 ? priceMinor : null,
+        formattedPrice,
+        bankAccount: null,
+      });
+    }
   }
 
   const whatsappNumber = (settings.whatsappSupportNumber || "+2349055002143").trim();
   const whatsappDisplay = (settings.whatsappSupportDisplay || "0905 500 2143").trim();
   const whatsappDigits = normalizeWhatsappDigits(whatsappNumber) || "2349055002143";
+  const hasAnyAvailable = countries.some((c) => c.available);
 
   return {
     enabled: Boolean(
       settings.digitalEditionAvailability === "available" &&
         settings.bankTransferEnabled &&
-        countries.length > 0,
+        hasAnyAvailable,
     ),
+    defaultCountry: "NG" as PaymentCountry,
     durationMonths: settings.digitalAccessDurationMonths || 12,
     whatsappNumber,
     whatsappDisplay,
@@ -391,10 +464,20 @@ export function formatBankAccount(row: Record<string, unknown>) {
       ? rawCountry
       : CURRENCY_COUNTRY_MAP[currency] || "NG"
   ) as PaymentCountry;
+  const accountRail = resolveBankAccountRail({
+    country,
+    accountRail: String(row.account_rail || ""),
+    accountType: String(row.account_type || ""),
+    bankName: String(row.bank_name || ""),
+    routingNumber: String(row.routing_number || ""),
+    sortCode: String(row.sort_code || ""),
+  });
   return {
     id: Number(row.id),
     country,
     countryName: COUNTRY_NAME_MAP[country],
+    accountRail,
+    accountRailLabel: ACCOUNT_RAIL_LABELS[accountRail],
     bankName: String(row.bank_name || ""),
     accountName: String(row.account_name || ""),
     accountNumber: String(row.account_number || ""),

@@ -1507,105 +1507,135 @@ if (!PG_URL) {
     assert.equal(entitled.length, 1);
   });
 
-  test("13. Configurable payment settings hide incomplete/disabled international options and enforce completeness before enabling", async () => {
-    // Initially only Nigeria is enabled & complete; US (missing routing) and GB (missing sort code & price) must NOT appear to customers
+  test("13. Domiciliary vs domestic account completeness, confirmed NGN/USD/GBP pricing, and 3-country selector availability", async () => {
+    // Initially only Nigeria is enabled; /api/v1/config MUST still return all 3 countries (NG, US, GB) with defaultCountry='NG'
+    // and clearly mark disabled US & GB as available=false with bankAccount=null (never silently hiding them or leaking disabled details)
     const cfgBefore = await invoke("GET", "/api/v1/config");
     assert.equal(cfgBefore.status, 200);
     const oaBefore = cfgBefore.json.onlineAccessPayment as {
       enabled: boolean;
+      defaultCountry: string;
       whatsappDisplay: string;
-      countries: Array<{ country: string; currency: string; formattedPrice: string }>;
+      countries: Array<{
+        country: string;
+        currency: string;
+        available: boolean;
+        priceMinor: number | null;
+        formattedPrice: string;
+        bankAccount: Record<string, unknown> | null;
+      }>;
     };
     assert.equal(oaBefore.enabled, true);
+    assert.equal(oaBefore.defaultCountry, "NG");
     assert.deepEqual(
       oaBefore.countries.map((c) => c.country),
-      ["NG"],
-      "Only complete, enabled Nigeria option should be visible to customers initially",
+      ["NG", "US", "GB"],
+      "Homepage config must always list Nigeria, United States, and United Kingdom",
     );
+    assert.equal(oaBefore.countries[0].available, true);
+    assert.equal(oaBefore.countries[0].formattedPrice, "₦3,500");
+    assert.equal(oaBefore.countries[1].available, false);
+    assert.equal(oaBefore.countries[1].priceMinor, 500);
+    assert.equal(oaBefore.countries[1].formattedPrice, "$5.00");
+    assert.equal(oaBefore.countries[1].bankAccount, null);
+    assert.equal(oaBefore.countries[2].available, false);
+    assert.equal(oaBefore.countries[2].priceMinor, 400);
+    assert.equal(oaBefore.countries[2].formattedPrice, "£4.00");
+    assert.equal(oaBefore.countries[2].bankAccount, null);
 
-    // Owner cannot enable incomplete USD account (missing routing number) -> 400
-    const badEnableUsd = await invoke("PATCH", `/api/v1/admin/bank-accounts/${usdAccountId}`, {
+    // Domestic US account WITHOUT ABA routing number MUST still be rejected when enabling (400)
+    const badDomesticUs = await invoke("POST", "/api/v1/admin/bank-accounts", {
+      admin: ownerAdmin,
+      body: {
+        country: "US",
+        currency: "USD",
+        accountRail: "us_domestic",
+        bankName: "Mercury Bank",
+        accountName: "Cossy Teens Consult",
+        accountNumber: "9988776655",
+        routingNumber: "",
+        enabled: true,
+      },
+    });
+    assert.equal(badDomesticUs.status, 400, "Enabling domestic US account without ABA routing number must fail");
+
+    // Domestic UK account WITHOUT sort code MUST still be rejected when enabling (400)
+    const badDomesticUk = await invoke("POST", "/api/v1/admin/bank-accounts", {
+      admin: ownerAdmin,
+      body: {
+        country: "GB",
+        currency: "GBP",
+        accountRail: "uk_domestic",
+        bankName: "Barclays UK",
+        accountName: "Cossy Teens Consult",
+        accountNumber: "88776655",
+        sortCode: "",
+        enabled: true,
+      },
+    });
+    assert.equal(badDomesticUk.status, 400, "Enabling domestic UK account without UK sort code must fail");
+
+    // Reusing existing seeded Access Bank USD (2002256283) & GBP (2002391667) domiciliary accounts:
+    // Both must enable cleanly WITHOUT requiring US ABA routing or UK sort code!
+    const existingAccs = await invoke("GET", "/api/v1/admin/bank-accounts", { admin: ownerAdmin });
+    const gbpAcc = (existingAccs.json.accounts as Array<{ id: number; currency: string; accountNumber: string; accountRail: string }>)
+      .find((a) => a.currency === "GBP" && a.accountNumber === "2002391667")!;
+    assert.equal(gbpAcc.accountRail, "domiciliary");
+
+    const enableUsdDom = await invoke("PATCH", `/api/v1/admin/bank-accounts/${usdAccountId}`, {
       admin: ownerAdmin,
       body: { enabled: true },
     });
-    assert.equal(badEnableUsd.status, 400, "Enabling incomplete US bank account without routing number must fail");
+    assert.equal(enableUsdDom.status, 200, JSON.stringify(enableUsdDom.json));
 
-    // Admin updates payment settings: USD = $3 (300 cents), GBP = £3 (300 pence), WhatsApp number preserved
+    const enableGbpDom = await invoke("PATCH", `/api/v1/admin/bank-accounts/${gbpAcc.id}`, {
+      admin: ownerAdmin,
+      body: { enabled: true },
+    });
+    assert.equal(enableGbpDom.status, 200, JSON.stringify(enableGbpDom.json));
+
+    // /api/v1/config now exposes ALL 3 countries as available with confirmed prices and Access Bank account numbers
+    const cfgAll = await invoke("GET", "/api/v1/config");
+    assert.equal(cfgAll.status, 200);
+    const oaAll = cfgAll.json.onlineAccessPayment as {
+      defaultCountry: string;
+      countries: Array<{
+        country: string;
+        currency: string;
+        available: boolean;
+        priceMinor: number;
+        formattedPrice: string;
+        bankAccount: { accountNumber: string; accountRail: string; bankName: string; accountName: string } | null;
+      }>;
+    };
+    assert.equal(oaAll.defaultCountry, "NG");
+    assert.equal(oaAll.countries.every((c) => c.available), true);
+    assert.equal(oaAll.countries[1].formattedPrice, "$5.00");
+    assert.equal(oaAll.countries[1].bankAccount?.accountNumber, "2002256283");
+    assert.equal(oaAll.countries[1].bankAccount?.accountRail, "domiciliary");
+    assert.equal(oaAll.countries[2].formattedPrice, "£4.00");
+    assert.equal(oaAll.countries[2].bankAccount?.accountNumber, "2002391667");
+    assert.equal(oaAll.countries[2].bankAccount?.accountRail, "domiciliary");
+
+    // Admin can still update pricing dynamically via PUT /api/v1/admin/payment-settings and preview updates live
     const putSettings = await invoke("PUT", "/api/v1/admin/payment-settings", {
       admin: ownerAdmin,
       body: {
         digitalEditionPriceKobo: 350000,
-        digitalPriceUsdCents: 300,
-        digitalPriceGbpPence: 300,
+        digitalPriceUsdCents: 500,
+        digitalPriceGbpPence: 400,
         whatsappSupportNumber: "+2349055002143",
         whatsappSupportDisplay: "0905 500 2143",
       },
     });
     assert.equal(putSettings.status, 200, JSON.stringify(putSettings.json));
-
-    // Owner adds complete US account (with routing number) and complete UK account (with sort code)
-    const addUs = await invoke("POST", "/api/v1/admin/bank-accounts", {
-      admin: ownerAdmin,
-      body: {
-        country: "US",
-        currency: "USD",
-        bankName: "Community Federal Savings Bank",
-        accountName: "Cossy Teens Consult Enterprises",
-        accountNumber: "8392019482",
-        routingNumber: "026073150",
-        accountType: "Checking",
-        enabled: true,
-        isDefault: true,
-      },
-    });
-    assert.equal(addUs.status, 200, JSON.stringify(addUs.json));
-
-    const addGb = await invoke("POST", "/api/v1/admin/bank-accounts", {
-      admin: ownerAdmin,
-      body: {
-        country: "GB",
-        currency: "GBP",
-        bankName: "ClearBank UK",
-        accountName: "Cossy Teens Consult Enterprises",
-        accountNumber: "48291034",
-        sortCode: "04-00-75",
-        enabled: false,
-      },
-    });
-    assert.equal(addGb.status, 200, JSON.stringify(addGb.json));
-    const gbCompleteId = Number((addGb.json.account as { id: number }).id);
-
-    // /api/v1/config should now show NG and US, while disabled GB stays hidden
-    const cfgMid = await invoke("GET", "/api/v1/config");
-    assert.equal(cfgMid.status, 200);
-    const oaMid = cfgMid.json.onlineAccessPayment as {
-      countries: Array<{ country: string; currency: string; priceMinor: number; bankAccount: { routingNumber: string } }>;
+    const preview = putSettings.json.customerPreview as {
+      countries: Array<{ country: string; available: boolean }>;
     };
     assert.deepEqual(
-      oaMid.countries.map((c) => c.country),
-      ["NG", "US"],
-      "Enabled complete NG & US should be shown; disabled GB must stay hidden",
+      preview.countries.map((c) => `${c.country}:${c.available}`),
+      ["NG:true", "US:true", "GB:true"],
     );
-    const usOpt = oaMid.countries.find((c) => c.country === "US")!;
-    assert.equal(usOpt.currency, "USD");
-    assert.equal(usOpt.priceMinor, 300);
-    assert.equal(usOpt.bankAccount.routingNumber, "026073150");
-
-    // Enabling complete GB account now succeeds and exposes GB to customers
-    const enableGb = await invoke("PATCH", `/api/v1/admin/bank-accounts/${gbCompleteId}`, {
-      admin: ownerAdmin,
-      body: { enabled: true },
-    });
-    assert.equal(enableGb.status, 200, JSON.stringify(enableGb.json));
-
-    const getAdminSettings = await invoke("GET", "/api/v1/admin/payment-settings", {
-      admin: ownerAdmin,
-    });
-    assert.equal(getAdminSettings.status, 200);
-    const preview = getAdminSettings.json.customerPreview as {
-      countries: Array<{ country: string }>;
-    };
-    assert.deepEqual(preview.countries.map((c) => c.country), ["NG", "US", "GB"]);
   });
 
   test("14. Streamlined manual activation provisions new customers without emailing passwords, activates existing customers, renews +12 months, and supports USD/GBP & filtering", async () => {
@@ -1700,7 +1730,7 @@ if (!PG_URL) {
     });
     assert.equal(dupTx.status, 409, "Duplicate bank transaction reference must be blocked with 409 Conflict");
 
-    // 2. Renewal for existing subscriber (+12 calendar months) via US/USD ($3)
+    // 2. Renewal for existing subscriber (+12 calendar months) via US/USD ($5.00)
     const firstExpires = String(newEnt.expires_at);
     const renewUsd = await invoke("POST", "/api/v1/admin/payments/manual-activate", {
       admin: financeAdmin,
@@ -1708,7 +1738,7 @@ if (!PG_URL) {
         customerEmail: newCustomerEmail,
         paymentCountry: "US",
         currency: "USD",
-        amountMinor: 300,
+        amountMinor: 500,
         transactionReference: "ACH-US-20261210-001",
         paymentDate: "2026-12-10",
         adminNotes: "US renewal verified",
@@ -1725,7 +1755,7 @@ if (!PG_URL) {
     assert.ok(String(renewedEnt.expires_at) > firstExpires, "Renewal must extend expiry by 12 months");
     assert.equal(Number(renewedEnt.renewal_count), 1);
 
-    // 3. International UK/GBP payment for an existing reader with no active entitlement grants identical 12-month access
+    // 3. International UK/GBP (£4.00) payment for an existing reader with no active entitlement grants identical 12-month access
     const existingNoAccessEmail = "existing-uk-reader@example.com";
     const nowIso = new Date().toISOString();
     const [ukUser] = await sql`
@@ -1739,7 +1769,7 @@ if (!PG_URL) {
         customerEmail: existingNoAccessEmail,
         paymentCountry: "GB",
         currency: "GBP",
-        amountMinor: 300,
+        amountMinor: 400,
         transactionReference: "FPS-UK-20261210-001",
         paymentDate: "2026-12-10",
       },

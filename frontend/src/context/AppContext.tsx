@@ -55,8 +55,8 @@ export const defaultConfig: AppConfig = {
     hardcoverNote:
       "Printed copies of The Balanced Life Devotional (₦5,000) are available for individual readers, parents, schools, churches, and youth organizations.",
     digitalEditionPriceKobo: 350000,
-    digitalPriceUsdCents: 300,
-    digitalPriceGbpPence: null,
+    digitalPriceUsdCents: 500,
+    digitalPriceGbpPence: 400,
     digitalAccessDurationMonths: 12,
     digitalEditionAvailability: "available",
     digitalEditionScope: "edition_2027",

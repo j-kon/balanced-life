@@ -14,7 +14,7 @@ export const formatCurrency = (minorUnits: number, currency = "NGN") => {
     return new Intl.NumberFormat("en-US", {
       style: "currency",
       currency: "USD",
-      minimumFractionDigits: Number.isInteger(major) ? 0 : 2,
+      minimumFractionDigits: 2,
       maximumFractionDigits: 2,
     }).format(major);
   }
@@ -22,7 +22,7 @@ export const formatCurrency = (minorUnits: number, currency = "NGN") => {
     return new Intl.NumberFormat("en-GB", {
       style: "currency",
       currency: "GBP",
-      minimumFractionDigits: Number.isInteger(major) ? 0 : 2,
+      minimumFractionDigits: 2,
       maximumFractionDigits: 2,
     }).format(major);
   }

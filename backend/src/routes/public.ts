@@ -167,42 +167,98 @@ export function registerPublicRoutes(
         bankAccounts: settings.bankTransferEnabled ? settings.bankAccounts : [],
       },
       onlineAccessPayment: (() => {
-        const ngnAcc = settings.bankAccounts.find((a) => a.currency === "NGN");
-        const countries =
-          settings.bankTransferEnabled && ngnAcc && settings.digitalEditionPriceKobo > 0
-            ? [
-                {
-                  country: "NG" as const,
-                  countryName: "Nigeria",
-                  currency: "NGN" as const,
-                  priceMinor: settings.digitalEditionPriceKobo,
-                  formattedPrice: new Intl.NumberFormat("en-NG", {
-                    style: "currency",
-                    currency: "NGN",
-                    maximumFractionDigits: 0,
-                  }).format(settings.digitalEditionPriceKobo / 100),
-                  bankAccount: {
-                    id: 1,
-                    bankName: ngnAcc.bankName,
-                    accountName: ngnAcc.accountName,
-                    accountNumber: ngnAcc.accountNumber,
+        const meta = [
+          {
+            country: "NG" as const,
+            countryName: "Nigeria",
+            currency: "NGN" as const,
+            priceMinor: settings.digitalEditionPriceKobo > 0 ? settings.digitalEditionPriceKobo : null,
+            accountRail: "ng_local" as const,
+            accountRailLabel: "Nigerian Local Bank Account",
+            accountType: "Nigerian Local Bank Account",
+            fmt: (m: number) =>
+              new Intl.NumberFormat("en-NG", {
+                style: "currency",
+                currency: "NGN",
+                minimumFractionDigits: Number.isInteger(m / 100) ? 0 : 2,
+                maximumFractionDigits: 2,
+              }).format(m / 100),
+          },
+          {
+            country: "US" as const,
+            countryName: "United States",
+            currency: "USD" as const,
+            priceMinor: settings.digitalPriceUsdCents && settings.digitalPriceUsdCents > 0 ? settings.digitalPriceUsdCents : null,
+            accountRail: "domiciliary" as const,
+            accountRailLabel: "Foreign-Currency Domiciliary Account",
+            accountType: "USD Domiciliary Account",
+            fmt: (m: number) =>
+              new Intl.NumberFormat("en-US", {
+                style: "currency",
+                currency: "USD",
+                minimumFractionDigits: 2,
+                maximumFractionDigits: 2,
+              }).format(m / 100),
+          },
+          {
+            country: "GB" as const,
+            countryName: "United Kingdom",
+            currency: "GBP" as const,
+            priceMinor: settings.digitalPriceGbpPence && settings.digitalPriceGbpPence > 0 ? settings.digitalPriceGbpPence : null,
+            accountRail: "domiciliary" as const,
+            accountRailLabel: "Foreign-Currency Domiciliary Account",
+            accountType: "GBP Domiciliary Account",
+            fmt: (m: number) =>
+              new Intl.NumberFormat("en-GB", {
+                style: "currency",
+                currency: "GBP",
+                minimumFractionDigits: 2,
+                maximumFractionDigits: 2,
+              }).format(m / 100),
+          },
+        ];
+        const countries = meta.map((m, idx) => {
+          const acc = settings.bankAccounts.find((a) => a.currency === m.currency);
+          const available = Boolean(settings.bankTransferEnabled && acc && m.priceMinor && m.priceMinor > 0);
+          return {
+            country: m.country,
+            countryName: m.countryName,
+            currency: m.currency,
+            available,
+            unavailableReason: available
+              ? ""
+              : `${m.countryName} (${m.currency}) bank transfer account is temporarily unavailable.`,
+            priceMinor: m.priceMinor,
+            formattedPrice: m.priceMinor ? m.fmt(m.priceMinor) : "",
+            bankAccount:
+              available && acc
+                ? {
+                    id: idx + 1,
+                    bankName: acc.bankName,
+                    accountName: acc.accountName,
+                    accountNumber: acc.accountNumber,
+                    accountRail: m.accountRail,
+                    accountRailLabel: m.accountRailLabel,
                     routingNumber: "",
                     sortCode: "",
-                    accountType: "",
+                    accountType: m.accountType,
                     iban: "",
                     swiftBic: "",
                     instructions: settings.bankTransferInstructions,
-                  },
-                },
-              ]
-            : [];
-        const whatsappDigits = (settings.whatsappSupportNumber || "+2349055002143").replace(/\D/g, "") || "2349055002143";
+                  }
+                : null,
+          };
+        });
+        const whatsappDigits =
+          (settings.whatsappSupportNumber || "+2349055002143").replace(/\D/g, "") ||
+          "2349055002143";
         return {
           enabled: Boolean(
             settings.digitalEditionAvailability === "available" &&
               settings.bankTransferEnabled &&
-              countries.length > 0,
+              countries.some((c) => c.available),
           ),
+          defaultCountry: "NG" as const,
           durationMonths: settings.digitalAccessDurationMonths || 12,
           whatsappNumber: settings.whatsappSupportNumber || "+2349055002143",
           whatsappDisplay: settings.whatsappSupportDisplay || "0905 500 2143",
