@@ -753,9 +753,12 @@ test.describe("End-to-End Production Workflows", () => {
       [/^Notifications/i, /5174\/notifications$/, /Operational Notifications/i],
       [/^Settings$/i, /5174\/settings$/, /Brand Identity.*Headlines/i],
     ] as const) {
-      await page.getByRole("link", { name: linkName }).click();
+      await page
+        .getByRole("complementary", { name: "Administration navigation" })
+        .getByRole("link", { name: linkName })
+        .click();
       await expect(page).toHaveURL(urlRe);
-      await expect(page.getByRole("heading", { name: headingRe })).toBeVisible();
+      await expect(page.getByRole("heading", { name: headingRe }).first()).toBeVisible();
     }
 
     // Activity & Security route: verify audit trail logged actions
