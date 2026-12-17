@@ -3113,17 +3113,19 @@ export async function createGuestOnlineAccessPaymentRequest(
   const emailActorHash = tokenHash(`guest-pay-email:${email}`);
   const oneHourAgo = new Date(Date.now() - 3600_000).toISOString();
 
+  const emailActorKey = `guest_payment_request:${emailActorHash}`;
+
   // Abuse rate limits (per IP & per email)
   const [ipRateRow] = await sql`
     SELECT COUNT(*)::int AS cnt FROM public.bank_transfer_rate_events
-    WHERE event_type = 'guest_payment_request' AND ip_hash = ${ipHash} AND created_at > ${oneHourAgo}
+    WHERE actor_key LIKE 'guest_payment_request:%' AND ip_hash = ${ipHash} AND created_at > ${oneHourAgo}
   `;
   if (Number(ipRateRow?.cnt || 0) >= 15) {
     throw new HttpError(429, "Too many payment requests from this network. Please wait a few minutes and try again.");
   }
   const [emailRateRow] = await sql`
     SELECT COUNT(*)::int AS cnt FROM public.bank_transfer_rate_events
-    WHERE event_type = 'guest_payment_request' AND actor_hash = ${emailActorHash} AND created_at > ${oneHourAgo}
+    WHERE actor_key = ${emailActorKey} AND created_at > ${oneHourAgo}
   `;
   if (Number(emailRateRow?.cnt || 0) >= 8) {
     throw new HttpError(429, "Too many payment requests for this email address. Please check your existing payment status or wait a few minutes.");
@@ -3251,8 +3253,8 @@ export async function createGuestOnlineAccessPaymentRequest(
     `;
 
     await tx`
-      INSERT INTO public.bank_transfer_rate_events (event_type, actor_hash, ip_hash, created_at)
-      VALUES ('guest_payment_request', ${emailActorHash}, ${ipHash}, ${nowIso})
+      INSERT INTO public.bank_transfer_rate_events (actor_key, ip_hash, created_at)
+      VALUES (${emailActorKey}, ${ipHash}, ${nowIso})
     `;
 
     await tx`
@@ -3350,9 +3352,10 @@ export async function lookupGuestOnlineAccessPaymentStatus(
 
   const ipHash = tokenHash(`guest-status-ip:${params.ip || "unknown"}`);
   const oneHourAgo = new Date(Date.now() - 3600_000).toISOString();
+  const statusRateKey = `guest_status_lookup:${tokenHash(refClean)}`;
   const [rateRow] = await sql`
     SELECT COUNT(*)::int AS cnt FROM public.bank_transfer_rate_events
-    WHERE event_type = 'guest_status_lookup' AND ip_hash = ${ipHash} AND created_at > ${oneHourAgo}
+    WHERE actor_key LIKE 'guest_status_lookup:%' AND ip_hash = ${ipHash} AND created_at > ${oneHourAgo}
   `;
   if (Number(rateRow?.cnt || 0) >= 60) {
     throw new HttpError(429, "Too many status lookup attempts. Please wait a few minutes.");
@@ -3370,8 +3373,8 @@ export async function lookupGuestOnlineAccessPaymentStatus(
 
   if (rows.length === 0) {
     await sql`
-      INSERT INTO public.bank_transfer_rate_events (event_type, actor_hash, ip_hash, created_at)
-      VALUES ('guest_status_lookup', ${tokenHash(refClean)}, ${ipHash}, ${new Date().toISOString()})
+      INSERT INTO public.bank_transfer_rate_events (actor_key, ip_hash, created_at)
+      VALUES (${statusRateKey}, ${ipHash}, ${new Date().toISOString()})
     `;
     throw new HttpError(404, "No matching payment request was found for those details.");
   }
@@ -3387,8 +3390,8 @@ export async function lookupGuestOnlineAccessPaymentStatus(
 
   if (!tokenMatches && !emailMatches) {
     await sql`
-      INSERT INTO public.bank_transfer_rate_events (event_type, actor_hash, ip_hash, created_at)
-      VALUES ('guest_status_lookup', ${tokenHash(refClean)}, ${ipHash}, ${new Date().toISOString()})
+      INSERT INTO public.bank_transfer_rate_events (actor_key, ip_hash, created_at)
+      VALUES (${statusRateKey}, ${ipHash}, ${new Date().toISOString()})
     `;
     throw new HttpError(404, "No matching payment request was found for those details.");
   }
