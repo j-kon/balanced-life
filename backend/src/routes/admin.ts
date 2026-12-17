@@ -1,5 +1,5 @@
 import type { FastifyInstance } from "fastify";
-import { and, asc, desc, eq, gt, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, ne, sql } from "drizzle-orm";
 import { z } from "zod";
 import type { Store } from "../db.js";
 import * as s from "../schema.js";
@@ -10,12 +10,27 @@ import {
   assertStrongAdminPassword,
   hashPassword,
   logAdminAudit,
+  newToken,
   parseCustomAdminPermissions,
+  publicAdmin,
+  requireAdmin,
   requireAdminPermission,
   requireOwner,
+  requireRecentPasswordConfirmation,
+  tokenHash,
   type AdminActor,
   type PublicAdmin,
 } from "../auth.js";
+import {
+  formatBankAccountRow,
+  formatBankTransferForAdmin,
+  listAdminBankTransfersLocal,
+  manualVerifyAndActivateLocal,
+  reviewBankTransferActionLocal,
+  verifyAndActivateBankTransferLocal,
+  COUNTRY_CURRENCY_MAP,
+  resolveBankAccountRail,
+} from "../services/bankTransfers.js";
 import { HttpError } from "../errors.js";
 import {
   adminBulkOrderUpdateSchema,
@@ -1148,6 +1163,42 @@ export function registerAdminRoutes(
           }))
       : [];
 
+    const btAccountsLocal = db.select().from(s.bankAccounts).all();
+    const btAccountMap = new Map(btAccountsLocal.map((a) => [a.id, a]));
+    const btRowsLocal = canPayments || canDigital
+      ? db.select().from(s.bankTransferPayments).orderBy(desc(s.bankTransferPayments.id)).limit(200).all()
+      : [];
+    const PENDING_BT = new Set([
+      "submitted",
+      "under_verification",
+      "partial_payment",
+      "overpayment_review",
+      "clarification_requested",
+    ]);
+    const todayPrefix = new Date().toISOString().slice(0, 10);
+    const formattedBts = btRowsLocal.map((r) =>
+      formatBankTransferForAdmin(r, btAccountMap.get(r.bankAccountId) ?? null),
+    );
+    const pendingPayments = formattedBts.filter((p) => PENDING_BT.has(p.status));
+    const paymentsVerifiedToday = btRowsLocal.filter(
+      (r) =>
+        ["verified", "access_activated"].includes(r.status) &&
+        String(r.verifiedAt || "").startsWith(todayPrefix),
+    ).length;
+    const verifiedRevenueByCurrency = {
+      NGN: canFinanceMetrics ? verifiedRevenueKobo : 0,
+      USD: canFinanceMetrics
+        ? digitalPurchaseRows
+            .filter((dp) => dp.status === "succeeded" && dp.currency === "USD")
+            .reduce((acc, dp) => acc + dp.amountKobo, 0)
+        : 0,
+      GBP: canFinanceMetrics
+        ? digitalPurchaseRows
+            .filter((dp) => dp.status === "succeeded" && dp.currency === "GBP")
+            .reduce((acc, dp) => acc + dp.amountKobo, 0)
+        : 0,
+    };
+
     return {
       metrics: {
         readers: canReaders ? readerUsers.length : 0,
@@ -1174,12 +1225,20 @@ export function registerAdminRoutes(
         expiredMemberships: canReaders || canPayments ? expiredSubs.length : 0,
         activeEntitlementsCount: canDigital ? activeEntitlementsCount : 0,
         digitalEditionsSold: canDigital ? paidDigitalPurchasesCount : 0,
-        pendingDigitalPurchases: canDigital
-          ? digitalPurchaseRows.filter(
-              (dp) =>
-                dp.status === "pending" || dp.status === "verifying_transfer",
-            ).length
+        pendingDigitalPurchases: canDigital || canPayments
+          ? Math.max(
+              pendingPayments.length,
+              digitalPurchaseRows.filter(
+                (dp) =>
+                  dp.status === "pending" || dp.status === "verifying_transfer",
+              ).length,
+            )
           : 0,
+        paymentsAwaitingVerification:
+          canPayments || canDigital ? pendingPayments.length : 0,
+        paymentsVerifiedToday:
+          canPayments || canDigital ? paymentsVerifiedToday : 0,
+        verifiedRevenueByCurrency,
         pendingPrintedOrders: canPrinted ? pendingPrintedOrdersCount : 0,
         ordersAwaitingDelivery: canPrinted ? ordersAwaitingDeliveryCount : 0,
         deliveredOrders: canPrinted ? deliveredOrdersCount : 0,
@@ -1267,6 +1326,9 @@ export function registerAdminRoutes(
         ? db.select().from(s.plans).orderBy(s.plans.months).all()
         : [],
       payments: canPayments ? paymentRows : [],
+      pendingPayments: canPayments || canDigital ? pendingPayments : [],
+      recentPaymentActivity:
+        canPayments || canDigital ? formattedBts.slice(0, 15) : [],
       digitalPurchases: canDigital || canPayments ? digitalPurchaseRows : [],
       onlineAccessRecords:
         canDigital || canPayments ? onlineAccessRecords : [],
@@ -2643,25 +2705,74 @@ export function registerAdminRoutes(
       .where(eq(s.users.legacyAdminStatus, "pending_decision"))
       .all();
 
+    const invitations = db
+      .select()
+      .from(s.adminInvitations)
+      .orderBy(desc(s.adminInvitations.id))
+      .limit(50)
+      .all();
+    const pendingTransferRow = db
+      .select()
+      .from(s.adminOwnershipTransfers)
+      .where(
+        and(
+          eq(s.adminOwnershipTransfers.status, "pending"),
+          gt(s.adminOwnershipTransfers.expiresAt, now),
+        ),
+      )
+      .orderBy(desc(s.adminOwnershipTransfers.id))
+      .get();
+    const adminById = new Map(staffRows.map((a) => [a.id, a]));
+    const ownershipTransfer = pendingTransferRow
+      ? {
+          id: pendingTransferRow.id,
+          fromOwnerAdminId: pendingTransferRow.fromOwnerAdminId,
+          fromOwnerName: adminById.get(pendingTransferRow.fromOwnerAdminId)?.name || "",
+          fromOwnerEmail: adminById.get(pendingTransferRow.fromOwnerAdminId)?.email || "",
+          toAdminId: pendingTransferRow.toAdminId,
+          toAdminName: adminById.get(pendingTransferRow.toAdminId)?.name || "",
+          toAdminEmail: adminById.get(pendingTransferRow.toAdminId)?.email || "",
+          previousOwnerNewRole: pendingTransferRow.previousOwnerNewRole,
+          status: pendingTransferRow.status,
+          expiresAt: pendingTransferRow.expiresAt,
+          createdAt: pendingTransferRow.createdAt,
+        }
+      : null;
+
+    const staff = staffRows.map((row) => ({
+      id: row.id,
+      name: row.name,
+      email: row.email,
+      role: row.role,
+      customPermissions: parseCustomAdminPermissions(row.customPermissionsJson),
+      status: row.status,
+      suspendedReason: row.suspendedReason,
+      mfaEnabled: Boolean(row.mfaEnabled),
+      mfaVerifiedAt: row.mfaVerifiedAt,
+      lastLoginAt: row.lastLoginAt,
+      lastActiveAt: row.lastActiveAt,
+      activeSessionsCount: activeSessions.filter(
+        (sess) => sess.adminId === row.id,
+      ).length,
+      createdAt: row.createdAt,
+      updatedAt: row.updatedAt,
+    }));
+
     return {
-      staff: staffRows.map((row) => ({
-        id: row.id,
-        name: row.name,
-        email: row.email,
-        role: row.role,
-        customPermissions: parseCustomAdminPermissions(row.customPermissionsJson),
-        status: row.status,
-        suspendedReason: row.suspendedReason,
-        mfaEnabled: Boolean(row.mfaEnabled),
-        mfaVerifiedAt: row.mfaVerifiedAt,
-        lastLoginAt: row.lastLoginAt,
-        lastActiveAt: row.lastActiveAt,
-        activeSessionsCount: activeSessions.filter(
-          (sess) => sess.adminId === row.id,
-        ).length,
-        createdAt: row.createdAt,
-        updatedAt: row.updatedAt,
+      staff,
+      items: staff,
+      invitations: invitations.map((inv) => ({
+        id: inv.id,
+        email: inv.email,
+        name: inv.name,
+        role: inv.role,
+        status: inv.status === "pending" && inv.expiresAt <= now ? "expired" : inv.status,
+        expiresAt: inv.expiresAt,
+        acceptedAt: inv.acceptedAt,
+        revokedAt: inv.revokedAt,
+        createdAt: inv.createdAt,
       })),
+      ownershipTransfer,
       pendingLegacyAdmins,
     };
   });
@@ -2758,6 +2869,13 @@ export function registerAdminRoutes(
     const nextRole = input.role ?? existing.role;
     const nextStatus = input.status ?? existing.status;
 
+    if (nextRole === "owner" && existing.role !== "owner") {
+      throw new HttpError(
+        400,
+        "Use the Ownership Transfer workflow to transfer Owner privileges.",
+      );
+    }
+
     if (
       targetId === owner.id &&
       (nextStatus === "suspended" || nextRole !== "owner")
@@ -2844,9 +2962,20 @@ export function registerAdminRoutes(
           .run();
       }
 
-      if (nextStatus === "suspended" || input.resetMfa || input.newPassword) {
+      if (
+        nextStatus === "suspended" ||
+        nextRole !== existing.role ||
+        nextCustomPermissions !== (existing.customPermissionsJson || "[]") ||
+        input.resetMfa ||
+        input.newPassword
+      ) {
         db.delete(s.adminSessions)
           .where(eq(s.adminSessions.adminId, targetId))
+          .run();
+      }
+      if (nextStatus === "suspended") {
+        db.delete(s.adminPushSubscriptions)
+          .where(eq(s.adminPushSubscriptions.adminId, targetId))
           .run();
       }
 
@@ -3074,6 +3203,662 @@ export function registerAdminRoutes(
     }
     audit(admin, "Updated payment settings", "settings", "payment-settings");
     return { ok: true, settings: getAppSettings(store) };
+  });
+
+  // --- Parity Bank Transfer Verification, Bank Accounts, Team Invite, Ownership Transfer & Admin PWA Push ---
+
+  app.get(prefix + "/admin/bank-transfers", async (req) => {
+    requireAdminPermission(req, "payments.read");
+    const q = (req.query || {}) as Record<string, string | undefined>;
+    return listAdminBankTransfersLocal(store, {
+      status: q.status,
+      currency: q.currency,
+      country: q.country,
+      search: q.search,
+      email: q.email,
+    });
+  });
+
+  app.post(prefix + "/admin/bank-transfers/:id/verify", async (req) => {
+    const admin = requireAdminPermission(req, "payments.write");
+    const paymentId = idOf(req);
+    const body = z
+      .object({
+        fundsReceivedConfirmed: z.boolean(),
+        receivingBankAccountId: z.coerce.number().int().positive(),
+        verifiedAmountKobo: z.coerce.number().int().positive(),
+        verifiedCurrency: z.enum(["NGN", "USD", "GBP"]),
+        confirmedBankTxRef: z.string().trim().min(4).max(160),
+        overpaymentApproved: z.boolean().optional(),
+        overpaymentHandlingNote: z.string().trim().max(500).optional(),
+        adminNotes: z.string().trim().max(1000).optional(),
+      })
+      .parse(req.body || {});
+    return verifyAndActivateBankTransferLocal(store, {
+      paymentId,
+      admin,
+      ...body,
+    });
+  });
+
+  app.post(prefix + "/admin/bank-transfers/:id/review", async (req) => {
+    const admin = requireAdminPermission(req, "payments.write");
+    const paymentId = idOf(req);
+    const body = z
+      .object({
+        action: z.enum(["under_verification", "request_clarification", "reject", "refund"]),
+        message: z.string().trim().max(1000).optional(),
+        adminNotes: z.string().trim().max(1000).optional(),
+        refundTransferConfirmed: z.boolean().optional(),
+        refundReference: z.string().trim().max(120).optional(),
+      })
+      .parse(req.body || {});
+    return reviewBankTransferActionLocal(store, { paymentId, admin, ...body });
+  });
+
+  app.post(prefix + "/admin/payments/manual-activate", async (req) => {
+    const admin = requireAdminPermission(req, "payments.write");
+    const body = z
+      .object({
+        customerEmail: z.string().email().max(254),
+        customerName: z.string().trim().max(120).optional(),
+        paymentCountry: z.enum(["NG", "US", "GB"]),
+        currency: z.enum(["NGN", "USD", "GBP"]),
+        amountMinor: z.coerce.number().int().positive(),
+        transactionReference: z.string().trim().min(4).max(160),
+        paymentDate: z.string().trim().min(4).max(64),
+        bankAccountId: z.coerce.number().int().positive().optional(),
+        adminNotes: z.string().trim().max(1000).optional(),
+        idempotencyKey: z.string().trim().max(120).optional(),
+      })
+      .parse(req.body || {});
+    return manualVerifyAndActivateLocal(store, { admin, ...body });
+  });
+
+  app.get(prefix + "/admin/bank-accounts", async (req) => {
+    requireAdminPermission(req, "payments.read");
+    const accounts = db
+      .select()
+      .from(s.bankAccounts)
+      .orderBy(asc(s.bankAccounts.country), desc(s.bankAccounts.isDefault), asc(s.bankAccounts.id))
+      .all()
+      .map(formatBankAccountRow);
+    const auditLogs = db
+      .select()
+      .from(s.bankAccountAuditLogs)
+      .orderBy(desc(s.bankAccountAuditLogs.id))
+      .limit(50)
+      .all();
+    return { accounts, auditLogs };
+  });
+
+  app.post(prefix + "/admin/bank-accounts", async (req) => {
+    const owner = requireOwner(req);
+    const data = z
+      .object({
+        country: z.enum(["NG", "US", "GB"]),
+        accountRail: z.enum(["ng_local", "domiciliary", "us_domestic", "uk_domestic"]).optional(),
+        bankName: z.string().trim().min(2).max(120),
+        accountName: z.string().trim().min(2).max(160),
+        accountNumber: z.string().trim().min(4).max(34),
+        routingNumber: z.string().trim().max(32).default(""),
+        sortCode: z.string().trim().max(32).default(""),
+        accountType: z.string().trim().max(60).default(""),
+        iban: z.string().trim().max(40).default(""),
+        swiftBic: z.string().trim().max(24).default(""),
+        enabled: z.boolean().default(false),
+        isDefault: z.boolean().default(false),
+        instructions: z.string().trim().max(1000).default(""),
+        currentPassword: z.string().max(128).optional(),
+      })
+      .parse(req.body || {});
+    await requireRecentPasswordConfirmation(store, req, data.currentPassword);
+    const currency = COUNTRY_CURRENCY_MAP[data.country];
+    const rail = resolveBankAccountRail({ ...data, country: data.country });
+    const nowIso = new Date().toISOString();
+    const created = db
+      .insert(s.bankAccounts)
+      .values({
+        country: data.country,
+        currency,
+        accountRail: rail,
+        bankName: data.bankName,
+        accountName: data.accountName,
+        accountNumber: data.accountNumber,
+        routingNumber: data.routingNumber,
+        sortCode: data.sortCode,
+        accountType: data.accountType,
+        iban: data.iban,
+        swiftBic: data.swiftBic,
+        enabled: data.enabled,
+        isDefault: data.isDefault,
+        instructions: data.instructions,
+        updatedByAdminId: owner.id,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      })
+      .returning()
+      .get();
+    audit(owner, `Created ${data.country}/${currency} bank account #${created.id}`, "bank_account", created.id);
+    return { account: formatBankAccountRow(created) };
+  });
+
+  app.patch(prefix + "/admin/bank-accounts/:id", async (req) => {
+    const owner = requireOwner(req);
+    const accId = idOf(req);
+    const data = z
+      .object({
+        accountRail: z.enum(["ng_local", "domiciliary", "us_domestic", "uk_domestic"]).optional(),
+        bankName: z.string().trim().min(2).max(120).optional(),
+        accountName: z.string().trim().min(2).max(160).optional(),
+        accountNumber: z.string().trim().min(4).max(34).optional(),
+        routingNumber: z.string().trim().max(32).optional(),
+        sortCode: z.string().trim().max(32).optional(),
+        accountType: z.string().trim().max(60).optional(),
+        iban: z.string().trim().max(40).optional(),
+        swiftBic: z.string().trim().max(24).optional(),
+        enabled: z.boolean().optional(),
+        isDefault: z.boolean().optional(),
+        instructions: z.string().trim().max(1000).optional(),
+        currentPassword: z.string().max(128).optional(),
+      })
+      .parse(req.body || {});
+    await requireRecentPasswordConfirmation(store, req, data.currentPassword);
+    const existing = db.select().from(s.bankAccounts).where(eq(s.bankAccounts.id, accId)).get();
+    if (!existing) throw new HttpError(404, "Bank account not found.");
+    const nowIso = new Date().toISOString();
+    const updated = db
+      .update(s.bankAccounts)
+      .set({
+        accountRail: data.accountRail ?? existing.accountRail,
+        bankName: data.bankName ?? existing.bankName,
+        accountName: data.accountName ?? existing.accountName,
+        accountNumber: data.accountNumber ?? existing.accountNumber,
+        routingNumber: data.routingNumber ?? existing.routingNumber,
+        sortCode: data.sortCode ?? existing.sortCode,
+        accountType: data.accountType ?? existing.accountType,
+        iban: data.iban ?? existing.iban,
+        swiftBic: data.swiftBic ?? existing.swiftBic,
+        enabled: data.enabled ?? existing.enabled,
+        isDefault: data.isDefault ?? existing.isDefault,
+        instructions: data.instructions ?? existing.instructions,
+        updatedByAdminId: owner.id,
+        updatedAt: nowIso,
+      })
+      .where(eq(s.bankAccounts.id, accId))
+      .returning()
+      .get();
+    audit(owner, `Updated bank account #${accId}`, "bank_account", accId);
+    return { account: formatBankAccountRow(updated) };
+  });
+
+  const NON_OWNER_ROLES_LOCAL = ["content_editor", "orders_manager", "finance_manager"] as const;
+
+  app.post(prefix + "/admin/staff/invite", async (req) => {
+    const owner = requireOwner(req);
+    const data = z
+      .object({
+        name: z.string().trim().min(2).max(100),
+        email: z.string().email().max(254).transform((v) => v.toLowerCase()),
+        role: z.enum(NON_OWNER_ROLES_LOCAL),
+        currentPassword: z.string().max(128).optional(),
+      })
+      .parse(req.body || {});
+    await requireRecentPasswordConfirmation(store, req, data.currentPassword);
+    if (db.select({ id: s.adminUsers.id }).from(s.adminUsers).where(eq(s.adminUsers.email, data.email)).get()) {
+      throw new HttpError(409, "An administrator account already uses that email address.");
+    }
+    if (db.select({ id: s.users.id }).from(s.users).where(eq(s.users.email, data.email)).get()) {
+      throw new HttpError(409, "This email belongs to a reader account. Use a separate administrator email.");
+    }
+    const nowIso = new Date().toISOString();
+    const expiresAt = new Date(Date.now() + 48 * 3600_000).toISOString();
+    const rawToken = newToken();
+    const inv = sqlite.transaction(() => {
+      db.update(s.adminInvitations)
+        .set({ status: "revoked", revokedAt: nowIso })
+        .where(and(eq(s.adminInvitations.email, data.email), eq(s.adminInvitations.status, "pending")))
+        .run();
+      return db
+        .insert(s.adminInvitations)
+        .values({
+          email: data.email,
+          name: data.name,
+          role: data.role,
+          tokenHash: tokenHash(rawToken),
+          invitedByAdminId: owner.id,
+          status: "pending",
+          expiresAt,
+          createdAt: nowIso,
+        })
+        .returning()
+        .get();
+    })();
+    audit(owner, `Invited ${data.email} as ${data.role}`, "admin_invitation", inv.id);
+    return {
+      invitation: {
+        id: inv.id,
+        email: inv.email,
+        name: inv.name,
+        role: inv.role,
+        status: inv.status,
+        expiresAt: inv.expiresAt,
+        createdAt: inv.createdAt,
+      },
+      inviteUrl: `${appOrigin.replace("5173", "5174")}/accept-invite?token=${encodeURIComponent(rawToken)}`,
+      emailStatus: "queued" as const,
+    };
+  });
+
+  app.delete(prefix + "/admin/staff/invitations/:id", async (req) => {
+    const owner = requireOwner(req);
+    const invId = idOf(req);
+    const nowIso = new Date().toISOString();
+    const updated = db
+      .update(s.adminInvitations)
+      .set({ status: "revoked", revokedAt: nowIso })
+      .where(and(eq(s.adminInvitations.id, invId), eq(s.adminInvitations.status, "pending")))
+      .returning()
+      .get();
+    if (!updated) throw new HttpError(404, "Pending invitation not found.");
+    audit(owner, `Revoked administrator invitation for ${updated.email}`, "admin_invitation", invId);
+    return { ok: true };
+  });
+
+  app.delete(prefix + "/admin/staff/:id", async (req) => {
+    const owner = requireOwner(req);
+    const targetId = idOf(req);
+    const body = z.object({ currentPassword: z.string().max(128).optional() }).parse(req.body || {});
+    await requireRecentPasswordConfirmation(store, req, body.currentPassword);
+    if (targetId === owner.id) {
+      throw new HttpError(400, "You cannot remove your own administrator account.");
+    }
+    const existing = db.select().from(s.adminUsers).where(eq(s.adminUsers.id, targetId)).get();
+    if (!existing) throw new HttpError(404, "Administrator not found.");
+    if (existing.role === "owner") {
+      throw new HttpError(400, "Owner accounts cannot be removed directly. Transfer ownership first.");
+    }
+    sqlite.transaction(() => {
+      db.delete(s.adminSessions).where(eq(s.adminSessions.adminId, targetId)).run();
+      db.delete(s.adminPushSubscriptions).where(eq(s.adminPushSubscriptions.adminId, targetId)).run();
+      db.delete(s.adminUsers).where(eq(s.adminUsers.id, targetId)).run();
+    })();
+    audit(owner, `Removed administrator ${existing.email} (${existing.role})`, "admin_staff", targetId);
+    return { ok: true };
+  });
+
+  // --- Phase 5: Ownership Transfer ---
+  app.get(prefix + "/admin/ownership-transfer", async (req) => {
+    const admin = requireAdmin(req);
+    const nowIso = new Date().toISOString();
+    const row = db
+      .select()
+      .from(s.adminOwnershipTransfers)
+      .where(
+        and(
+          eq(s.adminOwnershipTransfers.status, "pending"),
+          gt(s.adminOwnershipTransfers.expiresAt, nowIso),
+        ),
+      )
+      .orderBy(desc(s.adminOwnershipTransfers.id))
+      .all()
+      .find((t) => t.fromOwnerAdminId === admin.id || t.toAdminId === admin.id);
+    if (!row) return { transfer: null };
+    const fromRow = db.select().from(s.adminUsers).where(eq(s.adminUsers.id, row.fromOwnerAdminId)).get();
+    const toRow = db.select().from(s.adminUsers).where(eq(s.adminUsers.id, row.toAdminId)).get();
+    return {
+      transfer: {
+        id: row.id,
+        fromOwnerAdminId: row.fromOwnerAdminId,
+        fromOwnerName: fromRow?.name || "",
+        fromOwnerEmail: fromRow?.email || "",
+        toAdminId: row.toAdminId,
+        toAdminName: toRow?.name || "",
+        toAdminEmail: toRow?.email || "",
+        previousOwnerNewRole: row.previousOwnerNewRole,
+        status: row.status,
+        expiresAt: row.expiresAt,
+        createdAt: row.createdAt,
+        isRecipient: row.toAdminId === admin.id,
+        isInitiator: row.fromOwnerAdminId === admin.id,
+      },
+    };
+  });
+
+  app.post(prefix + "/admin/ownership-transfer/initiate", async (req) => {
+    const owner = requireOwner(req);
+    const data = z
+      .object({
+        targetAdminId: z.coerce.number().int().positive(),
+        previousOwnerNewRole: z.enum(NON_OWNER_ROLES_LOCAL),
+        currentPassword: z.string().min(1).max(128),
+      })
+      .parse(req.body || {});
+    await requireRecentPasswordConfirmation(store, req, data.currentPassword, {
+      requireExplicitPassword: true,
+    });
+    if (data.targetAdminId === owner.id) {
+      throw new HttpError(400, "Select a different active administrator as the new owner.");
+    }
+    const nowIso = new Date().toISOString();
+    const expiresAt = new Date(Date.now() + 24 * 3600_000).toISOString();
+    const { transfer, target } = sqlite.transaction(() => {
+      const existingPending = db
+        .select()
+        .from(s.adminOwnershipTransfers)
+        .where(
+          and(
+            eq(s.adminOwnershipTransfers.status, "pending"),
+            gt(s.adminOwnershipTransfers.expiresAt, nowIso),
+          ),
+        )
+        .get();
+      if (existingPending) {
+        throw new HttpError(409, "An ownership transfer request is already pending.");
+      }
+      const tgt = db.select().from(s.adminUsers).where(eq(s.adminUsers.id, data.targetAdminId)).get();
+      if (!tgt) throw new HttpError(404, "Target administrator not found.");
+      if (tgt.status !== "active") throw new HttpError(400, "Target administrator must be active.");
+      if (tgt.role === "owner") throw new HttpError(400, "Target administrator already holds the owner role.");
+      const created = db
+        .insert(s.adminOwnershipTransfers)
+        .values({
+          fromOwnerAdminId: owner.id,
+          toAdminId: tgt.id,
+          previousOwnerNewRole: data.previousOwnerNewRole,
+          tokenHash: tokenHash(newToken()),
+          status: "pending",
+          expiresAt,
+          createdAt: nowIso,
+        })
+        .returning()
+        .get();
+      db.insert(s.adminNotifications)
+        .values({
+          adminId: tgt.id,
+          requiredPermission: "overview.read",
+          category: "ownership_transfer",
+          title: "Ownership transfer request awaiting your acceptance",
+          body: `${owner.name} has nominated you to become the new Owner of The Balanced Life Admin Portal.`,
+          actionUrl: "/team",
+          entityType: "admin_ownership_transfer",
+          entityId: String(created.id),
+          createdAt: nowIso,
+        })
+        .run();
+      return { transfer: created, target: tgt };
+    })();
+    audit(
+      owner,
+      `Initiated ownership transfer to ${target.email} (previous owner new role: ${data.previousOwnerNewRole})`,
+      "admin_ownership_transfer",
+      transfer.id,
+    );
+    return {
+      transfer: {
+        id: transfer.id,
+        fromOwnerAdminId: owner.id,
+        toAdminId: target.id,
+        toAdminName: target.name,
+        toAdminEmail: target.email,
+        previousOwnerNewRole: data.previousOwnerNewRole,
+        status: "pending",
+        expiresAt,
+      },
+    };
+  });
+
+  app.post(prefix + "/admin/ownership-transfer/:id/cancel", async (req) => {
+    const owner = requireOwner(req);
+    const transferId = idOf(req);
+    const nowIso = new Date().toISOString();
+    const updated = db
+      .update(s.adminOwnershipTransfers)
+      .set({ status: "cancelled", cancelledAt: nowIso })
+      .where(
+        and(
+          eq(s.adminOwnershipTransfers.id, transferId),
+          eq(s.adminOwnershipTransfers.fromOwnerAdminId, owner.id),
+          eq(s.adminOwnershipTransfers.status, "pending"),
+        ),
+      )
+      .returning()
+      .get();
+    if (!updated) throw new HttpError(404, "Pending ownership transfer not found.");
+    audit(owner, `Cancelled pending ownership transfer #${transferId}`, "admin_ownership_transfer", transferId);
+    return { ok: true };
+  });
+
+  app.post(prefix + "/admin/ownership-transfer/:id/decline", async (req) => {
+    const admin = requireAdmin(req);
+    const transferId = idOf(req);
+    const nowIso = new Date().toISOString();
+    const updated = db
+      .update(s.adminOwnershipTransfers)
+      .set({ status: "declined", cancelledAt: nowIso })
+      .where(
+        and(
+          eq(s.adminOwnershipTransfers.id, transferId),
+          eq(s.adminOwnershipTransfers.toAdminId, admin.id),
+          eq(s.adminOwnershipTransfers.status, "pending"),
+        ),
+      )
+      .returning()
+      .get();
+    if (!updated) throw new HttpError(404, "Pending ownership transfer not found for your account.");
+    audit(admin, `Declined ownership transfer #${transferId}`, "admin_ownership_transfer", transferId);
+    return { ok: true };
+  });
+
+  app.post(prefix + "/admin/ownership-transfer/:id/accept", async (req) => {
+    const recipient = requireAdmin(req);
+    const transferId = idOf(req);
+    const data = z.object({ currentPassword: z.string().min(1).max(128) }).parse(req.body || {});
+    await requireRecentPasswordConfirmation(store, req, data.currentPassword, {
+      requireExplicitPassword: true,
+    });
+    const nowIso = new Date().toISOString();
+    const completed = sqlite.transaction(() => {
+      const transfer = db
+        .select()
+        .from(s.adminOwnershipTransfers)
+        .where(eq(s.adminOwnershipTransfers.id, transferId))
+        .get();
+      if (!transfer || transfer.status !== "pending" || transfer.expiresAt <= nowIso) {
+        throw new HttpError(400, "This ownership transfer request is no longer pending or has expired.");
+      }
+      if (transfer.toAdminId !== recipient.id) {
+        throw new HttpError(403, "Only the nominated administrator can accept this ownership transfer.");
+      }
+      const fromRow = db.select().from(s.adminUsers).where(eq(s.adminUsers.id, transfer.fromOwnerAdminId)).get();
+      const toRow = db.select().from(s.adminUsers).where(eq(s.adminUsers.id, transfer.toAdminId)).get();
+      if (!fromRow || fromRow.role !== "owner" || fromRow.status !== "active") {
+        throw new HttpError(409, "Initiating owner account is no longer an active owner.");
+      }
+      if (!toRow || toRow.status !== "active") {
+        throw new HttpError(409, "Recipient account must be active.");
+      }
+      const promoted = db
+        .update(s.adminUsers)
+        .set({ role: "owner", updatedAt: nowIso })
+        .where(eq(s.adminUsers.id, toRow.id))
+        .returning()
+        .get();
+      const demoted = db
+        .update(s.adminUsers)
+        .set({ role: transfer.previousOwnerNewRole, updatedAt: nowIso })
+        .where(eq(s.adminUsers.id, fromRow.id))
+        .returning()
+        .get();
+      db.update(s.adminOwnershipTransfers)
+        .set({ status: "accepted", acceptedAt: nowIso })
+        .where(eq(s.adminOwnershipTransfers.id, transferId))
+        .run();
+      db.delete(s.adminSessions).where(eq(s.adminSessions.adminId, fromRow.id)).run();
+      if (req.adminSessionTokenHash) {
+        db.delete(s.adminSessions)
+          .where(
+            and(
+              eq(s.adminSessions.adminId, toRow.id),
+              ne(s.adminSessions.tokenHash, req.adminSessionTokenHash),
+            ),
+          )
+          .run();
+      }
+      audit(
+        publicAdmin(promoted, true),
+        `Completed atomic ownership transfer from ${demoted.email} (now ${transfer.previousOwnerNewRole}) to ${promoted.email}`,
+        "admin_ownership_transfer",
+        transferId,
+      );
+      return { promoted, prevNewRole: transfer.previousOwnerNewRole };
+    })();
+    return {
+      ok: true,
+      admin: publicAdmin(completed.promoted, true),
+      previousOwnerNewRole: completed.prevNewRole,
+    };
+  });
+
+  // --- Phase 7 & 8: Admin PWA Push Subscriptions & Admin Notifications ---
+  app.get(prefix + "/admin/me/push-devices", async (req) => {
+    const admin = requireAdmin(req);
+    const devices = db
+      .select()
+      .from(s.adminPushSubscriptions)
+      .where(and(eq(s.adminPushSubscriptions.adminId, admin.id), eq(s.adminPushSubscriptions.status, "active")))
+      .orderBy(desc(s.adminPushSubscriptions.id))
+      .all();
+    return {
+      webPush: {
+        configured: Boolean(pushProvider?.configured),
+        publicKey: pushProvider?.publicKey || null,
+      },
+      devices: devices.map((d) => ({
+        id: d.id,
+        deviceLabel: d.deviceLabel || "Admin Device",
+        paymentAlertsEnabled: Boolean(d.paymentAlertsEnabled),
+        status: d.status,
+        lastSuccessAt: d.lastSuccessAt,
+        createdAt: d.createdAt,
+      })),
+    };
+  });
+
+  app.post(prefix + "/admin/me/push-subscribe", async (req) => {
+    const admin = requireAdmin(req);
+    const data = z
+      .object({
+        endpoint: z.string().url().max(2048),
+        keys: z.object({ p256dh: z.string().min(16).max(512), auth: z.string().min(8).max(256) }),
+        deviceLabel: z.string().trim().max(120).optional(),
+        paymentAlertsEnabled: z.boolean().optional().default(true),
+      })
+      .parse(req.body || {});
+    const nowIso = new Date().toISOString();
+    const ua = typeof req.headers["user-agent"] === "string" ? req.headers["user-agent"].slice(0, 240) : "";
+    const saved = db
+      .insert(s.adminPushSubscriptions)
+      .values({
+        adminId: admin.id,
+        endpoint: data.endpoint,
+        p256dhKey: data.keys.p256dh,
+        authKey: data.keys.auth,
+        userAgent: ua,
+        deviceLabel: data.deviceLabel || "Admin Device",
+        paymentAlertsEnabled: data.paymentAlertsEnabled,
+        status: "active",
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      })
+      .onConflictDoUpdate({
+        target: s.adminPushSubscriptions.endpoint,
+        set: {
+          adminId: admin.id,
+          p256dhKey: data.keys.p256dh,
+          authKey: data.keys.auth,
+          deviceLabel: data.deviceLabel || "Admin Device",
+          paymentAlertsEnabled: data.paymentAlertsEnabled,
+          status: "active",
+          updatedAt: nowIso,
+        },
+      })
+      .returning()
+      .get();
+    return {
+      ok: true,
+      device: {
+        id: saved.id,
+        deviceLabel: saved.deviceLabel,
+        paymentAlertsEnabled: Boolean(saved.paymentAlertsEnabled),
+        status: saved.status,
+      },
+    };
+  });
+
+  app.post(prefix + "/admin/me/push-unsubscribe", async (req) => {
+    const admin = requireAdmin(req);
+    const data = z.object({ endpoint: z.string().trim().max(2048).optional() }).parse(req.body || {});
+    if (data.endpoint) {
+      db.delete(s.adminPushSubscriptions)
+        .where(and(eq(s.adminPushSubscriptions.adminId, admin.id), eq(s.adminPushSubscriptions.endpoint, data.endpoint)))
+        .run();
+    } else {
+      db.delete(s.adminPushSubscriptions).where(eq(s.adminPushSubscriptions.adminId, admin.id)).run();
+    }
+    return { ok: true };
+  });
+
+  app.get(prefix + "/admin/me/notifications", async (req) => {
+    const admin = requireAdmin(req);
+    const rows = db
+      .select()
+      .from(s.adminNotifications)
+      .orderBy(desc(s.adminNotifications.id))
+      .limit(30)
+      .all()
+      .filter(
+        (r) =>
+          r.adminId === admin.id ||
+          (r.adminId === null && admin.permissions.includes(r.requiredPermission as never)),
+      );
+    return {
+      unreadCount: rows.filter((r) => !r.readAt).length,
+      items: rows.map((r) => ({
+        id: r.id,
+        category: r.category,
+        title: r.title,
+        body: r.body,
+        actionUrl: r.actionUrl,
+        entityType: r.entityType,
+        entityId: r.entityId,
+        readAt: r.readAt,
+        createdAt: r.createdAt,
+      })),
+    };
+  });
+
+  app.post(prefix + "/admin/me/notifications/read", async (req) => {
+    const admin = requireAdmin(req);
+    const nowIso = new Date().toISOString();
+    const data = z.object({ id: z.coerce.number().int().positive().optional() }).parse(req.body || {});
+    if (data.id) {
+      db.update(s.adminNotifications)
+        .set({ readAt: nowIso })
+        .where(eq(s.adminNotifications.id, data.id))
+        .run();
+    } else {
+      const rows = db.select().from(s.adminNotifications).all();
+      for (const r of rows) {
+        if (!r.readAt && (r.adminId === admin.id || r.adminId === null)) {
+          db.update(s.adminNotifications)
+            .set({ readAt: nowIso })
+            .where(eq(s.adminNotifications.id, r.id))
+            .run();
+        }
+      }
+    }
+    return { ok: true };
   });
 }
 

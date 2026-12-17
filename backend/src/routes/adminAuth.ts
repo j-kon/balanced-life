@@ -97,9 +97,10 @@ export function registerAdminAuthRoutes(
     mfaVerified: boolean,
   ) => {
     const base = publicAdmin(admin, mfaVerified);
+    const ready = !base.mfaEnabled || base.mfaVerified;
     return {
       ...base,
-      permissions: base.mfaEnabled && base.mfaVerified ? base.permissions : [],
+      permissions: ready ? base.permissions : [],
     };
   };
 
@@ -114,7 +115,7 @@ export function registerAdminAuthRoutes(
       };
     }
 
-    const fullyVerified = req.admin.mfaEnabled && req.admin.mfaVerified;
+    const fullyVerified = !req.admin.mfaEnabled || req.admin.mfaVerified;
     const unusedRecoveryCodesCount = fullyVerified
       ? db
           .select()
@@ -133,8 +134,8 @@ export function registerAdminAuthRoutes(
         ...req.admin,
         permissions: fullyVerified ? req.admin.permissions : [],
       },
-      mfaEnrollmentRequired: !req.admin.mfaEnabled,
-      mfaChallengeRequired: req.admin.mfaEnabled && !req.admin.mfaVerified,
+      mfaEnrollmentRequired: false,
+      mfaChallengeRequired: Boolean(req.admin.mfaEnabled && !req.admin.mfaVerified),
       unusedRecoveryCodesCount,
       idleTimeoutMinutes: options.adminSessionIdleMinutes,
     };
@@ -236,10 +237,11 @@ export function registerAdminAuthRoutes(
         .returning()
         .get();
 
+      const mfaEnabled = Boolean(updated.mfaEnabled);
       await establishAdminSession(store, updated, req, reply, {
         isProduction: options.isProduction,
         maxHours: options.adminSessionMaxHours,
-        mfaVerified: false,
+        mfaVerified: !mfaEnabled,
       });
 
       logAdminAudit(
@@ -250,20 +252,196 @@ export function registerAdminAuthRoutes(
           email: updated.email,
           role: updated.role,
         },
-        updated.mfaEnabled
-          ? "Verified administrator password; awaiting MFA verification"
-          : "Signed in for mandatory initial MFA enrollment",
+        mfaEnabled
+          ? "Verified administrator password; awaiting optional MFA verification"
+          : "Signed in to administrator portal",
         "admin_auth",
         updated.id,
         nowIso,
       );
 
       return {
-        admin: sanitizeForResponse(updated, false),
-        nextStep: updated.mfaEnabled ? "verify_mfa" : "enroll_mfa",
+        admin: sanitizeForResponse(updated, !mfaEnabled),
+        nextStep: mfaEnabled ? "verify_mfa" : "dashboard",
       };
     },
   );
+
+  app.post(prefix + "/admin/auth/confirm-password", async (req) => {
+    const admin = requireAdmin(req);
+    const body = z
+      .object({ currentPassword: z.string().min(1).max(128) })
+      .parse(req.body || {});
+    const row = db
+      .select()
+      .from(s.adminUsers)
+      .where(eq(s.adminUsers.id, admin.id))
+      .get();
+    if (!row || !(await verifyPassword(body.currentPassword, row.passwordHash))) {
+      throw new HttpError(401, "Current password is incorrect.");
+    }
+    const nowIso = new Date().toISOString();
+    if (req.adminSessionTokenHash) {
+      db.update(s.adminSessions)
+        .set({ lastPasswordConfirmedAt: nowIso, lastActivityAt: nowIso })
+        .where(eq(s.adminSessions.tokenHash, req.adminSessionTokenHash))
+        .run();
+    }
+    return { ok: true, confirmedAt: nowIso };
+  });
+
+  app.post(prefix + "/admin/auth/mfa/disable", async (req) => {
+    const admin = requireAdmin(req);
+    const body = z
+      .object({ currentPassword: z.string().min(1).max(128) })
+      .parse(req.body || {});
+    const row = db
+      .select()
+      .from(s.adminUsers)
+      .where(eq(s.adminUsers.id, admin.id))
+      .get();
+    if (!row || !(await verifyPassword(body.currentPassword, row.passwordHash))) {
+      throw new HttpError(401, "Current password is incorrect.");
+    }
+    const nowIso = new Date().toISOString();
+    const updated = store.sqlite.transaction(() => {
+      const next = db
+        .update(s.adminUsers)
+        .set({
+          mfaEnabled: false,
+          mfaSecretEnc: null,
+          mfaPendingSecretEnc: null,
+          mfaVerifiedAt: null,
+          updatedAt: nowIso,
+        })
+        .where(eq(s.adminUsers.id, admin.id))
+        .returning()
+        .get();
+      db.delete(s.adminMfaRecoveryCodes)
+        .where(eq(s.adminMfaRecoveryCodes.adminId, admin.id))
+        .run();
+      if (req.adminSessionTokenHash) {
+        db.update(s.adminSessions)
+          .set({
+            mfaVerified: true,
+            lastPasswordConfirmedAt: nowIso,
+            lastActivityAt: nowIso,
+          })
+          .where(eq(s.adminSessions.tokenHash, req.adminSessionTokenHash))
+          .run();
+        db.delete(s.adminSessions)
+          .where(
+            and(
+              eq(s.adminSessions.adminId, admin.id),
+              ne(s.adminSessions.tokenHash, req.adminSessionTokenHash),
+            ),
+          )
+          .run();
+      }
+      logAdminAudit(
+        store,
+        { id: next.id, name: next.name, email: next.email, role: next.role },
+        "Disabled optional two-factor authentication",
+        "admin_auth",
+        next.id,
+        nowIso,
+      );
+      return next;
+    })();
+    return { admin: publicAdmin(updated, true) };
+  });
+
+  app.get(prefix + "/admin/auth/invite-preview", async (req) => {
+    const q = (req.query || {}) as Record<string, string | undefined>;
+    const rawToken = String(q.token || "").trim();
+    if (rawToken.length < 24) {
+      throw new HttpError(400, "Invalid invitation link.");
+    }
+    const nowIso = new Date().toISOString();
+    const inv = db
+      .select()
+      .from(s.adminInvitations)
+      .where(eq(s.adminInvitations.tokenHash, tokenHash(rawToken)))
+      .get();
+    if (!inv || inv.status !== "pending" || inv.expiresAt <= nowIso) {
+      throw new HttpError(400, "This administrator invitation link is invalid or has expired.");
+    }
+    return {
+      valid: true,
+      email: inv.email,
+      name: inv.name,
+      role: inv.role,
+      expiresAt: inv.expiresAt,
+    };
+  });
+
+  app.post(prefix + "/admin/auth/accept-invite", async (req, reply) => {
+    const body = z
+      .object({
+        token: z.string().trim().min(24).max(256),
+        name: z.string().trim().min(2).max(120).optional(),
+        password: z.string().min(12).max(128),
+      })
+      .parse(req.body || {});
+    assertStrongAdminPassword(body.password);
+    const nowIso = new Date().toISOString();
+    const passwordHash = await hashPassword(body.password);
+
+    const created = store.sqlite.transaction(() => {
+      const inv = db
+        .select()
+        .from(s.adminInvitations)
+        .where(eq(s.adminInvitations.tokenHash, tokenHash(body.token)))
+        .get();
+      if (!inv || inv.status !== "pending" || inv.expiresAt <= nowIso) {
+        throw new HttpError(400, "This administrator invitation link is invalid or has expired.");
+      }
+      const email = inv.email.trim().toLowerCase();
+      if (db.select({ id: s.adminUsers.id }).from(s.adminUsers).where(eq(s.adminUsers.email, email)).get()) {
+        throw new HttpError(409, "An administrator account with this email already exists.");
+      }
+      if (db.select({ id: s.users.id }).from(s.users).where(eq(s.users.email, email)).get()) {
+        throw new HttpError(409, "This email belongs to a reader account. Use a separate administrator email.");
+      }
+      const displayName = (body.name || inv.name || "").trim() || email.split("@")[0] || "Administrator";
+      const inserted = db
+        .insert(s.adminUsers)
+        .values({
+          name: displayName,
+          email,
+          passwordHash,
+          role: inv.role,
+          customPermissionsJson: "[]",
+          status: "active",
+          suspendedReason: "",
+          mfaEnabled: false,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        })
+        .returning()
+        .get();
+      db.update(s.adminInvitations)
+        .set({ status: "accepted", acceptedAt: nowIso })
+        .where(eq(s.adminInvitations.id, inv.id))
+        .run();
+      logAdminAudit(
+        store,
+        { id: inserted.id, name: inserted.name, email: inserted.email, role: inserted.role },
+        `Accepted administrator invitation and created ${inserted.role} account`,
+        "admin_invitation",
+        inv.id,
+        nowIso,
+      );
+      return inserted;
+    })();
+
+    const admin = await establishAdminSession(store, created, req, reply, {
+      isProduction: options.isProduction,
+      maxHours: options.adminSessionMaxHours,
+      mfaVerified: true,
+    });
+    return { admin, nextStep: "dashboard" };
+  });
 
   app.post(
     prefix + "/admin/auth/mfa/enroll",
@@ -807,6 +985,7 @@ export function registerAdminAuthRoutes(
     { config: { rateLimit: { max: 12, timeWindow: "15 minutes" } } },
     async (req) => {
       const input = resetPasswordWithCodeSchema.parse(req.body);
+      const disableMfa = Boolean((req.body as { disableMfa?: boolean } | undefined)?.disableMfa);
       await completePasswordResetWithProof(store, emailService, {
         scope: "admin",
         email: input.email,
@@ -815,10 +994,43 @@ export function registerAdminAuthRoutes(
         appBaseUrl: options.adminOrigin,
       });
 
+      if (disableMfa) {
+        const nowIso = new Date().toISOString();
+        const row = db
+          .select()
+          .from(s.adminUsers)
+          .where(eq(s.adminUsers.email, input.email))
+          .get();
+        if (row) {
+          db.update(s.adminUsers)
+            .set({
+              mfaEnabled: false,
+              mfaSecretEnc: null,
+              mfaPendingSecretEnc: null,
+              mfaVerifiedAt: null,
+              updatedAt: nowIso,
+            })
+            .where(eq(s.adminUsers.id, row.id))
+            .run();
+          db.delete(s.adminMfaRecoveryCodes)
+            .where(eq(s.adminMfaRecoveryCodes.adminId, row.id))
+            .run();
+          logAdminAudit(
+            store,
+            { id: row.id, name: row.name, email: row.email, role: row.role },
+            "Disabled optional MFA during verified email password recovery",
+            "admin_auth",
+            row.id,
+            nowIso,
+          );
+        }
+      }
+
       return {
         ok: true,
-        message:
-          "Your administrator password has been updated. Sign in with your new password and authenticator.",
+        message: disableMfa
+          ? "Your administrator password has been updated and optional 2FA disabled. Sign in with your email and new password."
+          : "Your administrator password has been updated. Sign in with your new password.",
       };
     },
   );

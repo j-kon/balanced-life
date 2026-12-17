@@ -5,14 +5,17 @@ import {
   ADMIN_ROLES,
   assertStrongAdminPassword,
   logAdminAudit,
+  requireAdmin,
   requireAdminPermission,
   requireOwner,
+  requireRecentPasswordConfirmation,
   toPublicAdmin,
 } from "../auth.ts";
 import { getAppSettings, updateAppSettings } from "../settings.ts";
-import { hashPassword, newToken, safeEqualStrings } from "../crypto.ts";
+import { hashPassword, newToken, safeEqualStrings, tokenHash } from "../crypto.ts";
 import {
   EMAIL_TEMPLATE_CATALOG,
+  enqueueEmail,
   getEmailQuotaSnapshot,
   renderEmailTemplate,
   sendViaProvider,
@@ -20,7 +23,14 @@ import {
 } from "../email.ts";
 import { computeEntitlementWindow } from "../access.ts";
 import { registerAdminExtendedRoutes } from "./adminExtended.ts";
-import { formatCampaignSummary, formatNotificationEvent } from "../notifications.ts";
+import {
+  deriveDeviceLabel,
+  formatCampaignSummary,
+  formatNotificationEvent,
+  validatePushEndpointUrl,
+  validatePushKeys,
+} from "../notifications.ts";
+import { formatBankAccount, formatBankTransferPayment } from "../bankTransfers.ts";
 import {
   formatAdminBulkOrder,
   formatAdminDevotional,
@@ -55,6 +65,8 @@ export function registerAdminRoutes(router: EdgeRouter, sql: SqlClient) {
       recentAuditRows,
       completionCountRow,
       bookmarkCountRow,
+      bankTransferRows,
+      bankAccountRows,
     ] = await Promise.all([
       getAppSettings(sql),
       sql`SELECT * FROM public.users WHERE role = 'reader' ORDER BY id DESC LIMIT 500`,
@@ -96,6 +108,8 @@ export function registerAdminRoutes(router: EdgeRouter, sql: SqlClient) {
       sql`SELECT * FROM public.admin_audit_logs ORDER BY id DESC LIMIT 50`,
       sql`SELECT COUNT(*)::int AS total FROM public.reading_progress`,
       sql`SELECT COUNT(*)::int AS total FROM public.bookmarks`,
+      sql`SELECT * FROM public.bank_transfer_payments ORDER BY id DESC LIMIT 200`,
+      sql`SELECT * FROM public.bank_accounts ORDER BY id ASC`,
     ]);
 
     const entByUser = new Map<number, Record<string, unknown>>();
@@ -211,10 +225,43 @@ export function registerAdminRoutes(router: EdgeRouter, sql: SqlClient) {
     const printedBookRevenueKobo = printedRows
       .filter((o) => String(o.payment_status) === "paid")
       .reduce((acc, o) => acc + Number(o.final_total_kobo || 0), 0);
-    const digitalRevenueKobo = digitalRows
-      .filter((p) => String(p.status) === "succeeded")
-      .reduce((acc, p) => acc + Number(p.amount_kobo || 0), 0);
-    const verifiedRevenueKobo = printedBookRevenueKobo + digitalRevenueKobo;
+
+    const verifiedRevenueByCurrency = { NGN: printedBookRevenueKobo, USD: 0, GBP: 0 };
+    for (const dp of digitalRows) {
+      if (String(dp.status) !== "succeeded") continue;
+      const cur = String(dp.currency || "NGN").toUpperCase();
+      const amt = Number(dp.amount_kobo || 0);
+      if (cur === "USD") verifiedRevenueByCurrency.USD += amt;
+      else if (cur === "GBP") verifiedRevenueByCurrency.GBP += amt;
+      else verifiedRevenueByCurrency.NGN += amt;
+    }
+    const digitalRevenueKobo = Math.max(0, verifiedRevenueByCurrency.NGN - printedBookRevenueKobo);
+    const verifiedRevenueKobo = verifiedRevenueByCurrency.NGN;
+
+    const bankAccountMap = new Map<number, Record<string, unknown>>();
+    for (const ba of bankAccountRows) {
+      bankAccountMap.set(Number(ba.id), ba);
+    }
+    const PENDING_BT_STATUSES = new Set([
+      "submitted",
+      "under_verification",
+      "partial_payment",
+      "overpayment_review",
+      "clarification_requested",
+    ]);
+    const todayPrefix = nowIso.slice(0, 10);
+    const formattedBankTransfers = bankTransferRows.map((row) =>
+      formatBankTransferPayment(row, bankAccountMap.get(Number(row.bank_account_id)) ?? null),
+    );
+    const pendingPayments = formattedBankTransfers.filter((p) =>
+      PENDING_BT_STATUSES.has(String(p.status)),
+    );
+    const paymentsVerifiedToday = bankTransferRows.filter(
+      (r) =>
+        ["verified", "access_activated"].includes(String(r.status)) &&
+        String(r.verified_at || "").startsWith(todayPrefix),
+    ).length;
+    const recentPaymentActivity = formattedBankTransfers.slice(0, 15);
 
     const qc = queueCounts[0] || {
       pending: 0,
@@ -228,14 +275,14 @@ export function registerAdminRoutes(router: EdgeRouter, sql: SqlClient) {
 
     const audit = recentAuditRows.map((a) => ({
       id: Number(a.id),
-      actorAdminId: a.actor_admin_id ? Number(a.actor_admin_id) : null,
+      adminId: a.admin_id ? Number(a.admin_id) : null,
+      adminName: String(a.actor_name || ""),
       actorName: String(a.actor_name || ""),
       actorEmail: String(a.actor_email || ""),
+      actorRole: String(a.actor_role || ""),
+      entityType: String(a.entity_type || "system"),
+      entityId: String(a.entity_id || ""),
       action: String(a.action || ""),
-      targetType: String(a.target_type || ""),
-      targetId: a.target_id ? String(a.target_id) : null,
-      details: a.details_json ? String(a.details_json) : "",
-      ipAddress: String(a.ip_address || ""),
       createdAt: String(a.created_at || ""),
     }));
 
@@ -273,9 +320,19 @@ export function registerAdminRoutes(router: EdgeRouter, sql: SqlClient) {
         complimentaryMemberships: complimentaryOnlineReaders,
         expiredMemberships: expiredOnlineAccess,
         digitalEditionsSold: digitalRows.filter((p) => String(p.status) === "succeeded").length,
-        pendingDigitalPurchases: digitalRows.filter((p) => ["pending", "verifying_transfer"].includes(String(p.status))).length,
+        pendingDigitalPurchases: Math.max(
+          pendingPayments.length,
+          digitalRows.filter((p) => ["pending", "verifying_transfer"].includes(String(p.status))).length,
+        ),
+        paymentsAwaitingVerification: pendingPayments.length,
+        paymentsVerifiedToday,
+        verifiedRevenueByCurrency,
         digitalPurchasesCount: digitalRows.length,
-        pendingPrintedOrders: printedRows.filter((o) => String(o.fulfillment_status) === "pending").length,
+        pendingPrintedOrders: printedRows.filter((o) =>
+          ["new", "awaiting_delivery_quotation", "awaiting_payment", "processing"].includes(
+            String(o.fulfillment_status),
+          ),
+        ).length,
         ordersAwaitingDelivery: printedRows.filter((o) => ["processing", "dispatched"].includes(String(o.fulfillment_status))).length,
         deliveredOrders: printedRows.filter((o) => String(o.fulfillment_status) === "delivered").length,
         printedOrdersTotal: printedRows.length,
@@ -323,6 +380,8 @@ export function registerAdminRoutes(router: EdgeRouter, sql: SqlClient) {
       themes,
       plans: planRows.map(formatAdminPlan),
       payments: paymentRows.map(formatAdminPayment),
+      pendingPayments,
+      recentPaymentActivity,
       digitalPurchases: digitalRows.map(formatAdminDigitalPurchase),
       onlineAccessRecords: digitalRows.map(formatAdminDigitalPurchase),
       printedOrders: printedRows.map(formatAdminPrintedOrder),
@@ -745,10 +804,194 @@ export function registerAdminRoutes(router: EdgeRouter, sql: SqlClient) {
     return { items, total: items.length };
   });
 
+  const ROLE_LABELS: Record<string, string> = {
+    owner: "Owner",
+    finance_manager: "Finance Manager",
+    content_editor: "Content Editor",
+    orders_manager: "Orders Manager",
+  };
+  const NON_OWNER_ROLES = ["content_editor", "orders_manager", "finance_manager"] as const;
+
   router.get("/api/v1/admin/staff", async (ctx) => {
-    requireAdminPermission(ctx, "staff.read");
-    const rows = await sql`SELECT * FROM public.admin_users ORDER BY id ASC`;
-    return { items: rows.map((r) => toPublicAdmin(r, false)) };
+    requireOwner(ctx);
+    const nowIso = new Date().toISOString();
+    const [rows, sessionCounts, invitations, transfers] = await Promise.all([
+      sql`SELECT * FROM public.admin_users ORDER BY id ASC`,
+      sql`
+        SELECT admin_id, COUNT(*)::int AS active_sessions
+        FROM public.admin_sessions
+        WHERE expires_at > ${nowIso}
+        GROUP BY admin_id
+      `,
+      sql`SELECT * FROM public.admin_invitations ORDER BY id DESC LIMIT 50`,
+      sql`
+        SELECT t.*,
+               f.name AS from_name, f.email AS from_email,
+               to_a.name AS to_name, to_a.email AS to_email, to_a.role AS to_role
+        FROM public.admin_ownership_transfers t
+        INNER JOIN public.admin_users f ON f.id = t.from_owner_admin_id
+        INNER JOIN public.admin_users to_a ON to_a.id = t.to_admin_id
+        WHERE t.status = 'pending' AND t.expires_at > ${nowIso}
+        ORDER BY t.id DESC
+        LIMIT 1
+      `,
+    ]);
+    const sessMap = new Map<number, number>();
+    for (const sc of sessionCounts) {
+      sessMap.set(Number(sc.admin_id), Number(sc.active_sessions || 0));
+    }
+    const staff = rows.map((r) => ({
+      ...toPublicAdmin(r, false),
+      activeSessionsCount: sessMap.get(Number(r.id)) || 0,
+      mfaVerifiedAt: r.mfa_verified_at ? String(r.mfa_verified_at) : null,
+      lastLoginAt: r.last_login_at ? String(r.last_login_at) : null,
+      createdAt: String(r.created_at || ""),
+    }));
+    const pendingTransfer = transfers[0]
+      ? {
+          id: Number(transfers[0].id),
+          fromOwnerAdminId: Number(transfers[0].from_owner_admin_id),
+          fromOwnerName: String(transfers[0].from_name || ""),
+          fromOwnerEmail: String(transfers[0].from_email || ""),
+          toAdminId: Number(transfers[0].to_admin_id),
+          toAdminName: String(transfers[0].to_name || ""),
+          toAdminEmail: String(transfers[0].to_email || ""),
+          previousOwnerNewRole: String(transfers[0].previous_owner_new_role),
+          status: String(transfers[0].status),
+          expiresAt: String(transfers[0].expires_at),
+          createdAt: String(transfers[0].created_at),
+        }
+      : null;
+    return {
+      staff,
+      items: staff,
+      invitations: invitations.map((inv) => ({
+        id: Number(inv.id),
+        email: String(inv.email),
+        name: String(inv.name || ""),
+        role: String(inv.role),
+        status:
+          inv.status === "pending" && String(inv.expires_at) <= nowIso
+            ? "expired"
+            : String(inv.status),
+        expiresAt: String(inv.expires_at),
+        acceptedAt: inv.accepted_at ? String(inv.accepted_at) : null,
+        revokedAt: inv.revoked_at ? String(inv.revoked_at) : null,
+        createdAt: String(inv.created_at),
+      })),
+      ownershipTransfer: pendingTransfer,
+      pendingLegacyAdmins: [],
+    };
+  });
+
+  router.post("/api/v1/admin/staff/invite", async (ctx) => {
+    const owner = requireOwner(ctx);
+    const data = z
+      .object({
+        name: z.string().trim().min(2).max(100),
+        email: z.email().max(254).transform((v) => v.toLowerCase()),
+        role: z.enum(NON_OWNER_ROLES),
+        currentPassword: z.string().max(128).optional(),
+      })
+      .parse(ctx.body);
+    await requireRecentPasswordConfirmation(sql, ctx, data.currentPassword);
+
+    const [existingAdmin] = await sql`SELECT id FROM public.admin_users WHERE lower(email) = ${data.email} LIMIT 1`;
+    if (existingAdmin) {
+      throw new HttpError(409, "An administrator account with this email already exists.");
+    }
+    const [existingReader] = await sql`SELECT id FROM public.users WHERE lower(email) = ${data.email} LIMIT 1`;
+    if (existingReader) {
+      throw new HttpError(409, "This email is already registered as a reader account. Use a dedicated administrator email.");
+    }
+
+    const nowIso = new Date().toISOString();
+    const expiresAt = new Date(Date.now() + 48 * 3600_000).toISOString();
+    const rawToken = newToken(32);
+
+    const invitation = await sql.begin(async (tx) => {
+      await tx`
+        UPDATE public.admin_invitations
+        SET status = 'revoked', revoked_at = ${nowIso}
+        WHERE lower(email) = ${data.email} AND status = 'pending'
+      `;
+      const [created] = await tx`
+        INSERT INTO public.admin_invitations (
+          email, name, role, token_hash, invited_by_admin_id, status, expires_at, created_at
+        ) VALUES (
+          ${data.email}, ${data.name}, ${data.role}, ${tokenHash(rawToken)}, ${owner.id}, 'pending', ${expiresAt}, ${nowIso}
+        )
+        RETURNING *
+      `;
+      return created;
+    });
+
+    const inviteUrl = `${ctx.config.adminOrigin.replace(/\/$/, "")}/accept-invite?token=${encodeURIComponent(rawToken)}`;
+    const rendered = renderEmailTemplate(
+      "admin_invite",
+      {
+        name: data.name,
+        email: data.email,
+        inviterName: owner.name,
+        role: data.role,
+        roleLabel: ROLE_LABELS[data.role] || data.role,
+        inviteUrl,
+        expiresAt: expiresAt.slice(0, 16).replace("T", " ") + " UTC",
+      },
+      ctx.config.adminOrigin,
+    );
+    let emailStatus: "queued" | "failed" = "queued";
+    try {
+      await enqueueEmail(sql, {
+        createdByAdminId: owner.id,
+        recipientEmail: data.email,
+        recipientName: data.name,
+        templateKey: "admin_invite",
+        channelKind: "transactional",
+        subject: rendered.subject,
+        htmlBody: rendered.html,
+        textBody: rendered.text,
+        idempotencyKey: `admin-invite:${Number(invitation.id)}`,
+      });
+    } catch {
+      emailStatus = "failed";
+    }
+
+    await logAdminAudit(
+      sql,
+      owner,
+      `Invited ${data.email} as ${ROLE_LABELS[data.role] || data.role}`,
+      "admin_invitation",
+      Number(invitation.id),
+    );
+    return {
+      invitation: {
+        id: Number(invitation.id),
+        email: String(invitation.email),
+        name: String(invitation.name),
+        role: String(invitation.role),
+        status: String(invitation.status),
+        expiresAt: String(invitation.expires_at),
+        createdAt: String(invitation.created_at),
+      },
+      inviteUrl,
+      emailStatus,
+    };
+  });
+
+  router.delete("/api/v1/admin/staff/invitations/:id", async (ctx) => {
+    const owner = requireOwner(ctx);
+    const invId = z.coerce.number().int().positive().parse(ctx.params.id);
+    const nowIso = new Date().toISOString();
+    const [updated] = await sql`
+      UPDATE public.admin_invitations
+      SET status = 'revoked', revoked_at = ${nowIso}
+      WHERE id = ${invId} AND status = 'pending'
+      RETURNING id, email
+    `;
+    if (!updated) throw new HttpError(404, "Pending invitation not found.");
+    await logAdminAudit(sql, owner, `Revoked administrator invitation for ${String(updated.email)}`, "admin_invitation", invId);
+    return { ok: true };
   });
 
   router.post("/api/v1/admin/staff", async (ctx) => {
@@ -758,10 +1001,20 @@ export function registerAdminRoutes(router: EdgeRouter, sql: SqlClient) {
         name: z.string().trim().min(2).max(100),
         email: z.email().max(254).transform((v) => v.toLowerCase()),
         password: z.string().min(12).max(128),
-        role: z.enum(ADMIN_ROLES as [string, ...string[]]),
+        role: z.enum(NON_OWNER_ROLES),
+        currentPassword: z.string().max(128).optional(),
       })
       .parse(ctx.body);
+    await requireRecentPasswordConfirmation(sql, ctx, data.currentPassword);
     assertStrongAdminPassword(data.password);
+    const [existingAdmin] = await sql`SELECT id FROM public.admin_users WHERE lower(email) = ${data.email} LIMIT 1`;
+    if (existingAdmin) {
+      throw new HttpError(409, "An administrator account with this email already exists.");
+    }
+    const [existingReader] = await sql`SELECT id FROM public.users WHERE lower(email) = ${data.email} LIMIT 1`;
+    if (existingReader) {
+      throw new HttpError(409, "This email belongs to a reader account. Use a separate administrator email.");
+    }
     const nowIso = new Date().toISOString();
     const passwordHash = await hashPassword(data.password);
     const [created] = await sql`
@@ -772,8 +1025,39 @@ export function registerAdminRoutes(router: EdgeRouter, sql: SqlClient) {
       )
       RETURNING *
     `;
-    await logAdminAudit(sql, owner, `Created staff administrator (${data.role})`, "admin_user", Number(created.id));
+    await logAdminAudit(sql, owner, `Created staff administrator ${data.email} (${data.role})`, "admin_user", Number(created.id));
     return { staff: toPublicAdmin(created, false) };
+  });
+
+  router.delete("/api/v1/admin/staff/:id", async (ctx) => {
+    const owner = requireOwner(ctx);
+    const staffId = z.coerce.number().int().positive().parse(ctx.params.id);
+    const body = z
+      .object({ currentPassword: z.string().max(128).optional() })
+      .parse(ctx.body || {});
+    await requireRecentPasswordConfirmation(sql, ctx, body.currentPassword);
+    if (staffId === owner.id) {
+      throw new HttpError(400, "You cannot remove your own administrator account.");
+    }
+    const removed = await sql.begin(async (tx) => {
+      const [target] = await tx`SELECT * FROM public.admin_users WHERE id = ${staffId} FOR UPDATE`;
+      if (!target) throw new HttpError(404, "Administrator not found.");
+      if (String(target.role) === "owner") {
+        const [ownersCount] = await tx`
+          SELECT COUNT(*)::int AS cnt FROM public.admin_users WHERE role = 'owner' AND status = 'active'
+        `;
+        if (Number(ownersCount?.cnt || 0) <= 1) {
+          throw new HttpError(400, "Cannot remove the last active owner. Transfer ownership first.");
+        }
+        throw new HttpError(400, "Owner accounts cannot be removed directly. Transfer ownership first.");
+      }
+      await tx`DELETE FROM public.admin_sessions WHERE admin_id = ${staffId}`;
+      await tx`DELETE FROM public.admin_push_subscriptions WHERE admin_id = ${staffId}`;
+      await tx`DELETE FROM public.admin_users WHERE id = ${staffId}`;
+      return target;
+    });
+    await logAdminAudit(sql, owner, `Removed administrator ${String(removed.email)} (${String(removed.role)})`, "admin_user", staffId);
+    return { ok: true };
   });
 
   router.delete("/api/v1/admin/staff/:id/sessions", async (ctx) => {
@@ -782,6 +1066,451 @@ export function registerAdminRoutes(router: EdgeRouter, sql: SqlClient) {
     await sql`DELETE FROM public.admin_sessions WHERE admin_id = ${staffId}`;
     await logAdminAudit(sql, owner, `Revoked all sessions for staff #${staffId}`, "admin_user", staffId);
     return { ok: true, id: newToken(4) };
+  });
+
+  // --- Phase 5: Ownership Transfer Workflow ---
+  router.get("/api/v1/admin/ownership-transfer", async (ctx) => {
+    const admin = requireAdmin(ctx);
+    const nowIso = new Date().toISOString();
+    const rows = await sql`
+      SELECT t.*,
+             f.name AS from_name, f.email AS from_email,
+             to_a.name AS to_name, to_a.email AS to_email
+      FROM public.admin_ownership_transfers t
+      INNER JOIN public.admin_users f ON f.id = t.from_owner_admin_id
+      INNER JOIN public.admin_users to_a ON to_a.id = t.to_admin_id
+      WHERE t.status = 'pending'
+        AND t.expires_at > ${nowIso}
+        AND (t.from_owner_admin_id = ${admin.id} OR t.to_admin_id = ${admin.id})
+      ORDER BY t.id DESC
+      LIMIT 1
+    `;
+    const t = rows[0];
+    if (!t) return { transfer: null };
+    return {
+      transfer: {
+        id: Number(t.id),
+        fromOwnerAdminId: Number(t.from_owner_admin_id),
+        fromOwnerName: String(t.from_name || ""),
+        fromOwnerEmail: String(t.from_email || ""),
+        toAdminId: Number(t.to_admin_id),
+        toAdminName: String(t.to_name || ""),
+        toAdminEmail: String(t.to_email || ""),
+        previousOwnerNewRole: String(t.previous_owner_new_role),
+        status: String(t.status),
+        expiresAt: String(t.expires_at),
+        createdAt: String(t.created_at),
+        isRecipient: Number(t.to_admin_id) === admin.id,
+        isInitiator: Number(t.from_owner_admin_id) === admin.id,
+      },
+    };
+  });
+
+  router.post("/api/v1/admin/ownership-transfer/initiate", async (ctx) => {
+    const owner = requireOwner(ctx);
+    const data = z
+      .object({
+        targetAdminId: z.coerce.number().int().positive(),
+        previousOwnerNewRole: z.enum(NON_OWNER_ROLES),
+        currentPassword: z.string().min(1).max(128),
+      })
+      .parse(ctx.body);
+    await requireRecentPasswordConfirmation(sql, ctx, data.currentPassword, {
+      requireExplicitPassword: true,
+    });
+    if (data.targetAdminId === owner.id) {
+      throw new HttpError(400, "Select a different active administrator as the new owner.");
+    }
+
+    const nowIso = new Date().toISOString();
+    const expiresAt = new Date(Date.now() + 24 * 3600_000).toISOString();
+    const rawToken = newToken(32);
+
+    const { transfer, target } = await sql.begin(async (tx) => {
+      // Expire stale pending transfers first
+      await tx`
+        UPDATE public.admin_ownership_transfers
+        SET status = 'expired'
+        WHERE status = 'pending' AND expires_at <= ${nowIso}
+      `;
+      const [existingPending] = await tx`
+        SELECT id FROM public.admin_ownership_transfers WHERE status = 'pending' LIMIT 1
+      `;
+      if (existingPending) {
+        throw new HttpError(409, "An ownership transfer request is already pending. Cancel it before starting a new one.");
+      }
+      const [tgt] = await tx`
+        SELECT * FROM public.admin_users WHERE id = ${data.targetAdminId} FOR UPDATE
+      `;
+      if (!tgt) throw new HttpError(404, "Target administrator not found.");
+      if (String(tgt.status) !== "active") {
+        throw new HttpError(400, "Target administrator must be active to receive ownership.");
+      }
+      if (String(tgt.role) === "owner") {
+        throw new HttpError(400, "Target administrator already holds the owner role.");
+      }
+      const [created] = await tx`
+        INSERT INTO public.admin_ownership_transfers (
+          from_owner_admin_id, to_admin_id, previous_owner_new_role,
+          token_hash, status, expires_at, created_at
+        ) VALUES (
+          ${owner.id}, ${data.targetAdminId}, ${data.previousOwnerNewRole},
+          ${tokenHash(rawToken)}, 'pending', ${expiresAt}, ${nowIso}
+        )
+        RETURNING *
+      `;
+      await tx`
+        INSERT INTO public.admin_notifications (
+          admin_id, required_permission, category, title, body, action_url, entity_type, entity_id, created_at
+        ) VALUES (
+          ${data.targetAdminId}, 'overview.read', 'ownership_transfer',
+          'Ownership transfer request awaiting your acceptance',
+          ${`${owner.name} has nominated you to become the new Owner of The Balanced Life Admin Portal.`},
+          '/team', 'admin_ownership_transfer', ${String(created.id)}, ${nowIso}
+        )
+      `;
+      return { transfer: created, target: tgt };
+    });
+
+    const rendered = renderEmailTemplate(
+      "ownership_transfer_invite",
+      {
+        name: String(target.name || "Administrator"),
+        fromOwnerName: owner.name,
+        previousOwnerNewRole: data.previousOwnerNewRole,
+        previousOwnerNewRoleLabel: ROLE_LABELS[data.previousOwnerNewRole] || data.previousOwnerNewRole,
+        expiresAt: expiresAt.slice(0, 16).replace("T", " ") + " UTC",
+        actionUrl: `${ctx.config.adminOrigin.replace(/\/$/, "")}/team`,
+      },
+      ctx.config.adminOrigin,
+    );
+    try {
+      await enqueueEmail(sql, {
+        adminId: Number(target.id),
+        createdByAdminId: owner.id,
+        recipientEmail: String(target.email),
+        recipientName: String(target.name || ""),
+        templateKey: "ownership_transfer_invite",
+        channelKind: "transactional",
+        subject: rendered.subject,
+        htmlBody: rendered.html,
+        textBody: rendered.text,
+        idempotencyKey: `ownership-transfer-invite:${Number(transfer.id)}`,
+      });
+    } catch {
+      // Do not fail transfer initiation on email outage
+    }
+
+    await logAdminAudit(
+      sql,
+      owner,
+      `Initiated ownership transfer to ${String(target.email)} (previous owner new role: ${data.previousOwnerNewRole})`,
+      "admin_ownership_transfer",
+      Number(transfer.id),
+    );
+    return {
+      transfer: {
+        id: Number(transfer.id),
+        fromOwnerAdminId: owner.id,
+        toAdminId: Number(target.id),
+        toAdminName: String(target.name || ""),
+        toAdminEmail: String(target.email || ""),
+        previousOwnerNewRole: data.previousOwnerNewRole,
+        status: "pending",
+        expiresAt,
+      },
+    };
+  });
+
+  router.post("/api/v1/admin/ownership-transfer/:id/cancel", async (ctx) => {
+    const owner = requireOwner(ctx);
+    const transferId = z.coerce.number().int().positive().parse(ctx.params.id);
+    const nowIso = new Date().toISOString();
+    const [updated] = await sql`
+      UPDATE public.admin_ownership_transfers
+      SET status = 'cancelled', cancelled_at = ${nowIso}
+      WHERE id = ${transferId} AND from_owner_admin_id = ${owner.id} AND status = 'pending'
+      RETURNING id
+    `;
+    if (!updated) throw new HttpError(404, "Pending ownership transfer not found.");
+    await logAdminAudit(sql, owner, `Cancelled pending ownership transfer #${transferId}`, "admin_ownership_transfer", transferId);
+    return { ok: true };
+  });
+
+  router.post("/api/v1/admin/ownership-transfer/:id/decline", async (ctx) => {
+    const admin = requireAdmin(ctx);
+    const transferId = z.coerce.number().int().positive().parse(ctx.params.id);
+    const nowIso = new Date().toISOString();
+    const [updated] = await sql`
+      UPDATE public.admin_ownership_transfers
+      SET status = 'declined', cancelled_at = ${nowIso}
+      WHERE id = ${transferId} AND to_admin_id = ${admin.id} AND status = 'pending'
+      RETURNING id
+    `;
+    if (!updated) throw new HttpError(404, "Pending ownership transfer not found for your account.");
+    await logAdminAudit(sql, admin, `Declined ownership transfer #${transferId}`, "admin_ownership_transfer", transferId);
+    return { ok: true };
+  });
+
+  router.post("/api/v1/admin/ownership-transfer/:id/accept", async (ctx) => {
+    const recipient = requireAdmin(ctx);
+    const transferId = z.coerce.number().int().positive().parse(ctx.params.id);
+    const data = z
+      .object({ currentPassword: z.string().min(1).max(128) })
+      .parse(ctx.body);
+    await requireRecentPasswordConfirmation(sql, ctx, data.currentPassword, {
+      requireExplicitPassword: true,
+    });
+    const nowIso = new Date().toISOString();
+
+    const completed = await sql.begin(async (tx) => {
+      const [transfer] = await tx`
+        SELECT * FROM public.admin_ownership_transfers
+        WHERE id = ${transferId}
+        FOR UPDATE
+      `;
+      if (!transfer || String(transfer.status) !== "pending" || String(transfer.expires_at) <= nowIso) {
+        throw new HttpError(400, "This ownership transfer request is no longer pending or has expired.");
+      }
+      if (Number(transfer.to_admin_id) !== recipient.id) {
+        throw new HttpError(403, "Only the nominated administrator can accept this ownership transfer.");
+      }
+
+      const fromId = Number(transfer.from_owner_admin_id);
+      const toId = Number(transfer.to_admin_id);
+      const prevNewRole = String(transfer.previous_owner_new_role);
+
+      const [fromRow] = await tx`SELECT * FROM public.admin_users WHERE id = ${fromId} FOR UPDATE`;
+      const [toRow] = await tx`SELECT * FROM public.admin_users WHERE id = ${toId} FOR UPDATE`;
+      if (!fromRow || String(fromRow.role) !== "owner" || String(fromRow.status) !== "active") {
+        throw new HttpError(409, "The initiating owner account is no longer an active owner.");
+      }
+      if (!toRow || String(toRow.status) !== "active") {
+        throw new HttpError(409, "Your administrator account must be active to accept ownership.");
+      }
+
+      const [promoted] = await tx`
+        UPDATE public.admin_users
+        SET role = 'owner', updated_at = ${nowIso}
+        WHERE id = ${toId}
+        RETURNING *
+      `;
+      const [demoted] = await tx`
+        UPDATE public.admin_users
+        SET role = ${prevNewRole}, updated_at = ${nowIso}
+        WHERE id = ${fromId}
+        RETURNING *
+      `;
+
+      // Safety invariant: platform must NEVER be left without an active owner
+      const [ownersAfter] = await tx`
+        SELECT COUNT(*)::int AS cnt FROM public.admin_users WHERE role = 'owner' AND status = 'active'
+      `;
+      if (Number(ownersAfter?.cnt || 0) < 1) {
+        throw new HttpError(500, "Ownership transfer aborted to protect active owner invariant.");
+      }
+
+      await tx`
+        UPDATE public.admin_ownership_transfers
+        SET status = 'accepted', accepted_at = ${nowIso}
+        WHERE id = ${transferId}
+      `;
+
+      // Invalidate all sessions of outgoing owner & other sessions of incoming owner
+      await tx`DELETE FROM public.admin_sessions WHERE admin_id = ${fromId}`;
+      if (ctx.adminSessionTokenHash) {
+        await tx`
+          DELETE FROM public.admin_sessions
+          WHERE admin_id = ${toId} AND token_hash <> ${ctx.adminSessionTokenHash}
+        `;
+      }
+
+      await tx`
+        INSERT INTO public.admin_audit_logs (
+          admin_id, actor_name, actor_email, actor_role, entity_type, entity_id, action, created_at
+        ) VALUES (
+          ${toId}, ${String(promoted.name)}, ${String(promoted.email)}, 'owner',
+          'admin_ownership_transfer', ${String(transferId)},
+          ${`Completed atomic ownership transfer from ${String(demoted.email)} (now ${prevNewRole}) to ${String(promoted.email)}`},
+          ${nowIso}
+        )
+      `;
+
+      return { promoted, demoted, prevNewRole };
+    });
+
+    // Notify both outgoing and new owner post-commit
+    for (const notifyTarget of [completed.promoted, completed.demoted]) {
+      try {
+        const rendered = renderEmailTemplate(
+          "ownership_transfer_completed",
+          {
+            name: String(notifyTarget.name || "Administrator"),
+            newOwnerName: String(completed.promoted.name || ""),
+            newOwnerEmail: String(completed.promoted.email || ""),
+            previousOwnerEmail: String(completed.demoted.email || ""),
+            previousOwnerNewRole: completed.prevNewRole,
+            previousOwnerNewRoleLabel: ROLE_LABELS[completed.prevNewRole] || completed.prevNewRole,
+            actionUrl: `${ctx.config.adminOrigin.replace(/\/$/, "")}/dashboard`,
+          },
+          ctx.config.adminOrigin,
+        );
+        await enqueueEmail(sql, {
+          adminId: Number(notifyTarget.id),
+          recipientEmail: String(notifyTarget.email),
+          recipientName: String(notifyTarget.name || ""),
+          templateKey: "ownership_transfer_completed",
+          channelKind: "transactional",
+          subject: rendered.subject,
+          htmlBody: rendered.html,
+          textBody: rendered.text,
+          idempotencyKey: `ownership-transfer-complete:${transferId}:${Number(notifyTarget.id)}`,
+        });
+      } catch {
+        // Non-blocking email notice
+      }
+    }
+
+    return {
+      ok: true,
+      admin: toPublicAdmin(completed.promoted, true),
+      previousOwnerNewRole: completed.prevNewRole,
+    };
+  });
+
+  // --- Phase 7 & 8: Admin PWA Push Subscriptions & Admin Notifications ---
+  router.get("/api/v1/admin/me/push-devices", async (ctx) => {
+    const admin = requireAdmin(ctx);
+    const rows = await sql`
+      SELECT id, device_label, payment_alerts_enabled, status, last_success_at, created_at, updated_at
+      FROM public.admin_push_subscriptions
+      WHERE admin_id = ${admin.id} AND status = 'active'
+      ORDER BY id DESC
+    `;
+    return {
+      webPush: {
+        configured: Boolean(ctx.config.vapidPublicKey && ctx.config.vapidPrivateKey),
+        publicKey: ctx.config.vapidPublicKey || null,
+      },
+      devices: rows.map((r) => ({
+        id: Number(r.id),
+        deviceLabel: String(r.device_label || "Admin Device"),
+        paymentAlertsEnabled: Boolean(r.payment_alerts_enabled),
+        status: String(r.status),
+        lastSuccessAt: r.last_success_at ? String(r.last_success_at) : null,
+        createdAt: String(r.created_at),
+      })),
+    };
+  });
+
+  router.post("/api/v1/admin/me/push-subscribe", async (ctx) => {
+    const admin = requireAdmin(ctx);
+    const data = z
+      .object({
+        endpoint: z.string().min(10).max(2048),
+        keys: z.object({ p256dh: z.string().min(16).max(512), auth: z.string().min(8).max(256) }),
+        deviceLabel: z.string().trim().max(120).optional(),
+        paymentAlertsEnabled: z.boolean().optional().default(true),
+      })
+      .parse(ctx.body);
+    const safeEndpoint = validatePushEndpointUrl(data.endpoint);
+    validatePushKeys(data.keys.p256dh, data.keys.auth);
+    const label = deriveDeviceLabel(ctx.userAgent, data.deviceLabel);
+    const nowIso = new Date().toISOString();
+    const [saved] = await sql`
+      INSERT INTO public.admin_push_subscriptions (
+        admin_id, endpoint, p256dh_key, auth_key, user_agent, device_label,
+        payment_alerts_enabled, status, failure_count, last_error, created_at, updated_at
+      ) VALUES (
+        ${admin.id}, ${safeEndpoint}, ${data.keys.p256dh}, ${data.keys.auth},
+        ${ctx.userAgent.slice(0, 240)}, ${label}, ${data.paymentAlertsEnabled},
+        'active', 0, '', ${nowIso}, ${nowIso}
+      )
+      ON CONFLICT (endpoint) DO UPDATE SET
+        admin_id = EXCLUDED.admin_id,
+        p256dh_key = EXCLUDED.p256dh_key,
+        auth_key = EXCLUDED.auth_key,
+        user_agent = EXCLUDED.user_agent,
+        device_label = EXCLUDED.device_label,
+        payment_alerts_enabled = EXCLUDED.payment_alerts_enabled,
+        status = 'active',
+        failure_count = 0,
+        last_error = '',
+        updated_at = EXCLUDED.updated_at
+      RETURNING id, device_label, payment_alerts_enabled, status
+    `;
+    return {
+      ok: true,
+      device: {
+        id: Number(saved.id),
+        deviceLabel: String(saved.device_label),
+        paymentAlertsEnabled: Boolean(saved.payment_alerts_enabled),
+        status: String(saved.status),
+      },
+    };
+  });
+
+  router.post("/api/v1/admin/me/push-unsubscribe", async (ctx) => {
+    const admin = requireAdmin(ctx);
+    const data = z.object({ endpoint: z.string().trim().max(2048).optional() }).parse(ctx.body || {});
+    if (data.endpoint) {
+      await sql`
+        DELETE FROM public.admin_push_subscriptions
+        WHERE admin_id = ${admin.id} AND endpoint = ${data.endpoint}
+      `;
+    } else {
+      await sql`DELETE FROM public.admin_push_subscriptions WHERE admin_id = ${admin.id}`;
+    }
+    return { ok: true };
+  });
+
+  router.get("/api/v1/admin/me/notifications", async (ctx) => {
+    const admin = requireAdmin(ctx);
+    const rows = await sql`
+      SELECT * FROM public.admin_notifications
+      WHERE (admin_id = ${admin.id} OR admin_id IS NULL)
+      ORDER BY id DESC
+      LIMIT 30
+    `;
+    const visible = rows.filter(
+      (r) =>
+        Number(r.admin_id || 0) === admin.id ||
+        admin.permissions.includes(String(r.required_permission || "payments.read") as never),
+    );
+    return {
+      unreadCount: visible.filter((r) => !r.read_at).length,
+      items: visible.map((r) => ({
+        id: Number(r.id),
+        category: String(r.category),
+        title: String(r.title),
+        body: String(r.body),
+        actionUrl: String(r.action_url || "/payments"),
+        entityType: String(r.entity_type || ""),
+        entityId: String(r.entity_id || ""),
+        readAt: r.read_at ? String(r.read_at) : null,
+        createdAt: String(r.created_at),
+      })),
+    };
+  });
+
+  router.post("/api/v1/admin/me/notifications/read", async (ctx) => {
+    const admin = requireAdmin(ctx);
+    const nowIso = new Date().toISOString();
+    const data = z.object({ id: z.coerce.number().int().positive().optional() }).parse(ctx.body || {});
+    if (data.id) {
+      await sql`
+        UPDATE public.admin_notifications
+        SET read_at = ${nowIso}
+        WHERE id = ${data.id} AND (admin_id = ${admin.id} OR admin_id IS NULL)
+      `;
+    } else {
+      await sql`
+        UPDATE public.admin_notifications
+        SET read_at = ${nowIso}
+        WHERE read_at IS NULL AND (admin_id = ${admin.id} OR admin_id IS NULL)
+      `;
+    }
+    return { ok: true };
   });
 
   async function collectOpsHealth(ctx: RouteContext) {

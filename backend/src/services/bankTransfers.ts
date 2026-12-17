@@ -1,0 +1,1358 @@
+import { createHash, createHmac, randomBytes, randomInt } from "node:crypto";
+import { and, desc, eq, gt, sql } from "drizzle-orm";
+import type { Store } from "../db.js";
+import * as schema from "../schema.js";
+import { HttpError } from "../errors.js";
+import { hashPassword, logAdminAudit, type PublicAdmin } from "../auth.js";
+import { getAppSettings } from "./settings.js";
+import { computeDigitalTermWindow } from "./commerce.js";
+import { enqueueEmail } from "./emailQueue.js";
+import { getEnvConfig } from "../config.js";
+
+export type PaymentCountry = "NG" | "US" | "GB";
+export type PaymentCurrency = "NGN" | "USD" | "GBP";
+export type BankAccountRail = "ng_local" | "domiciliary" | "us_domestic" | "uk_domestic";
+
+export const COUNTRY_CURRENCY_MAP: Record<PaymentCountry, PaymentCurrency> = {
+  NG: "NGN",
+  US: "USD",
+  GB: "GBP",
+};
+
+export const CURRENCY_COUNTRY_MAP: Record<PaymentCurrency, PaymentCountry> = {
+  NGN: "NG",
+  USD: "US",
+  GBP: "GB",
+};
+
+export const COUNTRY_NAME_MAP: Record<PaymentCountry, string> = {
+  NG: "Nigeria",
+  US: "United States",
+  GB: "United Kingdom",
+};
+
+export const ACCOUNT_RAIL_LABELS: Record<BankAccountRail, string> = {
+  ng_local: "Nigerian Local Bank Account",
+  domiciliary: "Foreign-Currency Domiciliary Account",
+  us_domestic: "US Domestic Bank Account",
+  uk_domestic: "UK Domestic Bank Account",
+};
+
+function sha256Hex(input: string): string {
+  return createHash("sha256").update(input).digest("hex");
+}
+
+function randomTokenHex(bytes = 24): string {
+  return randomBytes(bytes).toString("hex");
+}
+
+export function normalizeTxRef(raw: string): string {
+  return String(raw || "")
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, "");
+}
+
+export function formatCurrencyAmount(minorUnits: number, currency: PaymentCurrency): string {
+  const major = Number(minorUnits || 0) / 100;
+  if (currency === "USD") {
+    return new Intl.NumberFormat("en-US", {
+      style: "currency",
+      currency: "USD",
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    }).format(major);
+  }
+  if (currency === "GBP") {
+    return new Intl.NumberFormat("en-GB", {
+      style: "currency",
+      currency: "GBP",
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    }).format(major);
+  }
+  return new Intl.NumberFormat("en-NG", {
+    style: "currency",
+    currency: "NGN",
+    minimumFractionDigits: Number.isInteger(major) ? 0 : 2,
+    maximumFractionDigits: 2,
+  }).format(major);
+}
+
+export function resolveBankAccountRail(acc: {
+  country: PaymentCountry;
+  accountRail?: string;
+  accountType?: string;
+  bankName?: string;
+  routingNumber?: string;
+  sortCode?: string;
+}): BankAccountRail {
+  const raw = String(acc.accountRail || "").trim().toLowerCase();
+  if (
+    raw === "ng_local" ||
+    raw === "domiciliary" ||
+    raw === "us_domestic" ||
+    raw === "uk_domestic"
+  ) {
+    return raw;
+  }
+  if (acc.country === "NG") return "ng_local";
+  const bankLower = String(acc.bankName || "").toLowerCase();
+  const typeLower = String(acc.accountType || "").toLowerCase();
+  if (acc.country === "US") {
+    if (String(acc.routingNumber || "").trim()) return "us_domestic";
+    if (typeLower.includes("domiciliary") || bankLower.includes("access bank")) {
+      return "domiciliary";
+    }
+    return "us_domestic";
+  }
+  if (String(acc.sortCode || "").trim()) return "uk_domestic";
+  if (typeLower.includes("domiciliary") || bankLower.includes("access bank")) {
+    return "domiciliary";
+  }
+  return "uk_domestic";
+}
+
+export function isBankAccountComplete(
+  acc: {
+    country: PaymentCountry;
+    accountRail: BankAccountRail;
+    bankName: string;
+    accountName: string;
+    accountNumber: string;
+    routingNumber?: string;
+    sortCode?: string;
+    enabled: boolean;
+  },
+  priceMinor: number | null,
+): boolean {
+  if (!acc.enabled) return false;
+  if (!priceMinor || priceMinor <= 0) return false;
+  if (!acc.bankName.trim() || !acc.accountName.trim() || !acc.accountNumber.trim()) {
+    return false;
+  }
+  if (acc.accountRail === "us_domestic") {
+    return String(acc.routingNumber || "").replace(/\D/g, "").length >= 9;
+  }
+  if (acc.accountRail === "uk_domestic") {
+    return String(acc.sortCode || "").replace(/\D/g, "").length >= 6;
+  }
+  return true;
+}
+
+export function formatBankAccountRow(row: typeof schema.bankAccounts.$inferSelect) {
+  const currency = (row.currency || "NGN") as PaymentCurrency;
+  const country = (row.country || CURRENCY_COUNTRY_MAP[currency] || "NG") as PaymentCountry;
+  const accountRail = resolveBankAccountRail({
+    country,
+    accountRail: row.accountRail,
+    accountType: row.accountType,
+    bankName: row.bankName,
+    routingNumber: row.routingNumber,
+    sortCode: row.sortCode,
+  });
+  return {
+    id: row.id,
+    bankName: row.bankName,
+    accountName: row.accountName,
+    accountNumber: row.accountNumber,
+    currency,
+    country,
+    accountRail,
+    accountRailLabel: ACCOUNT_RAIL_LABELS[accountRail],
+    routingNumber: row.routingNumber || "",
+    sortCode: row.sortCode || "",
+    accountType: row.accountType || ACCOUNT_RAIL_LABELS[accountRail],
+    iban: row.iban || "",
+    swiftBic: row.swiftBic || "",
+    version: row.version,
+    isDefault: Boolean(row.isDefault),
+    enabled: Boolean(row.enabled),
+    instructions: row.instructions || "",
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+  };
+}
+
+export function buildGuestWhatsAppMessage(params: {
+  email: string;
+  paymentReference: string;
+  countryName: string;
+  currency: PaymentCurrency;
+  formattedAmount: string;
+}): string {
+  return [
+    "Hello, I have made a bank transfer for The Balanced Life Devotional (2027 Online Access).",
+    `Email: ${params.email}`,
+    `Payment Reference: ${params.paymentReference}`,
+    `Country: ${params.countryName}`,
+    `Currency: ${params.currency}`,
+    `Expected Amount: ${params.formattedAmount}`,
+    "",
+    "I am attaching my payment receipt below for verification and activation.",
+  ].join("\n");
+}
+
+export function mapCustomerStatus(rawStatus: string) {
+  if (rawStatus === "verified" || rawStatus === "access_activated") {
+    return { displayStatus: "verified" as const, statusLabel: "Payment Verified" };
+  }
+  if (rawStatus === "clarification_requested") {
+    return {
+      displayStatus: "clarification_requested" as const,
+      statusLabel: "Clarification Requested",
+    };
+  }
+  if (rawStatus === "rejected") {
+    return { displayStatus: "rejected" as const, statusLabel: "Payment Rejected" };
+  }
+  if (rawStatus === "refunded") {
+    return { displayStatus: "refunded" as const, statusLabel: "Payment Refunded" };
+  }
+  if (rawStatus === "cancelled") {
+    return { displayStatus: "cancelled" as const, statusLabel: "Cancelled" };
+  }
+  return {
+    displayStatus: "awaiting_verification" as const,
+    statusLabel: "Awaiting Verification",
+  };
+}
+
+export function getDigitalPriceForCurrency(
+  settings: ReturnType<typeof getAppSettings>,
+  currency: PaymentCurrency,
+): number | null {
+  if (currency === "NGN") return settings.digitalEditionPriceKobo || 350000;
+  if (currency === "USD") return settings.digitalPriceUsdCents || 500;
+  return settings.digitalPriceGbpPence || 400;
+}
+
+export function buildOnlineAccessPaymentConfigLocal(store: Store) {
+  const settings = getAppSettings(store);
+  const allAccounts = store.db
+    .select()
+    .from(schema.bankAccounts)
+    .orderBy(desc(schema.bankAccounts.isDefault), schema.bankAccounts.id)
+    .all()
+    .map(formatBankAccountRow);
+
+  const whatsappDigits = (settings.whatsappSupportNumber || "+2349055002143")
+    .replace(/\D/g, "") || "2349055002143";
+  const whatsappDisplay = settings.whatsappSupportDisplay || "0905 500 2143";
+
+  const countries = (["NG", "US", "GB"] as PaymentCountry[]).map((country) => {
+    const currency = COUNTRY_CURRENCY_MAP[country];
+    const priceMinor = getDigitalPriceForCurrency(settings, currency);
+    const matching = allAccounts.find(
+      (a) => a.country === country && a.currency === currency && isBankAccountComplete(a, priceMinor),
+    );
+    const available = Boolean(settings.bankTransferEnabled && matching && priceMinor && priceMinor > 0);
+    return {
+      country,
+      countryName: COUNTRY_NAME_MAP[country],
+      currency,
+      available,
+      unavailableReason: available
+        ? ""
+        : `${COUNTRY_NAME_MAP[country]} (${currency}) bank transfer account is temporarily unavailable.`,
+      priceMinor: priceMinor ?? null,
+      formattedPrice: priceMinor && priceMinor > 0 ? formatCurrencyAmount(priceMinor, currency) : "",
+      bankAccount:
+        available && matching
+          ? {
+              id: matching.id,
+              bankName: matching.bankName,
+              accountName: matching.accountName,
+              accountNumber: matching.accountNumber,
+              accountRail: matching.accountRail,
+              accountRailLabel: matching.accountRailLabel,
+              routingNumber: matching.routingNumber,
+              sortCode: matching.sortCode,
+              accountType: matching.accountType,
+              iban: matching.iban,
+              swiftBic: matching.swiftBic,
+              instructions: matching.instructions,
+            }
+          : null,
+    };
+  });
+
+  const anyAvailable = countries.some((c) => c.available);
+  return {
+    enabled: Boolean(settings.bankTransferEnabled && anyAvailable),
+    defaultCountry: "NG" as const,
+    durationMonths: settings.digitalAccessDurationMonths || 12,
+    whatsappNumber: settings.whatsappSupportNumber || "+2349055002143",
+    whatsappDisplay,
+    whatsappDigits,
+    countries,
+  };
+}
+
+export function createGuestPaymentRequestLocal(
+  store: Store,
+  params: {
+    email: string;
+    country: PaymentCountry;
+    customerName?: string;
+    idempotencyKey?: string;
+  },
+) {
+  const email = params.email.trim().toLowerCase();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    throw new HttpError(400, "Please enter a valid email address.");
+  }
+  const country = params.country;
+  const currency = COUNTRY_CURRENCY_MAP[country];
+  const settings = getAppSettings(store);
+  if (!settings.bankTransferEnabled) {
+    throw new HttpError(400, "Online Access bank transfer payments are currently paused.");
+  }
+
+  const priceMinor = getDigitalPriceForCurrency(settings, currency);
+  if (!priceMinor || priceMinor <= 0) {
+    throw new HttpError(400, `${COUNTRY_NAME_MAP[country]} (${currency}) pricing is currently unavailable.`);
+  }
+
+  const accounts = store.db
+    .select()
+    .from(schema.bankAccounts)
+    .where(and(eq(schema.bankAccounts.country, country), eq(schema.bankAccounts.currency, currency)))
+    .orderBy(desc(schema.bankAccounts.isDefault), schema.bankAccounts.id)
+    .all()
+    .map(formatBankAccountRow);
+  const matching = accounts.find((a) => isBankAccountComplete(a, priceMinor));
+  if (!matching) {
+    throw new HttpError(400, `${COUNTRY_NAME_MAP[country]} (${currency}) bank transfer account is currently unavailable.`);
+  }
+
+  const nowIso = new Date().toISOString();
+  const dateCompact = nowIso.slice(0, 10).replace(/-/g, "");
+  const cleanIdem = (params.idempotencyKey || "").trim();
+  const idemHash = cleanIdem ? sha256Hex(`guest-oa-req:${email}:${country}:${cleanIdem}`) : "";
+  const thirtyMinAgo = new Date(Date.now() - 30 * 60_000).toISOString();
+  const formattedAmount = formatCurrencyAmount(priceMinor, currency);
+  const whatsappDigits = (settings.whatsappSupportNumber || "+2349055002143")
+    .replace(/\D/g, "") || "2349055002143";
+  const whatsappDisplay = settings.whatsappSupportDisplay || "0905 500 2143";
+
+  const outcome = store.sqlite.transaction(() => {
+    if (idemHash) {
+      const byKey = store.db
+        .select()
+        .from(schema.bankTransferPayments)
+        .where(eq(schema.bankTransferPayments.idempotencyKeyHash, idemHash))
+        .get();
+      if (byKey) {
+        const freshToken = randomTokenHex(24);
+        store.db
+          .update(schema.bankTransferPayments)
+          .set({ statusTokenHash: sha256Hex(freshToken), updatedAt: nowIso })
+          .where(eq(schema.bankTransferPayments.id, byKey.id))
+          .run();
+        return { reused: true, payment: byKey, statusToken: freshToken };
+      }
+    }
+
+    const openExisting = store.db
+      .select()
+      .from(schema.bankTransferPayments)
+      .where(
+        and(
+          eq(schema.bankTransferPayments.orderKind, "digital_edition"),
+          eq(schema.bankTransferPayments.paymentChannel, "online_access_guest"),
+          sql`lower(${schema.bankTransferPayments.customerEmail}) = ${email}`,
+          eq(schema.bankTransferPayments.paymentCountry, country),
+          eq(schema.bankTransferPayments.bankAccountId, matching.id),
+          eq(schema.bankTransferPayments.expectedAmountKobo, priceMinor),
+          gt(schema.bankTransferPayments.createdAt, thirtyMinAgo),
+        ),
+      )
+      .orderBy(desc(schema.bankTransferPayments.id))
+      .all()
+      .find((r) => ["submitted", "under_verification", "clarification_requested"].includes(r.status));
+
+    if (openExisting) {
+      let statusToken = "";
+      if (!openExisting.statusTokenHash) {
+        statusToken = randomTokenHex(24);
+        store.db
+          .update(schema.bankTransferPayments)
+          .set({ statusTokenHash: sha256Hex(statusToken), updatedAt: nowIso })
+          .where(eq(schema.bankTransferPayments.id, openExisting.id))
+          .run();
+      }
+      return { reused: true, payment: openExisting, statusToken };
+    }
+
+    const paymentReference = `BLT-DIG-${dateCompact}-${randomBytes(3).toString("hex").toUpperCase()}`;
+    const statusToken = randomTokenHex(24);
+    const fallbackName =
+      (params.customerName || "").trim() ||
+      email
+        .split("@")[0]
+        .replace(/[._-]+/g, " ")
+        .replace(/\b\w/g, (ch) => ch.toUpperCase())
+        .slice(0, 80) ||
+      "Reader";
+
+    const created = store.db
+      .insert(schema.bankTransferPayments)
+      .values({
+        paymentReference,
+        orderKind: "digital_edition",
+        paymentCountry: country,
+        paymentChannel: "online_access_guest",
+        bankAccountId: matching.id,
+        customerName: fallbackName,
+        customerEmail: email,
+        expectedAmountKobo: priceMinor,
+        currency,
+        submittedAmountKobo: priceMinor,
+        status: "submitted",
+        submittedAt: nowIso,
+        submissionCount: 1,
+        statusTokenHash: sha256Hex(statusToken),
+        idempotencyKeyHash: idemHash,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      })
+      .returning()
+      .get();
+
+    store.db
+      .insert(schema.bankTransferAuditEvents)
+      .values({
+        paymentId: created.id,
+        actorType: "reader",
+        actorLabel: email,
+        eventType: "guest_payment_requested",
+        fromStatus: "",
+        toStatus: "submitted",
+        detail: `Guest Online Access payment request created (${country}/${currency}, ${formattedAmount}, ${paymentReference})`,
+        createdAt: nowIso,
+      })
+      .run();
+
+    store.db
+      .insert(schema.adminNotifications)
+      .values({
+        requiredPermission: "payments.read",
+        category: "payment_request",
+        title: "New payment awaiting verification",
+        body: `Online Access (${COUNTRY_NAME_MAP[country]} · ${formattedAmount}) request ${paymentReference} is awaiting bank verification.`,
+        actionUrl: "/payments",
+        entityType: "bank_transfer_payment",
+        entityId: String(created.id),
+        createdAt: nowIso,
+      })
+      .run();
+
+    return { reused: false, payment: created, statusToken };
+  })();
+
+  const statusInfo = mapCustomerStatus(outcome.payment.status);
+  const whatsappMessage = buildGuestWhatsAppMessage({
+    email,
+    paymentReference: outcome.payment.paymentReference,
+    countryName: COUNTRY_NAME_MAP[country],
+    currency,
+    formattedAmount,
+  });
+
+  return {
+    reused: outcome.reused,
+    paymentId: outcome.payment.id,
+    paymentReference: outcome.payment.paymentReference,
+    status: statusInfo.displayStatus,
+    statusLabel: statusInfo.statusLabel,
+    rawStatus: outcome.payment.status,
+    statusToken: outcome.statusToken,
+    email,
+    country,
+    countryName: COUNTRY_NAME_MAP[country],
+    currency,
+    expectedAmountMinor: priceMinor,
+    formattedAmount,
+    bankAccount: {
+      bankName: matching.bankName,
+      accountName: matching.accountName,
+      accountNumber: matching.accountNumber,
+      accountType: matching.accountType,
+    },
+    createdAt: outcome.payment.createdAt,
+    verifiedAt: outcome.payment.verifiedAt ?? null,
+    receiptNumber: outcome.payment.receiptNumber ?? null,
+    clarificationMessage: outcome.payment.clarificationMessage || "",
+    rejectionReason: outcome.payment.rejectionReason || "",
+    whatsappMessage,
+    whatsappUrl: `https://wa.me/${whatsappDigits}?text=${encodeURIComponent(whatsappMessage)}`,
+    whatsappDisplay,
+  };
+}
+
+export function lookupGuestPaymentStatusLocal(
+  store: Store,
+  params: { paymentReference: string; email?: string; statusToken?: string },
+) {
+  const refClean = params.paymentReference.trim().toUpperCase();
+  const emailClean = (params.email || "").trim().toLowerCase();
+  const tokenClean = (params.statusToken || "").trim();
+
+  if (refClean.length < 6) {
+    throw new HttpError(400, "A valid payment reference is required.");
+  }
+  if (!tokenClean && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailClean)) {
+    throw new HttpError(400, "Enter the email address used for this payment.");
+  }
+
+  const row = store.db
+    .select()
+    .from(schema.bankTransferPayments)
+    .where(
+      and(
+        sql`upper(${schema.bankTransferPayments.paymentReference}) = ${refClean}`,
+        eq(schema.bankTransferPayments.orderKind, "digital_edition"),
+      ),
+    )
+    .get();
+  if (!row) {
+    throw new HttpError(404, "No matching payment request was found for those details.");
+  }
+
+  const rowEmail = row.customerEmail.trim().toLowerCase();
+  const tokenMatch = Boolean(tokenClean && row.statusTokenHash && row.statusTokenHash === sha256Hex(tokenClean));
+  const emailMatch = Boolean(emailClean && rowEmail && emailClean === rowEmail);
+  if (!tokenMatch && !emailMatch) {
+    throw new HttpError(404, "No matching payment request was found for those details.");
+  }
+
+  const account = store.db
+    .select()
+    .from(schema.bankAccounts)
+    .where(eq(schema.bankAccounts.id, row.bankAccountId))
+    .get();
+  const settings = getAppSettings(store);
+  const currency = (row.currency || "NGN") as PaymentCurrency;
+  const country = (row.paymentCountry || CURRENCY_COUNTRY_MAP[currency] || "NG") as PaymentCountry;
+  const formattedAmount = formatCurrencyAmount(row.expectedAmountKobo, currency);
+  const statusInfo = mapCustomerStatus(row.status);
+  const whatsappDigits = (settings.whatsappSupportNumber || "+2349055002143")
+    .replace(/\D/g, "") || "2349055002143";
+  const whatsappDisplay = settings.whatsappSupportDisplay || "0905 500 2143";
+  const whatsappMessage = buildGuestWhatsAppMessage({
+    email: rowEmail,
+    paymentReference: row.paymentReference,
+    countryName: COUNTRY_NAME_MAP[country],
+    currency,
+    formattedAmount,
+  });
+
+  return {
+    paymentReference: row.paymentReference,
+    status: statusInfo.displayStatus,
+    statusLabel: statusInfo.statusLabel,
+    rawStatus: row.status,
+    email: rowEmail,
+    country,
+    countryName: COUNTRY_NAME_MAP[country],
+    currency,
+    expectedAmountMinor: row.expectedAmountKobo,
+    formattedAmount,
+    bankAccount: account
+      ? {
+          bankName: account.bankName,
+          accountName: account.accountName,
+          accountNumber: account.accountNumber,
+          accountType: account.accountType,
+        }
+      : undefined,
+    createdAt: row.createdAt,
+    verifiedAt: row.verifiedAt ?? null,
+    receiptNumber: row.receiptNumber ?? null,
+    clarificationMessage:
+      statusInfo.displayStatus === "clarification_requested" ? row.clarificationMessage || "" : "",
+    rejectionReason:
+      statusInfo.displayStatus === "rejected" ? row.rejectionReason || "" : "",
+    whatsappMessage,
+    whatsappUrl: `https://wa.me/${whatsappDigits}?text=${encodeURIComponent(whatsappMessage)}`,
+    whatsappDisplay,
+  };
+}
+
+export function formatBankTransferForAdmin(
+  row: typeof schema.bankTransferPayments.$inferSelect,
+  account?: typeof schema.bankAccounts.$inferSelect | null,
+) {
+  return {
+    id: row.id,
+    paymentReference: row.paymentReference,
+    orderKind: row.orderKind,
+    paymentCountry: row.paymentCountry,
+    paymentChannel: row.paymentChannel,
+    userId: row.userId,
+    digitalPurchaseId: row.digitalPurchaseId,
+    printedOrderId: row.printedOrderId,
+    bulkOrderId: row.bulkOrderId,
+    bankAccountId: row.bankAccountId,
+    customerName: row.customerName,
+    customerEmail: row.customerEmail,
+    expectedAmountKobo: row.expectedAmountKobo,
+    currency: row.currency,
+    submittedAmountKobo: row.submittedAmountKobo,
+    verifiedAmountKobo: row.verifiedAmountKobo,
+    status: row.status,
+    senderName: row.senderName,
+    senderBank: row.senderBank,
+    transactionReference: row.transactionReference,
+    confirmedBankTxRef: row.confirmedBankTxRef,
+    transferDate: row.transferDate,
+    customerNote: row.customerNote,
+    submittedAt: row.submittedAt,
+    submissionCount: row.submissionCount,
+    hasReceipt: Boolean(row.hasReceipt),
+    receiptFileName: row.receiptFileName,
+    receiptMimeType: row.receiptMimeType,
+    receiptSizeBytes: row.receiptSizeBytes,
+    receiptUploadedAt: row.receiptUploadedAt,
+    receiptPrunedAt: row.receiptPrunedAt,
+    fundsReceivedConfirmed: Boolean(row.fundsReceivedConfirmed),
+    verifiedByAdminId: row.verifiedByAdminId,
+    verifiedAt: row.verifiedAt,
+    activatedAt: row.activatedAt,
+    receiptNumber: row.receiptNumber,
+    overpaymentHandlingNote: row.overpaymentHandlingNote,
+    adminNotes: row.adminNotes,
+    clarificationMessage: row.clarificationMessage,
+    rejectionReason: row.rejectionReason,
+    refundedAt: row.refundedAt,
+    refundReason: row.refundReason,
+    refundTransferConfirmed: Boolean(row.refundTransferConfirmed),
+    refundReference: row.refundReference,
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+    bankAccount: account ? formatBankAccountRow(account) : null,
+  };
+}
+
+export function listAdminBankTransfersLocal(
+  store: Store,
+  filters: {
+    status?: string;
+    currency?: string;
+    country?: string;
+    search?: string;
+    email?: string;
+  } = {},
+) {
+  const accounts = store.db.select().from(schema.bankAccounts).all();
+  const accountMap = new Map(accounts.map((a) => [a.id, a]));
+  const allRows = store.db
+    .select()
+    .from(schema.bankTransferPayments)
+    .orderBy(desc(schema.bankTransferPayments.id))
+    .all();
+
+  const counts = {
+    pendingReview: allRows.filter((r) =>
+      ["submitted", "under_verification", "partial_payment", "overpayment_review", "clarification_requested"].includes(r.status),
+    ).length,
+    awaitingClarification: allRows.filter((r) => r.status === "clarification_requested").length,
+    verifiedTotal: allRows.filter((r) => ["verified", "access_activated"].includes(r.status)).length,
+    rejectedTotal: allRows.filter((r) => r.status === "rejected").length,
+    refundedTotal: allRows.filter((r) => r.status === "refunded").length,
+  };
+
+  let filtered = allRows;
+  if (filters.status && filters.status !== "all") {
+    if (filters.status === "pending_review") {
+      filtered = filtered.filter((r) =>
+        ["submitted", "under_verification", "partial_payment", "overpayment_review", "clarification_requested"].includes(r.status),
+      );
+    } else {
+      filtered = filtered.filter((r) => r.status === filters.status);
+    }
+  }
+  if (filters.currency) {
+    filtered = filtered.filter((r) => r.currency === filters.currency!.toUpperCase());
+  }
+  if (filters.country) {
+    filtered = filtered.filter((r) => r.paymentCountry === filters.country!.toUpperCase());
+  }
+  if (filters.email) {
+    const em = filters.email.trim().toLowerCase();
+    filtered = filtered.filter((r) => r.customerEmail.toLowerCase().includes(em));
+  }
+  if (filters.search) {
+    const q = filters.search.trim().toLowerCase();
+    filtered = filtered.filter(
+      (r) =>
+        r.paymentReference.toLowerCase().includes(q) ||
+        r.customerEmail.toLowerCase().includes(q) ||
+        r.customerName.toLowerCase().includes(q) ||
+        r.confirmedBankTxRef.toLowerCase().includes(q) ||
+        (r.receiptNumber || "").toLowerCase().includes(q),
+    );
+  }
+
+  return {
+    items: filtered.slice(0, 200).map((r) => ({
+      ...formatBankTransferForAdmin(r, accountMap.get(r.bankAccountId) ?? null),
+      flags: { duplicateTxRef: false, duplicateReceipt: false },
+    })),
+    counts,
+    storage: { usedBytes: 0, limitBytes: 150 * 1024 * 1024, percentUsed: 0 },
+  };
+}
+
+export async function verifyAndActivateBankTransferLocal(
+  store: Store,
+  params: {
+    paymentId: number;
+    admin: PublicAdmin;
+    fundsReceivedConfirmed: boolean;
+    receivingBankAccountId: number;
+    verifiedAmountKobo: number;
+    verifiedCurrency: string;
+    confirmedBankTxRef: string;
+    overpaymentApproved?: boolean;
+    overpaymentHandlingNote?: string;
+    adminNotes?: string;
+  },
+) {
+  if (!params.fundsReceivedConfirmed) {
+    throw new HttpError(400, "Administrator must confirm that funds have actually cleared in the bank account.");
+  }
+  const confirmedRef = params.confirmedBankTxRef.trim();
+  const normalizedRef = normalizeTxRef(confirmedRef);
+  if (normalizedRef.length < 4) {
+    throw new HttpError(400, "Enter the verified bank transaction reference (at least 4 characters).");
+  }
+
+  const nowIso = new Date().toISOString();
+  const dateCompact = nowIso.slice(0, 10).replace(/-/g, "");
+  const precomputedPasswordHash = await hashPassword(randomTokenHex(32));
+
+  const settled = store.sqlite.transaction(() => {
+    const payment = store.db
+      .select()
+      .from(schema.bankTransferPayments)
+      .where(eq(schema.bankTransferPayments.id, params.paymentId))
+      .get();
+    if (!payment) throw new HttpError(404, "Bank transfer payment not found.");
+
+    if (payment.status === "verified" || payment.status === "access_activated") {
+      return { replayed: true, payment, entitlement: null, isRenewal: false, accountCreated: false, setupCode: null as string | null };
+    }
+
+    if (
+      !["submitted", "under_verification", "clarification_requested", "partial_payment", "overpayment_review"].includes(
+        payment.status,
+      )
+    ) {
+      throw new HttpError(409, `Payment with status '${payment.status}' is not eligible for verification.`);
+    }
+
+    if (params.receivingBankAccountId !== payment.bankAccountId) {
+      throw new HttpError(400, "Confirmed receiving bank account does not match this payment's destination bank account.");
+    }
+    if (params.verifiedCurrency.toUpperCase() !== payment.currency) {
+      throw new HttpError(400, `Confirmed currency must match ${payment.currency}.`);
+    }
+    if (params.verifiedAmountKobo < payment.expectedAmountKobo) {
+      throw new HttpError(400, "Verified amount is less than the expected amount.");
+    }
+    if (
+      params.verifiedAmountKobo > payment.expectedAmountKobo &&
+      (!params.overpaymentApproved || (params.overpaymentHandlingNote || "").trim().length < 5)
+    ) {
+      throw new HttpError(400, "Overpayments require explicit overpaymentApproved=true and a handling note.");
+    }
+
+    const existingAlloc = store.db
+      .select()
+      .from(schema.bankTransactionAllocations)
+      .where(
+        and(
+          eq(schema.bankTransactionAllocations.bankAccountId, payment.bankAccountId),
+          eq(schema.bankTransactionAllocations.normalizedBankTxRef, normalizedRef),
+        ),
+      )
+      .get();
+    if (existingAlloc && existingAlloc.paymentId !== payment.id) {
+      throw new HttpError(
+        409,
+        `Bank transaction reference '${confirmedRef}' is already permanently allocated to payment #${existingAlloc.paymentId}.`,
+      );
+    }
+
+    store.db
+      .insert(schema.bankTransactionAllocations)
+      .values({
+        bankAccountId: payment.bankAccountId,
+        normalizedBankTxRef: normalizedRef,
+        rawBankTxRef: confirmedRef,
+        paymentId: payment.id,
+        verifiedAmountKobo: params.verifiedAmountKobo,
+        currency: payment.currency,
+        status: "allocated",
+        allocatedByAdminId: params.admin.id,
+        allocatedAt: nowIso,
+        updatedAt: nowIso,
+      })
+      .run();
+
+    const receiptNumber =
+      payment.receiptNumber || `BLR-${dateCompact}-${String(payment.id).padStart(6, "0")}`;
+
+    let resolvedUserId = payment.userId;
+    let resolvedPurchaseId = payment.digitalPurchaseId;
+    let accountCreated = false;
+    let isRenewal = false;
+    let setupCode: string | null = null;
+    let entitlement: typeof schema.digitalEntitlements.$inferSelect | null = null;
+
+    if (payment.orderKind === "digital_edition") {
+      const email = payment.customerEmail.trim().toLowerCase();
+      if (!resolvedUserId) {
+        const existingUser = store.db
+          .select()
+          .from(schema.users)
+          .where(and(sql`lower(${schema.users.email}) = ${email}`, eq(schema.users.role, "reader")))
+          .get();
+        if (existingUser) {
+          resolvedUserId = existingUser.id;
+        } else {
+          accountCreated = true;
+          const fallbackName =
+            payment.customerName.trim() ||
+            email.split("@")[0].replace(/[._-]+/g, " ").replace(/\b\w/g, (c) => c.toUpperCase()) ||
+            "Reader";
+          const createdUser = store.db
+            .insert(schema.users)
+            .values({
+              name: fallbackName,
+              email,
+              passwordHash: precomputedPasswordHash,
+              role: "reader",
+              status: "active",
+              ageGroup: "18_25",
+              guardianConsentConfirmed: true,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            })
+            .returning()
+            .get();
+          resolvedUserId = createdUser.id;
+          store.db
+            .insert(schema.notificationPreferences)
+            .values({ userId: resolvedUserId, updatedAt: nowIso })
+            .onConflictDoNothing()
+            .run();
+
+          setupCode = String(randomInt(100000, 1000000));
+          const challengeSalt = randomTokenHex(16);
+          const envCfg = getEnvConfig();
+          const codeHmac = createHmac("sha256", envCfg.adminMfaEncryptionKey || "balanced-life-local-reset-secret")
+            .update(`reader:${email}:${challengeSalt}:${setupCode}`)
+            .digest("hex");
+          store.db
+            .insert(schema.passwordResetCodes)
+            .values({
+              actorType: "reader",
+              userId: resolvedUserId,
+              email,
+              codeHmac,
+              challengeSalt,
+              attemptCount: 0,
+              maxAttempts: 5,
+              status: "active",
+              requestIp: "admin-payment-verification",
+              expiresAt: new Date(Date.now() + 24 * 3600_000).toISOString(),
+              createdAt: nowIso,
+            })
+            .run();
+        }
+      }
+
+      const durationMonths = 12;
+      const existingEnt = store.db
+        .select()
+        .from(schema.digitalEntitlements)
+        .where(
+          and(
+            eq(schema.digitalEntitlements.userId, resolvedUserId),
+            eq(schema.digitalEntitlements.editionYear, 2027),
+            eq(schema.digitalEntitlements.status, "active"),
+          ),
+        )
+        .get();
+      const win = computeDigitalTermWindow(
+        nowIso,
+        existingEnt
+          ? {
+              status: existingEnt.status,
+              startsAt: existingEnt.startsAt,
+              expiresAt: existingEnt.expiresAt,
+            }
+          : null,
+        durationMonths,
+      );
+      isRenewal = win.isRenewal;
+      const entitlementStartsAt = win.startsAt;
+      const entitlementExpiresAt = win.expiresAt;
+      const periodStartsAt = win.periodStartAt;
+      const periodEndsAt = win.periodEndAt;
+
+      if (!resolvedPurchaseId) {
+        const createdPurchase = store.db
+          .insert(schema.digitalPurchases)
+          .values({
+            userId: resolvedUserId,
+            productCode: "digital_2027",
+            productName: "The Balanced Life Devotional — 2027 Digital Edition (12-Month Online Access)",
+            amountKobo: params.verifiedAmountKobo,
+            currency: payment.currency,
+            paymentCountry: payment.paymentCountry,
+            paymentMethod: "bank_transfer",
+            reference: payment.paymentReference,
+            transferReference: confirmedRef,
+            status: "succeeded",
+            durationMonths,
+            isRenewal,
+            periodStartAt: periodStartsAt,
+            periodEndAt: periodEndsAt,
+            adminNotes: params.adminNotes || "",
+            verifiedByAdminId: params.admin.id,
+            verifiedAt: nowIso,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          })
+          .returning()
+          .get();
+        resolvedPurchaseId = createdPurchase.id;
+      } else {
+        store.db
+          .update(schema.digitalPurchases)
+          .set({
+            status: "succeeded",
+            transferReference: confirmedRef,
+            verifiedByAdminId: params.admin.id,
+            verifiedAt: nowIso,
+            isRenewal,
+            periodStartAt: periodStartsAt,
+            periodEndAt: periodEndsAt,
+            updatedAt: nowIso,
+          })
+          .where(eq(schema.digitalPurchases.id, resolvedPurchaseId))
+          .run();
+      }
+
+      if (isRenewal && existingEnt) {
+        entitlement = store.db
+          .update(schema.digitalEntitlements)
+          .set({
+            expiresAt: entitlementExpiresAt,
+            purchaseId: resolvedPurchaseId,
+            status: "active",
+            renewalCount: existingEnt.renewalCount + 1,
+            updatedAt: nowIso,
+          })
+          .where(eq(schema.digitalEntitlements.id, existingEnt.id))
+          .returning()
+          .get();
+      } else if (existingEnt) {
+        entitlement = store.db
+          .update(schema.digitalEntitlements)
+          .set({
+            purchaseId: resolvedPurchaseId,
+            accessType: "paid",
+            status: "active",
+            startsAt: entitlementStartsAt,
+            expiresAt: entitlementExpiresAt,
+            durationMonths,
+            grantedByAdminId: params.admin.id,
+            grantReason: params.adminNotes || `Verified bank transfer ${receiptNumber}`,
+            grantedAt: nowIso,
+            revokedAt: null,
+            revokeReason: "",
+            updatedAt: nowIso,
+          })
+          .where(eq(schema.digitalEntitlements.id, existingEnt.id))
+          .returning()
+          .get();
+      } else {
+        const anyExisting = store.db
+          .select()
+          .from(schema.digitalEntitlements)
+          .where(
+            and(
+              eq(schema.digitalEntitlements.userId, resolvedUserId),
+              eq(schema.digitalEntitlements.editionYear, 2027),
+            ),
+          )
+          .get();
+        if (anyExisting) {
+          entitlement = store.db
+            .update(schema.digitalEntitlements)
+            .set({
+              purchaseId: resolvedPurchaseId,
+              accessType: "paid",
+              status: "active",
+              startsAt: entitlementStartsAt,
+              expiresAt: entitlementExpiresAt,
+              durationMonths,
+              grantedByAdminId: params.admin.id,
+              grantReason: params.adminNotes || `Verified bank transfer ${receiptNumber}`,
+              grantedAt: nowIso,
+              revokedAt: null,
+              revokeReason: "",
+              updatedAt: nowIso,
+            })
+            .where(eq(schema.digitalEntitlements.id, anyExisting.id))
+            .returning()
+            .get();
+        } else {
+          entitlement = store.db
+            .insert(schema.digitalEntitlements)
+            .values({
+              userId: resolvedUserId,
+              purchaseId: resolvedPurchaseId,
+              editionYear: 2027,
+              accessType: "paid",
+              accessScope: "edition_2027",
+              status: "active",
+              startsAt: entitlementStartsAt,
+              expiresAt: entitlementExpiresAt,
+              durationMonths,
+              renewalCount: 0,
+              grantedByAdminId: params.admin.id,
+              grantReason: params.adminNotes || `Verified bank transfer ${receiptNumber}`,
+              grantedAt: nowIso,
+              updatedAt: nowIso,
+            })
+            .returning()
+            .get();
+        }
+      }
+
+      if (entitlement) {
+        store.db
+          .insert(schema.digitalEntitlementPeriods)
+          .values({
+            userId: resolvedUserId,
+            entitlementId: entitlement.id,
+            purchaseId: resolvedPurchaseId,
+            bankTransferPaymentId: payment.id,
+            editionYear: 2027,
+            periodStartsAt,
+            periodEndsAt,
+            durationMonths,
+            status: "active",
+            createdAt: nowIso,
+          })
+          .run();
+      }
+    }
+
+    const updatedPayment = store.db
+      .update(schema.bankTransferPayments)
+      .set({
+        status: "access_activated",
+        userId: resolvedUserId ?? payment.userId,
+        digitalPurchaseId: resolvedPurchaseId ?? payment.digitalPurchaseId,
+        verifiedAmountKobo: params.verifiedAmountKobo,
+        confirmedBankTxRef: confirmedRef,
+        normalizedConfirmedBankTxRef: normalizedRef,
+        fundsReceivedConfirmed: true,
+        verifiedByAdminId: params.admin.id,
+        verifiedAt: nowIso,
+        activatedAt: nowIso,
+        receiptNumber,
+        overpaymentHandlingNote: params.overpaymentHandlingNote || "",
+        adminNotes: params.adminNotes || payment.adminNotes,
+        updatedAt: nowIso,
+      })
+      .where(eq(schema.bankTransferPayments.id, payment.id))
+      .returning()
+      .get();
+
+    store.db
+      .insert(schema.bankTransferAuditEvents)
+      .values({
+        paymentId: payment.id,
+        actorType: "admin",
+        actorId: params.admin.id,
+        actorLabel: params.admin.email,
+        eventType: "verified",
+        fromStatus: payment.status,
+        toStatus: "access_activated",
+        detail: `Verified ${params.verifiedAmountKobo} ${payment.currency} (tx ${confirmedRef}), receipt ${receiptNumber}`,
+        createdAt: nowIso,
+      })
+      .run();
+
+    logAdminAudit(
+      store,
+      params.admin,
+      `Verified bank transfer ${payment.paymentReference} (${receiptNumber}) and activated access`,
+      "bank_transfer_payment",
+      payment.id,
+      nowIso,
+    );
+
+    return {
+      replayed: false,
+      payment: updatedPayment,
+      entitlement,
+      isRenewal,
+      accountCreated,
+      setupCode,
+    };
+  })();
+
+  let emailStatus: "queued" | "skipped_replay" | "failed" = settled.replayed ? "skipped_replay" : "queued";
+  if (!settled.replayed && settled.payment.customerEmail && settled.entitlement) {
+    try {
+      const currency = (settled.payment.currency || "NGN") as PaymentCurrency;
+      const fmtAmount = formatCurrencyAmount(
+        settled.payment.verifiedAmountKobo || settled.payment.expectedAmountKobo,
+        currency,
+      );
+      enqueueEmail(store, {
+        templateId: settled.isRenewal ? "online_access_renewed" : "online_access_confirmed",
+        category: "transactional",
+        recipientEmail: settled.payment.customerEmail,
+        recipientName: settled.payment.customerName || "Reader",
+        userId: settled.payment.userId ?? null,
+        createdByAdminId: params.admin.id,
+        dedupeKey: `btp-verify-email:${settled.payment.id}:${settled.isRenewal ? "renew" : "new"}`,
+        payload: {
+          recipientName: settled.payment.customerName || "Reader",
+          accessTypeLabel: "Paid (Direct Bank Transfer)",
+          amountLabel: fmtAmount,
+          startsAt: settled.entitlement.startsAt || nowIso,
+          expiresAt: settled.entitlement.expiresAt || nowIso,
+          reference: settled.payment.receiptNumber || settled.payment.paymentReference,
+          appBaseUrl: getEnvConfig().appOrigin,
+        },
+      });
+      emailStatus = "queued";
+    } catch {
+      emailStatus = "failed";
+    }
+  }
+
+  return {
+    replayed: settled.replayed,
+    accountCreated: settled.accountCreated,
+    isRenewal: settled.isRenewal,
+    emailStatus,
+    payment: formatBankTransferForAdmin(settled.payment),
+    entitlement: settled.entitlement,
+  };
+}
+
+export function reviewBankTransferActionLocal(
+  store: Store,
+  params: {
+    paymentId: number;
+    admin: PublicAdmin;
+    action: "under_verification" | "request_clarification" | "reject" | "refund";
+    message?: string;
+    adminNotes?: string;
+    refundTransferConfirmed?: boolean;
+    refundReference?: string;
+  },
+) {
+  const nowIso = new Date().toISOString();
+  return store.sqlite.transaction(() => {
+    const payment = store.db
+      .select()
+      .from(schema.bankTransferPayments)
+      .where(eq(schema.bankTransferPayments.id, params.paymentId))
+      .get();
+    if (!payment) throw new HttpError(404, "Bank transfer payment not found.");
+
+    let nextStatus: string;
+    if (params.action === "under_verification") {
+      if (["verified", "access_activated", "refunded", "cancelled"].includes(payment.status)) {
+        throw new HttpError(409, "Cannot move a finalized payment back to under_verification.");
+      }
+      nextStatus = "under_verification";
+    } else if (params.action === "request_clarification") {
+      if (["verified", "access_activated", "refunded", "cancelled"].includes(payment.status)) {
+        throw new HttpError(409, "Cannot request clarification on a finalized payment.");
+      }
+      nextStatus = "clarification_requested";
+    } else if (params.action === "reject") {
+      if (["verified", "access_activated", "refunded"].includes(payment.status)) {
+        throw new HttpError(409, "Use refund instead of reject for a verified payment.");
+      }
+      nextStatus = "rejected";
+    } else {
+      if (!["verified", "access_activated", "overpayment_review", "partial_payment"].includes(payment.status)) {
+        throw new HttpError(409, "Only verified payments can be refunded.");
+      }
+      if (!params.refundTransferConfirmed || (params.refundReference || "").trim().length < 3) {
+        throw new HttpError(400, "Refund requires refundTransferConfirmed=true and refundReference.");
+      }
+      nextStatus = "refunded";
+    }
+
+    const updated = store.db
+      .update(schema.bankTransferPayments)
+      .set({
+        status: nextStatus,
+        clarificationMessage:
+          params.action === "request_clarification"
+            ? params.message || "Please resend your payment receipt on WhatsApp."
+            : payment.clarificationMessage,
+        rejectionReason:
+          params.action === "reject"
+            ? params.message || "Transfer could not be confirmed in bank account."
+            : payment.rejectionReason,
+        refundedAt: params.action === "refund" ? nowIso : payment.refundedAt,
+        refundReason: params.action === "refund" ? params.message || "Administrator refund" : payment.refundReason,
+        refundTransferConfirmed: params.action === "refund" ? true : payment.refundTransferConfirmed,
+        refundReference: params.action === "refund" ? (params.refundReference || "").trim() : payment.refundReference,
+        adminNotes: params.adminNotes ?? payment.adminNotes,
+        updatedAt: nowIso,
+      })
+      .where(eq(schema.bankTransferPayments.id, payment.id))
+      .returning()
+      .get();
+
+    if (params.action === "reject" && payment.digitalPurchaseId) {
+      store.db
+        .update(schema.digitalPurchases)
+        .set({ status: "failed", updatedAt: nowIso })
+        .where(eq(schema.digitalPurchases.id, payment.digitalPurchaseId))
+        .run();
+    }
+
+    if (params.action === "refund") {
+      store.db
+        .update(schema.bankTransactionAllocations)
+        .set({ status: "refunded", updatedAt: nowIso })
+        .where(eq(schema.bankTransactionAllocations.paymentId, payment.id))
+        .run();
+    }
+
+    store.db
+      .insert(schema.bankTransferAuditEvents)
+      .values({
+        paymentId: payment.id,
+        actorType: "admin",
+        actorId: params.admin.id,
+        actorLabel: params.admin.email,
+        eventType: params.action,
+        fromStatus: payment.status,
+        toStatus: nextStatus,
+        detail: params.message || nextStatus,
+        createdAt: nowIso,
+      })
+      .run();
+
+    logAdminAudit(
+      store,
+      params.admin,
+      `Payment ${payment.paymentReference} ${params.action}: ${params.message || nextStatus}`,
+      "bank_transfer_payment",
+      payment.id,
+      nowIso,
+    );
+
+    return { payment: formatBankTransferForAdmin(updated) };
+  })();
+}
+
+export async function manualVerifyAndActivateLocal(
+  store: Store,
+  params: {
+    admin: PublicAdmin;
+    customerEmail: string;
+    customerName?: string;
+    paymentCountry: PaymentCountry;
+    currency: PaymentCurrency;
+    amountMinor: number;
+    transactionReference: string;
+    paymentDate: string;
+    bankAccountId?: number;
+    adminNotes?: string;
+    idempotencyKey?: string;
+  },
+) {
+  const email = params.customerEmail.trim().toLowerCase();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    throw new HttpError(400, "Valid customer email is required.");
+  }
+  if (COUNTRY_CURRENCY_MAP[params.paymentCountry] !== params.currency) {
+    throw new HttpError(400, "Currency must match payment country.");
+  }
+  const account = params.bankAccountId
+    ? store.db.select().from(schema.bankAccounts).where(eq(schema.bankAccounts.id, params.bankAccountId)).get()
+    : store.db
+        .select()
+        .from(schema.bankAccounts)
+        .where(and(eq(schema.bankAccounts.country, params.paymentCountry), eq(schema.bankAccounts.currency, params.currency)))
+        .orderBy(desc(schema.bankAccounts.enabled), desc(schema.bankAccounts.isDefault), schema.bankAccounts.id)
+        .get();
+  if (!account) throw new HttpError(400, "No configured bank account found for that country/currency.");
+
+  const nowIso = new Date().toISOString();
+  const dateCompact = nowIso.slice(0, 10).replace(/-/g, "");
+  const ref = params.idempotencyKey
+    ? `BLT-WA-${sha256Hex(`manual:${params.idempotencyKey}`).slice(0, 12).toUpperCase()}`
+    : `BLT-WA-${dateCompact}-${randomBytes(3).toString("hex").toUpperCase()}`;
+
+  const existingByRef = store.db
+    .select()
+    .from(schema.bankTransferPayments)
+    .where(eq(schema.bankTransferPayments.paymentReference, ref))
+    .get();
+  if (existingByRef && ["verified", "access_activated"].includes(existingByRef.status)) {
+    return {
+      replayed: true,
+      accountCreated: false,
+      isRenewal: false,
+      payment: formatBankTransferForAdmin(existingByRef, account),
+      emailStatus: "skipped_replay" as const,
+    };
+  }
+
+  const created = store.db
+    .insert(schema.bankTransferPayments)
+    .values({
+      paymentReference: ref,
+      orderKind: "digital_edition",
+      paymentCountry: params.paymentCountry,
+      paymentChannel: "whatsapp_manual",
+      bankAccountId: account.id,
+      customerName: (params.customerName || "").trim() || email.split("@")[0] || "Reader",
+      customerEmail: email,
+      expectedAmountKobo: params.amountMinor,
+      currency: params.currency,
+      submittedAmountKobo: params.amountMinor,
+      transferDate: params.paymentDate,
+      status: "submitted",
+      submittedAt: nowIso,
+      submissionCount: 1,
+      adminNotes: params.adminNotes || "",
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    })
+    .returning()
+    .get();
+
+  return await verifyAndActivateBankTransferLocal(store, {
+    paymentId: created.id,
+    admin: params.admin,
+    fundsReceivedConfirmed: true,
+    receivingBankAccountId: account.id,
+    verifiedAmountKobo: params.amountMinor,
+    verifiedCurrency: params.currency,
+    confirmedBankTxRef: params.transactionReference,
+    adminNotes: params.adminNotes,
+  });
+}

@@ -38,6 +38,12 @@ import {
   issuePrintedOrderAccessToken,
   lookupPrintedOrderAuthorized,
 } from "../services/commerce.js";
+import { z } from "zod";
+import {
+  buildOnlineAccessPaymentConfigLocal,
+  createGuestPaymentRequestLocal,
+  lookupGuestPaymentStatusLocal,
+} from "../services/bankTransfers.js";
 import type { EmailService } from "../services/email.js";
 import type { WebPushProvider } from "../services/notifications.js";
 
@@ -120,6 +126,38 @@ export function registerPublicRoutes(
 
   app.get(prefix + "/health", async () => ({ status: "ok" }));
 
+  app.post(prefix + "/online-access/payment-requests", async (req) => {
+    const data = z
+      .object({
+        email: z.string().email().max(254),
+        country: z.enum(["NG", "US", "GB"]).default("NG"),
+        customerName: z.string().trim().max(120).optional(),
+        idempotencyKey: z.string().trim().max(160).optional(),
+      })
+      .parse(req.body || {});
+    return createGuestPaymentRequestLocal(store, data);
+  });
+
+  app.get(prefix + "/online-access/payment-requests/status", async (req) => {
+    const q = (req.query || {}) as Record<string, string | undefined>;
+    return lookupGuestPaymentStatusLocal(store, {
+      paymentReference: String(q.reference || ""),
+      email: q.email,
+      statusToken: q.token,
+    });
+  });
+
+  app.post(prefix + "/online-access/payment-requests/status", async (req) => {
+    const data = z
+      .object({
+        paymentReference: z.string().trim().min(6).max(80),
+        email: z.string().email().max(254).optional(),
+        statusToken: z.string().trim().max(200).optional(),
+      })
+      .parse(req.body || {});
+    return lookupGuestPaymentStatusLocal(store, data);
+  });
+
   app.get(prefix + "/config", async () => {
     const currentDate = new Date().toISOString().slice(0, 10);
     const settings = getAppSettings(store);
@@ -166,106 +204,7 @@ export function registerPublicRoutes(
         ...settings,
         bankAccounts: settings.bankTransferEnabled ? settings.bankAccounts : [],
       },
-      onlineAccessPayment: (() => {
-        const meta = [
-          {
-            country: "NG" as const,
-            countryName: "Nigeria",
-            currency: "NGN" as const,
-            priceMinor: settings.digitalEditionPriceKobo > 0 ? settings.digitalEditionPriceKobo : null,
-            accountRail: "ng_local" as const,
-            accountRailLabel: "Nigerian Local Bank Account",
-            accountType: "Nigerian Local Bank Account",
-            fmt: (m: number) =>
-              new Intl.NumberFormat("en-NG", {
-                style: "currency",
-                currency: "NGN",
-                minimumFractionDigits: Number.isInteger(m / 100) ? 0 : 2,
-                maximumFractionDigits: 2,
-              }).format(m / 100),
-          },
-          {
-            country: "US" as const,
-            countryName: "United States",
-            currency: "USD" as const,
-            priceMinor: settings.digitalPriceUsdCents && settings.digitalPriceUsdCents > 0 ? settings.digitalPriceUsdCents : null,
-            accountRail: "domiciliary" as const,
-            accountRailLabel: "Foreign-Currency Domiciliary Account",
-            accountType: "USD Domiciliary Account",
-            fmt: (m: number) =>
-              new Intl.NumberFormat("en-US", {
-                style: "currency",
-                currency: "USD",
-                minimumFractionDigits: 2,
-                maximumFractionDigits: 2,
-              }).format(m / 100),
-          },
-          {
-            country: "GB" as const,
-            countryName: "United Kingdom",
-            currency: "GBP" as const,
-            priceMinor: settings.digitalPriceGbpPence && settings.digitalPriceGbpPence > 0 ? settings.digitalPriceGbpPence : null,
-            accountRail: "domiciliary" as const,
-            accountRailLabel: "Foreign-Currency Domiciliary Account",
-            accountType: "GBP Domiciliary Account",
-            fmt: (m: number) =>
-              new Intl.NumberFormat("en-GB", {
-                style: "currency",
-                currency: "GBP",
-                minimumFractionDigits: 2,
-                maximumFractionDigits: 2,
-              }).format(m / 100),
-          },
-        ];
-        const countries = meta.map((m, idx) => {
-          const acc = settings.bankAccounts.find((a) => a.currency === m.currency);
-          const available = Boolean(settings.bankTransferEnabled && acc && m.priceMinor && m.priceMinor > 0);
-          return {
-            country: m.country,
-            countryName: m.countryName,
-            currency: m.currency,
-            available,
-            unavailableReason: available
-              ? ""
-              : `${m.countryName} (${m.currency}) bank transfer account is temporarily unavailable.`,
-            priceMinor: m.priceMinor,
-            formattedPrice: m.priceMinor ? m.fmt(m.priceMinor) : "",
-            bankAccount:
-              available && acc
-                ? {
-                    id: idx + 1,
-                    bankName: acc.bankName,
-                    accountName: acc.accountName,
-                    accountNumber: acc.accountNumber,
-                    accountRail: m.accountRail,
-                    accountRailLabel: m.accountRailLabel,
-                    routingNumber: "",
-                    sortCode: "",
-                    accountType: m.accountType,
-                    iban: "",
-                    swiftBic: "",
-                    instructions: settings.bankTransferInstructions,
-                  }
-                : null,
-          };
-        });
-        const whatsappDigits =
-          (settings.whatsappSupportNumber || "+2349055002143").replace(/\D/g, "") ||
-          "2349055002143";
-        return {
-          enabled: Boolean(
-            settings.digitalEditionAvailability === "available" &&
-              settings.bankTransferEnabled &&
-              countries.some((c) => c.available),
-          ),
-          defaultCountry: "NG" as const,
-          durationMonths: settings.digitalAccessDurationMonths || 12,
-          whatsappNumber: settings.whatsappSupportNumber || "+2349055002143",
-          whatsappDisplay: settings.whatsappSupportDisplay || "0905 500 2143",
-          whatsappDigits,
-          countries,
-        };
-      })(),
+      onlineAccessPayment: buildOnlineAccessPaymentConfigLocal(store),
       payments: {
         configured: Boolean(settings.bankTransferEnabled),
         mode: settings.bankTransferEnabled ? "live" : "disabled",

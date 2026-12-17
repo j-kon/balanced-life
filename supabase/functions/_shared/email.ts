@@ -26,7 +26,10 @@ export type EmailTemplateId =
   | "order_dispatched"
   | "order_delivered"
   | "admin_announcement"
-  | "daily_devotional_reminder";
+  | "daily_devotional_reminder"
+  | "admin_invite"
+  | "ownership_transfer_invite"
+  | "ownership_transfer_completed";
 
 export const EMAIL_TEMPLATE_CATALOG: Array<{
   id: EmailTemplateId;
@@ -48,6 +51,9 @@ export const EMAIL_TEMPLATE_CATALOG: Array<{
   { id: "order_delivered", name: "Printed Order Delivered", category: "transactional", description: "Confirms delivery of printed devotional order." },
   { id: "admin_announcement", name: "Community Announcement", category: "optional", description: "Admin broadcast email to opted-in readers." },
   { id: "daily_devotional_reminder", name: "Daily Devotional Reminder", category: "optional", description: "Daily reading reminder for opted-in readers." },
+  { id: "admin_invite", name: "Administrator Invitation", category: "transactional", description: "Secure account setup link for a newly invited administrator." },
+  { id: "ownership_transfer_invite", name: "Ownership Transfer Invitation", category: "transactional", description: "Notifies an eligible administrator to review and accept portal ownership transfer." },
+  { id: "ownership_transfer_completed", name: "Ownership Transfer Completed", category: "transactional", description: "Security confirmation sent to outgoing and new portal owners after ownership transfer." },
 ];
 
 export function escapeHtml(input: string): string {
@@ -429,6 +435,62 @@ export function renderEmailTemplate(
         ["Memory Verse", vars.memoryVerse || ""],
       ],
       ctaLabel: "Read Today's Entry",
+      ctaUrl: vars.actionUrl || `${appUrl}/dashboard`,
+    },
+    admin_invite: {
+      subject: "You're Invited to The Balanced Life Administration Portal",
+      eyebrow: "Administrator Invitation",
+      heading: "Set Up Your Administrator Account",
+      preheader: "Complete your secure administrator setup — no password is ever sent by email.",
+      paragraphs: [
+        `Hello ${name},`,
+        `${vars.inviterName || "The portal owner"} has invited you to join The Balanced Life Devotional Administration Portal as ${vars.roleLabel || vars.role || "an administrator"}.`,
+        "Use the secure one-time link below to choose your own password and activate your account.",
+      ],
+      details: [
+        ["Assigned Role", vars.roleLabel || vars.role || "Administrator"],
+        ["Account Email", vars.email || ""],
+        ["Link Expires", vars.expiresAt || "In 48 hours"],
+      ],
+      ctaLabel: "Accept Invitation & Set Password",
+      ctaUrl: vars.inviteUrl || vars.actionUrl || `${appUrl}/accept-invite`,
+      note: "For security, this link expires automatically and can only be used once. If you did not expect this invitation, you can safely ignore this email.",
+    },
+    ownership_transfer_invite: {
+      subject: "Action Required: Portal Ownership Transfer Request",
+      eyebrow: "Security & Governance",
+      heading: "Confirm Portal Ownership Transfer",
+      preheader: "You have been nominated to become the new Owner of The Balanced Life Admin Portal.",
+      paragraphs: [
+        `Hello ${name},`,
+        `${vars.fromOwnerName || "The current owner"} has initiated a transfer of Owner privileges for The Balanced Life Devotional Administration Portal to your account.`,
+        "Ownership will transfer atomically only after you sign in to the Admin Portal and explicitly accept the transfer. The previous owner will move to their selected non-owner role.",
+      ],
+      details: [
+        ["Current Owner", vars.fromOwnerName || "Portal Owner"],
+        ["Previous Owner New Role", vars.previousOwnerNewRoleLabel || vars.previousOwnerNewRole || "Administrator"],
+        ["Request Expires", vars.expiresAt || "In 24 hours"],
+      ],
+      ctaLabel: "Review & Accept Ownership Transfer",
+      ctaUrl: vars.actionUrl || `${appUrl}/team`,
+      note: "If you were not expecting this ownership transfer, sign in and decline the request immediately.",
+    },
+    ownership_transfer_completed: {
+      subject: "Security Notice: Portal Ownership Transfer Completed",
+      eyebrow: "Governance Confirmation",
+      heading: "Portal Ownership Has Been Transferred",
+      preheader: "Ownership of The Balanced Life Devotional Admin Portal has been updated.",
+      paragraphs: [
+        `Hello ${name},`,
+        `Ownership of The Balanced Life Devotional Administration Portal has been transferred to ${vars.newOwnerName || "the new owner"} (${vars.newOwnerEmail || ""}).`,
+        `The previous owner (${vars.previousOwnerEmail || ""}) now holds the ${vars.previousOwnerNewRoleLabel || vars.previousOwnerNewRole || "assigned"} role, and affected sessions have been refreshed.`,
+      ],
+      details: [
+        ["New Owner", vars.newOwnerEmail || ""],
+        ["Previous Owner", vars.previousOwnerEmail || ""],
+        ["Previous Owner Role", vars.previousOwnerNewRoleLabel || vars.previousOwnerNewRole || ""],
+      ],
+      ctaLabel: "Open Admin Portal",
       ctaUrl: vars.actionUrl || `${appUrl}/dashboard`,
     },
   };

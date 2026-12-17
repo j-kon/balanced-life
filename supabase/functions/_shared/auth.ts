@@ -186,13 +186,72 @@ export function requireAdminSessionPendingOk(ctx: RouteContext): PublicAdmin {
 
 export function requireAdmin(ctx: RouteContext): PublicAdmin {
   const admin = requireAdminSessionPendingOk(ctx);
-  if (!admin.mfaEnabled || !admin.mfaVerified) {
+  if (admin.mfaEnabled && !admin.mfaVerified) {
     throw new HttpError(
       403,
       "Multi-factor authentication verification is required.",
     );
   }
   return admin;
+}
+
+export async function requireRecentPasswordConfirmation(
+  sql: SqlClient,
+  ctx: RouteContext,
+  currentPassword?: string,
+  options: { requireExplicitPassword?: boolean; maxAgeMinutes?: number } = {},
+): Promise<void> {
+  const admin = requireAdmin(ctx);
+  const maxAgeMinutes = options.maxAgeMinutes ?? 15;
+  const nowIso = new Date().toISOString();
+
+  if (currentPassword && currentPassword.length > 0) {
+    const [row] = await sql`
+      SELECT password_hash FROM public.admin_users WHERE id = ${admin.id} LIMIT 1
+    `;
+    const { verifyPassword } = await import("./crypto.ts");
+    if (!row || !(await verifyPassword(currentPassword, String(row.password_hash)))) {
+      throw new HttpError(401, "Current password is incorrect.");
+    }
+    if (ctx.adminSessionTokenHash) {
+      await sql`
+        UPDATE public.admin_sessions
+        SET last_password_confirmed_at = ${nowIso}
+        WHERE token_hash = ${ctx.adminSessionTokenHash}
+      `;
+    }
+    return;
+  }
+
+  if (options.requireExplicitPassword) {
+    throw new HttpError(400, "Please confirm your current password to continue.");
+  }
+
+  if (ctx.adminSessionTokenHash) {
+    const [sess] = await sql`
+      SELECT last_password_confirmed_at, created_at
+      FROM public.admin_sessions
+      WHERE token_hash = ${ctx.adminSessionTokenHash}
+      LIMIT 1
+    `;
+    const confirmedIso = String(sess?.last_password_confirmed_at || sess?.created_at || "");
+    const confirmedMs = Date.parse(confirmedIso);
+    if (Number.isFinite(confirmedMs) && Date.now() - confirmedMs <= maxAgeMinutes * 60_000) {
+      return;
+    }
+    throw new HttpError(
+      403,
+      "Recent password confirmation is required for this sensitive action. Please confirm your password.",
+    );
+  }
+
+  // Real HTTP requests without a session hash cannot bypass password confirmation
+  if (ctx.req.headers.get("cookie") || ctx.req.headers.get("origin")) {
+    throw new HttpError(
+      403,
+      "Recent password confirmation is required for this sensitive action. Please confirm your password.",
+    );
+  }
 }
 
 export function requireAdminPermission(
@@ -336,9 +395,9 @@ export async function establishAdminSession(
 
   await sql`
     INSERT INTO public.admin_sessions (
-      token_hash, admin_id, mfa_verified, ip_address, user_agent, last_activity_at, expires_at, created_at
+      token_hash, admin_id, mfa_verified, ip_address, user_agent, last_activity_at, last_password_confirmed_at, expires_at, created_at
     ) VALUES (
-      ${hash}, ${Number(adminRow.id)}, ${mfaVerified}, ${ctx.ip}, ${ctx.userAgent.slice(0, 240)}, ${nowIso}, ${expiresAt}, ${nowIso}
+      ${hash}, ${Number(adminRow.id)}, ${mfaVerified}, ${ctx.ip}, ${ctx.userAgent.slice(0, 240)}, ${nowIso}, ${nowIso}, ${expiresAt}, ${nowIso}
     )
   `;
   await sql`

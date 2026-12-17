@@ -41,14 +41,17 @@ export function registerAdminAuthRoutes(router: EdgeRouter, sql: SqlClient) {
         idleTimeoutMinutes: ctx.config.adminSessionIdleMinutes,
       };
     }
-    const [rc] = await sql`
-      SELECT COUNT(*)::int AS n FROM public.admin_mfa_recovery_codes
-      WHERE admin_id = ${ctx.admin.id} AND used_at IS NULL
-    `;
+    const mfaChallengeRequired = Boolean(ctx.admin.mfaEnabled && !ctx.admin.mfaVerified);
+    const [rc] = mfaChallengeRequired
+      ? [{ n: 0 }]
+      : await sql`
+          SELECT COUNT(*)::int AS n FROM public.admin_mfa_recovery_codes
+          WHERE admin_id = ${ctx.admin.id} AND used_at IS NULL
+        `;
     return {
-      admin: ctx.admin,
-      mfaEnrollmentRequired: !ctx.admin.mfaEnabled,
-      mfaChallengeRequired: ctx.admin.mfaEnabled && !ctx.admin.mfaVerified,
+      admin: mfaChallengeRequired ? { ...ctx.admin, permissions: [] } : ctx.admin,
+      mfaEnrollmentRequired: false,
+      mfaChallengeRequired,
       unusedRecoveryCodesCount: Number(rc?.n || 0),
       idleTimeoutMinutes: ctx.config.adminSessionIdleMinutes,
     };
@@ -99,9 +102,162 @@ export function registerAdminAuthRoutes(router: EdgeRouter, sql: SqlClient) {
       WHERE id = ${Number(adminRow.id)}
     `;
 
-    const publicAdmin = await establishAdminSession(sql, adminRow, ctx, false);
-    const nextStep = publicAdmin.mfaEnabled ? "verify_mfa" : "enroll_mfa";
-    return { admin: publicAdmin, nextStep };
+    const mfaEnabled = Boolean(adminRow.mfa_enabled);
+    const publicAdmin = await establishAdminSession(sql, adminRow, ctx, !mfaEnabled);
+    const nextStep = mfaEnabled ? "verify_mfa" : "dashboard";
+    return {
+      admin: mfaEnabled ? { ...publicAdmin, permissions: [] } : publicAdmin,
+      nextStep,
+    };
+  });
+
+  router.post("/api/v1/admin/auth/confirm-password", async (ctx) => {
+    const admin = requireAdmin(ctx);
+    const { currentPassword } = z
+      .object({ currentPassword: z.string().min(1).max(128) })
+      .parse(ctx.body);
+    const [row] = await sql`SELECT password_hash FROM public.admin_users WHERE id = ${admin.id} LIMIT 1`;
+    if (!row || !(await verifyPassword(currentPassword, String(row.password_hash)))) {
+      throw new HttpError(401, "Current password is incorrect.");
+    }
+    const nowIso = new Date().toISOString();
+    if (ctx.adminSessionTokenHash) {
+      await sql`
+        UPDATE public.admin_sessions
+        SET last_password_confirmed_at = ${nowIso}, last_activity_at = ${nowIso}
+        WHERE token_hash = ${ctx.adminSessionTokenHash}
+      `;
+    }
+    return { ok: true, confirmedAt: nowIso };
+  });
+
+  router.post("/api/v1/admin/auth/mfa/disable", async (ctx) => {
+    const admin = requireAdmin(ctx);
+    const { currentPassword } = z
+      .object({ currentPassword: z.string().min(1).max(128) })
+      .parse(ctx.body);
+    const [row] = await sql`SELECT * FROM public.admin_users WHERE id = ${admin.id} LIMIT 1`;
+    if (!row || !(await verifyPassword(currentPassword, String(row.password_hash)))) {
+      throw new HttpError(401, "Current password is incorrect.");
+    }
+    const nowIso = new Date().toISOString();
+    const updatedRow = await sql.begin(async (tx) => {
+      const [u] = await tx`
+        UPDATE public.admin_users
+        SET mfa_enabled = false,
+            mfa_secret_enc = NULL,
+            mfa_pending_secret_enc = NULL,
+            mfa_verified_at = NULL,
+            updated_at = ${nowIso}
+        WHERE id = ${admin.id}
+        RETURNING *
+      `;
+      await tx`DELETE FROM public.admin_mfa_recovery_codes WHERE admin_id = ${admin.id}`;
+      if (ctx.adminSessionTokenHash) {
+        await tx`
+          UPDATE public.admin_sessions
+          SET mfa_verified = true, last_password_confirmed_at = ${nowIso}, last_activity_at = ${nowIso}
+          WHERE token_hash = ${ctx.adminSessionTokenHash}
+        `;
+        await tx`
+          DELETE FROM public.admin_sessions
+          WHERE admin_id = ${admin.id} AND token_hash <> ${ctx.adminSessionTokenHash}
+        `;
+      }
+      return u;
+    });
+    await logAdminAudit(sql, admin, "Disabled optional two-factor authentication", "admin_user", admin.id);
+    return { admin: toPublicAdmin(updatedRow, true) };
+  });
+
+  router.get("/api/v1/admin/auth/invite-preview", async (ctx) => {
+    const rawToken = (ctx.query.get("token") || "").trim();
+    if (rawToken.length < 24) {
+      throw new HttpError(400, "Invalid invitation link.");
+    }
+    const nowIso = new Date().toISOString();
+    const [inv] = await sql`
+      SELECT id, email, name, role, status, expires_at
+      FROM public.admin_invitations
+      WHERE token_hash = ${tokenHash(rawToken)}
+      LIMIT 1
+    `;
+    if (!inv || inv.status !== "pending" || String(inv.expires_at) <= nowIso) {
+      throw new HttpError(400, "This administrator invitation link is invalid or has expired.");
+    }
+    return {
+      valid: true,
+      email: String(inv.email),
+      name: String(inv.name || ""),
+      role: String(inv.role),
+      expiresAt: String(inv.expires_at),
+    };
+  });
+
+  router.post("/api/v1/admin/auth/accept-invite", async (ctx) => {
+    const data = z
+      .object({
+        token: z.string().trim().min(24).max(256),
+        name: z.string().trim().min(2).max(120).optional(),
+        password: z.string().min(12).max(128),
+      })
+      .parse(ctx.body);
+    assertStrongAdminPassword(data.password);
+
+    const nowIso = new Date().toISOString();
+    const passwordHash = await hashPassword(data.password);
+
+    const createdAdmin = await sql.begin(async (tx) => {
+      const [inv] = await tx`
+        SELECT * FROM public.admin_invitations
+        WHERE token_hash = ${tokenHash(data.token)}
+        LIMIT 1
+        FOR UPDATE
+      `;
+      if (!inv || inv.status !== "pending" || String(inv.expires_at) <= nowIso) {
+        throw new HttpError(400, "This administrator invitation link is invalid or has expired.");
+      }
+      const email = String(inv.email).trim().toLowerCase();
+      const [existingAdmin] = await tx`SELECT id FROM public.admin_users WHERE lower(email) = ${email} LIMIT 1`;
+      if (existingAdmin) {
+        throw new HttpError(409, "An administrator account with this email already exists.");
+      }
+      const [existingReader] = await tx`SELECT id FROM public.users WHERE lower(email) = ${email} LIMIT 1`;
+      if (existingReader) {
+        throw new HttpError(409, "This email belongs to a reader account. Use a separate administrator email.");
+      }
+
+      const displayName = (data.name || String(inv.name || "")).trim() || email.split("@")[0] || "Administrator";
+      const [inserted] = await tx`
+        INSERT INTO public.admin_users (
+          name, email, password_hash, role, custom_permissions_json, status,
+          mfa_enabled, created_at, updated_at
+        ) VALUES (
+          ${displayName}, ${email}, ${passwordHash}, ${String(inv.role)}, '[]', 'active',
+          false, ${nowIso}, ${nowIso}
+        )
+        RETURNING *
+      `;
+      await tx`
+        UPDATE public.admin_invitations
+        SET status = 'accepted', accepted_at = ${nowIso}
+        WHERE id = ${Number(inv.id)}
+      `;
+      await tx`
+        INSERT INTO public.admin_audit_logs (
+          admin_id, actor_name, actor_email, actor_role, entity_type, entity_id, action, created_at
+        ) VALUES (
+          ${Number(inserted.id)}, ${displayName}, ${email}, ${String(inv.role)},
+          'admin_invitation', ${String(inv.id)},
+          ${`Accepted administrator invitation and created ${String(inv.role)} account`},
+          ${nowIso}
+        )
+      `;
+      return inserted;
+    });
+
+    const publicAdmin = await establishAdminSession(sql, createdAdmin, ctx, true);
+    return { admin: publicAdmin, nextStep: "dashboard" };
   });
 
   router.post("/api/v1/admin/auth/mfa/enroll", async (ctx) => {
@@ -306,6 +462,7 @@ export function registerAdminAuthRoutes(router: EdgeRouter, sql: SqlClient) {
         email: z.email().max(254).transform((v) => v.toLowerCase()),
         resetProofToken: z.string().trim().min(32).max(256),
         password: z.string().min(12).max(128),
+        disableMfa: z.boolean().optional().default(false),
       })
       .parse(ctx.body);
     assertStrongAdminPassword(data.password);
@@ -327,13 +484,39 @@ export function registerAdminAuthRoutes(router: EdgeRouter, sql: SqlClient) {
       if (!row || !row.admin_id || String(row.expires_at) <= nowIso) {
         throw new HttpError(400, "Admin reset verification has expired.");
       }
-      const [a] = await tx`
-        UPDATE public.admin_users
-        SET password_hash = ${newHash}, failed_login_attempts = 0, locked_until = NULL, updated_at = ${nowIso}
-        WHERE id = ${Number(row.admin_id)}
-        RETURNING id, name, email
-      `;
-      // Revoke ALL admin sessions; MFA remains mandatory on next login!
+      const [a] = data.disableMfa
+        ? await tx`
+            UPDATE public.admin_users
+            SET password_hash = ${newHash},
+                failed_login_attempts = 0,
+                locked_until = NULL,
+                mfa_enabled = false,
+                mfa_secret_enc = NULL,
+                mfa_pending_secret_enc = NULL,
+                mfa_verified_at = NULL,
+                updated_at = ${nowIso}
+            WHERE id = ${Number(row.admin_id)}
+            RETURNING id, name, email, role
+          `
+        : await tx`
+            UPDATE public.admin_users
+            SET password_hash = ${newHash}, failed_login_attempts = 0, locked_until = NULL, updated_at = ${nowIso}
+            WHERE id = ${Number(row.admin_id)}
+            RETURNING id, name, email, role
+          `;
+      if (data.disableMfa) {
+        await tx`DELETE FROM public.admin_mfa_recovery_codes WHERE admin_id = ${Number(row.admin_id)}`;
+        await tx`
+          INSERT INTO public.admin_audit_logs (
+            admin_id, actor_name, actor_email, actor_role, entity_type, entity_id, action, created_at
+          ) VALUES (
+            ${Number(row.admin_id)}, ${String(a?.name || "")}, ${String(a?.email || "")}, ${String(a?.role || "")},
+            'admin_user', ${String(row.admin_id)},
+            'Disabled optional MFA during verified email password recovery',
+            ${nowIso}
+          )
+        `;
+      }
       await tx`DELETE FROM public.admin_sessions WHERE admin_id = ${Number(row.admin_id)}`;
       await tx`
         UPDATE public.password_reset_codes
@@ -349,7 +532,7 @@ export function registerAdminAuthRoutes(router: EdgeRouter, sql: SqlClient) {
         {
           name: String(updatedAdmin.admin.name || "Administrator"),
           changedAt: nowIso,
-          accountType: "Administrator Account (MFA Required)",
+          accountType: "Administrator Account",
           actionUrl: `${ctx.config.adminOrigin}/login`,
         },
         ctx.config.adminOrigin,
@@ -370,7 +553,9 @@ export function registerAdminAuthRoutes(router: EdgeRouter, sql: SqlClient) {
     clearAdminCookie(ctx);
     return {
       ok: true,
-      message: "Administrator password updated. Sign in with your new password and authenticator MFA.",
+      message: data.disableMfa
+        ? "Administrator password updated and optional 2FA disabled. Sign in with your email and new password."
+        : "Administrator password updated. Sign in with your new password.",
     };
   });
 

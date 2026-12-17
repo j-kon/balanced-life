@@ -7,6 +7,7 @@ import {
   logAdminAudit,
   requireAdminPermission,
   requireOwner,
+  requireRecentPasswordConfirmation,
   toPublicAdmin,
 } from "../auth.ts";
 import { addCalendarMonths, computeEntitlementWindow } from "../access.ts";
@@ -976,16 +977,38 @@ export function registerAdminExtendedRoutes(router: EdgeRouter, sql: SqlClient) 
       status: z.enum(["active", "suspended"]).optional(),
       suspendedReason: z.string().trim().max(500).optional(),
       customPermissions: z.array(z.enum(GRANTABLE_CUSTOM_PERMISSIONS)).optional(),
+      resetMfa: z.boolean().optional(),
       unlock: z.boolean().optional(),
+      currentPassword: z.string().max(128).optional(),
     }).parse(ctx.body || {});
+
+    await requireRecentPasswordConfirmation(sql, ctx, data.currentPassword);
 
     if (staffId === owner.id) {
       if (data.status === "suspended") throw new HttpError(400, "You cannot suspend your own owner account.");
-      if (data.role && data.role !== "owner") throw new HttpError(400, "You cannot demote your own owner role.");
+      if (data.role && data.role !== "owner") throw new HttpError(400, "You cannot demote your own owner role. Use Ownership Transfer instead.");
+    }
+    if (data.role === "owner" && staffId !== owner.id) {
+      throw new HttpError(400, "Use the Ownership Transfer workflow to transfer Owner privileges.");
     }
 
     const nowIso = new Date().toISOString();
     const updated = await sql.begin(async (tx) => {
+      const [existing] = await tx`SELECT * FROM public.admin_users WHERE id = ${staffId} FOR UPDATE`;
+      if (!existing) throw new HttpError(404, "Staff administrator not found.");
+
+      const demotingOrSuspendingOwner =
+        String(existing.role) === "owner" &&
+        ((data.role !== undefined && data.role !== "owner") || data.status === "suspended");
+      if (demotingOrSuspendingOwner) {
+        const [ownersCount] = await tx`
+          SELECT COUNT(*)::int AS cnt FROM public.admin_users WHERE role = 'owner' AND status = 'active'
+        `;
+        if (Number(ownersCount?.cnt || 0) <= 1) {
+          throw new HttpError(400, "Cannot suspend or demote the last active owner.");
+        }
+      }
+
       const [row] = await tx`
         UPDATE public.admin_users
         SET name = COALESCE(${data.name ?? null}, name),
@@ -993,20 +1016,34 @@ export function registerAdminExtendedRoutes(router: EdgeRouter, sql: SqlClient) 
             status = COALESCE(${data.status ?? null}, status),
             suspended_reason = CASE WHEN ${data.status === "suspended"} THEN COALESCE(${data.suspendedReason ?? ""}, suspended_reason) WHEN ${data.status === "active"} THEN '' ELSE suspended_reason END,
             custom_permissions_json = COALESCE(${data.customPermissions ? JSON.stringify(data.customPermissions) : null}, custom_permissions_json),
+            mfa_enabled = CASE WHEN ${Boolean(data.resetMfa)} THEN false ELSE mfa_enabled END,
+            mfa_secret_enc = CASE WHEN ${Boolean(data.resetMfa)} THEN NULL ELSE mfa_secret_enc END,
+            mfa_pending_secret_enc = CASE WHEN ${Boolean(data.resetMfa)} THEN NULL ELSE mfa_pending_secret_enc END,
+            mfa_verified_at = CASE WHEN ${Boolean(data.resetMfa)} THEN NULL ELSE mfa_verified_at END,
             failed_login_attempts = CASE WHEN ${Boolean(data.unlock)} THEN 0 ELSE failed_login_attempts END,
             locked_until = CASE WHEN ${Boolean(data.unlock)} THEN NULL ELSE locked_until END,
             updated_at = ${nowIso}
         WHERE id = ${staffId}
         RETURNING *
       `;
-      if (!row) throw new HttpError(404, "Staff administrator not found.");
-      if (data.status === "suspended") {
+      if (data.resetMfa) {
+        await tx`DELETE FROM public.admin_mfa_recovery_codes WHERE admin_id = ${staffId}`;
+      }
+      const privilegesChanged =
+        (data.role !== undefined && data.role !== String(existing.role)) ||
+        data.customPermissions !== undefined ||
+        data.status === "suspended" ||
+        Boolean(data.resetMfa);
+      if (privilegesChanged) {
         await tx`DELETE FROM public.admin_sessions WHERE admin_id = ${staffId}`;
+      }
+      if (data.status === "suspended") {
+        await tx`DELETE FROM public.admin_push_subscriptions WHERE admin_id = ${staffId}`;
       }
       return row;
     });
 
-    await logAdminAudit(sql, owner, `Updated staff administrator #${staffId}`, "admin_user", staffId);
+    await logAdminAudit(sql, owner, `Updated staff administrator #${staffId} (${String(updated.email)})`, "admin_user", staffId);
     return { staff: toPublicAdmin(updated, false) };
   });
 }

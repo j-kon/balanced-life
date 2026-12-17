@@ -1343,3 +1343,86 @@ export async function runFullNotificationWorkerCycle(
     delivery,
   };
 }
+
+/**
+ * Phase 7 & 8: Dispatch optional PII-free Web Push alerts to eligible subscribed admins
+ * when a new Online Access payment request arrives.
+ * Strictly NEVER includes customer email, name, payment reference, receipt, or amount.
+ */
+export async function dispatchAdminPaymentRequestPush(
+  sql: SqlClient,
+  config: EdgeEnvConfig,
+): Promise<{ sent: number; failed: number }> {
+  if (!config.vapidPublicKey || !config.vapidPrivateKey) {
+    return { sent: 0, failed: 0 };
+  }
+  const nowIso = new Date().toISOString();
+  const subs = await sql`
+    SELECT s.id, s.endpoint, s.p256dh_key, s.auth_key
+    FROM public.admin_push_subscriptions s
+    INNER JOIN public.admin_users a ON a.id = s.admin_id
+    WHERE s.status = 'active'
+      AND s.payment_alerts_enabled = true
+      AND a.status = 'active'
+      AND a.role IN ('owner', 'finance_manager')
+    ORDER BY s.id DESC
+    LIMIT 25
+  `;
+  if (subs.length === 0) return { sent: 0, failed: 0 };
+
+  webpush.setVapidDetails(
+    config.vapidSubject,
+    config.vapidPublicKey,
+    config.vapidPrivateKey,
+  );
+  const payload = JSON.stringify({
+    title: "New Payment Awaiting Verification",
+    body: "A new Online Access bank transfer request is ready for review.",
+    actionUrl: "/payments",
+    tag: "admin-payment-request",
+    icon: "/icon-192.png",
+    badge: "/icon-192.png",
+  });
+
+  let sent = 0;
+  let failed = 0;
+  for (const sub of subs) {
+    try {
+      await webpush.sendNotification(
+        {
+          endpoint: String(sub.endpoint),
+          keys: {
+            p256dh: String(sub.p256dh_key),
+            auth: String(sub.auth_key),
+          },
+        },
+        payload,
+        { TTL: 43200, urgency: "normal" },
+      );
+      sent += 1;
+      await sql`
+        UPDATE public.admin_push_subscriptions
+        SET last_success_at = ${nowIso}, failure_count = 0, last_error = '', updated_at = ${nowIso}
+        WHERE id = ${Number(sub.id)}
+      `;
+    } catch (err) {
+      failed += 1;
+      const statusCode = (err as { statusCode?: number })?.statusCode || 0;
+      const errMsg = err instanceof Error ? err.message.slice(0, 240) : "Push error";
+      if (statusCode === 404 || statusCode === 410) {
+        await sql`
+          UPDATE public.admin_push_subscriptions
+          SET status = 'expired', last_error = ${errMsg}, updated_at = ${nowIso}
+          WHERE id = ${Number(sub.id)}
+        `;
+      } else {
+        await sql`
+          UPDATE public.admin_push_subscriptions
+          SET failure_count = failure_count + 1, last_error = ${errMsg}, updated_at = ${nowIso}
+          WHERE id = ${Number(sub.id)}
+        `;
+      }
+    }
+  }
+  return { sent, failed };
+}

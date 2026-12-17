@@ -1358,13 +1358,85 @@ export async function verifyAndActivateBankTransfer(
 
     let entitlement: Record<string, unknown> | null = null;
     let isRenewal = false;
+    let accountCreated = false;
+    let setupCode: string | null = null;
+    let resolvedUserId: number | null = payment.user_id ? Number(payment.user_id) : null;
+    let resolvedPurchaseId: number | null = payment.digital_purchase_id
+      ? Number(payment.digital_purchase_id)
+      : null;
     const orderKind = String(payment.order_kind) as BankTransferOrderKind;
 
-    if (orderKind === "digital_edition" && payment.user_id) {
-      const userId = Number(payment.user_id);
-      const purchaseId = payment.digital_purchase_id ? Number(payment.digital_purchase_id) : null;
+    if (orderKind === "digital_edition") {
       const durationMonths = 12;
+      const cleanCustomerEmail = String(payment.customer_email || "").trim().toLowerCase();
+      if (!resolvedUserId) {
+        if (!cleanCustomerEmail) {
+          throw new HttpError(400, "Customer email is required to activate Online Access.");
+        }
+        await tx`SELECT pg_advisory_xact_lock(hashtext(${`btp-email:${cleanCustomerEmail}`}))`;
+        const existingUsers = await tx`
+          SELECT * FROM public.users
+          WHERE lower(email) = ${cleanCustomerEmail} AND role = 'reader'
+          LIMIT 1
+          FOR UPDATE
+        `;
+        if (existingUsers.length > 0) {
+          resolvedUserId = Number(existingUsers[0].id);
+        } else {
+          accountCreated = true;
+          const fallbackName =
+            String(payment.customer_name || "").trim() ||
+            cleanCustomerEmail
+              .split("@")[0]
+              .replace(/[._-]+/g, " ")
+              .replace(/\b\w/g, (ch) => ch.toUpperCase())
+              .slice(0, 80) ||
+            "Reader";
+          const unguessableHash = await hashPassword(newToken(32));
+          const [createdUser] = await tx`
+            INSERT INTO public.users (
+              name, email, password_hash, role, legacy_admin_status, status,
+              suspended_reason, age_group, guardian_consent_confirmed, created_at, updated_at
+            ) VALUES (
+              ${fallbackName}, ${cleanCustomerEmail}, ${unguessableHash}, 'reader', 'none', 'active',
+              '', '18_25', true, ${nowIso}, ${nowIso}
+            )
+            RETURNING id, name, email
+          `;
+          resolvedUserId = Number(createdUser.id);
+          await tx`
+            INSERT INTO public.notification_preferences (user_id, updated_at)
+            VALUES (${resolvedUserId}, ${nowIso})
+            ON CONFLICT (user_id) DO NOTHING
+          `;
 
+          const secret = requirePasswordResetHmacKey(config);
+          setupCode = generateSixDigitCode();
+          const challengeSalt = newToken(16);
+          const codeHmac = hmacHex(
+            "sha256",
+            secret,
+            `reader:${cleanCustomerEmail}:${challengeSalt}:${setupCode}`,
+          );
+          const setupExpiresAt = new Date(Date.now() + 24 * 3600_000).toISOString();
+          await tx`
+            UPDATE public.password_reset_codes
+            SET status = 'invalidated', invalidated_at = ${nowIso}
+            WHERE actor_type = 'reader' AND email = ${cleanCustomerEmail} AND status = 'active'
+          `;
+          await tx`
+            INSERT INTO public.password_reset_codes (
+              actor_type, user_id, admin_id, email, code_hmac, challenge_salt,
+              attempt_count, max_attempts, status, request_ip, expires_at, created_at
+            ) VALUES (
+              'reader', ${resolvedUserId}, NULL, ${cleanCustomerEmail}, ${codeHmac}, ${challengeSalt},
+              0, 5, 'active', 'admin-payment-verification', ${setupExpiresAt}, ${nowIso}
+            )
+          `;
+        }
+      }
+
+      const userId = resolvedUserId;
       // Serialize ALL concurrent settlements/refunds for this reader so paid periods can NEVER overwrite or be lost
       await tx`SELECT pg_advisory_xact_lock(hashtext(${`btp-entitlement:${userId}:2027`}))`;
 
@@ -1399,11 +1471,60 @@ export async function verifyAndActivateBankTransfer(
           durationMonths,
         ).toISOString();
         entitlementExpiresAt = periodEndsAt;
+      } else {
+        const win = computeEntitlementWindow(new Date(nowIso), durationMonths);
+        entitlementStartsAt = win.startsAt;
+        entitlementExpiresAt = win.expiresAt;
+        periodStartsAt = win.startsAt;
+        periodEndsAt = win.expiresAt;
+      }
 
+      const payCountry = String(
+        payment.payment_country ||
+          CURRENCY_COUNTRY_MAP[verifiedCurrency as PaymentCurrency] ||
+          "NG",
+      );
+
+      if (!resolvedPurchaseId) {
+        const [createdPurchase] = await tx`
+          INSERT INTO public.digital_purchases (
+            user_id, product_code, product_name, amount_kobo, currency, payment_country,
+            payment_method, reference, transfer_reference, payer_note, status,
+            admin_notes, verified_by_admin_id, verified_at, duration_months,
+            is_renewal, period_start_at, period_end_at, created_at, updated_at
+          ) VALUES (
+            ${userId}, 'digital_2027',
+            'The Balanced Life Devotional — 2027 Digital Edition (12-Month Online Access)',
+            ${verifiedAmount}, ${verifiedCurrency}, ${payCountry},
+            'bank_transfer', ${String(payment.payment_reference)}, ${confirmedBankTxRef},
+            ${String(payment.customer_note || "")}, 'succeeded',
+            ${params.adminNotes || ""}, ${params.admin.id}, ${nowIso}, ${durationMonths},
+            ${isRenewal}, ${periodStartsAt}, ${periodEndsAt}, ${nowIso}, ${nowIso}
+          )
+          RETURNING id
+        `;
+        resolvedPurchaseId = Number(createdPurchase.id);
+      } else {
+        await tx`
+          UPDATE public.digital_purchases
+          SET status = 'succeeded',
+              transfer_reference = ${confirmedBankTxRef},
+              verified_by_admin_id = ${params.admin.id},
+              verified_at = ${nowIso},
+              is_renewal = ${isRenewal},
+              period_start_at = ${periodStartsAt},
+              period_end_at = ${periodEndsAt},
+              admin_notes = ${params.adminNotes || ""},
+              updated_at = ${nowIso}
+          WHERE id = ${resolvedPurchaseId}
+        `;
+      }
+
+      if (isRenewal && currentEnt) {
         const [ent] = await tx`
           UPDATE public.digital_entitlements
           SET expires_at = ${entitlementExpiresAt},
-              purchase_id = COALESCE(${purchaseId}, purchase_id),
+              purchase_id = COALESCE(${resolvedPurchaseId}, purchase_id),
               status = 'active',
               renewal_count = renewal_count + 1,
               updated_at = ${nowIso}
@@ -1412,12 +1533,6 @@ export async function verifyAndActivateBankTransfer(
         `;
         entitlement = (ent as Record<string, unknown>) || null;
       } else {
-        const win = computeEntitlementWindow(new Date(nowIso), durationMonths);
-        entitlementStartsAt = win.startsAt;
-        entitlementExpiresAt = win.expiresAt;
-        periodStartsAt = win.startsAt;
-        periodEndsAt = win.expiresAt;
-
         const [ent] = await tx`
           INSERT INTO public.digital_entitlements (
             user_id, purchase_id, edition_year, access_type, access_scope, status,
@@ -1425,7 +1540,7 @@ export async function verifyAndActivateBankTransfer(
             legacy_persistent, legacy_review_required,
             granted_by_admin_id, grant_reason, granted_at, updated_at
           ) VALUES (
-            ${userId}, ${purchaseId}, 2027, 'paid', 'edition_2027', 'active',
+            ${userId}, ${resolvedPurchaseId}, 2027, 'paid', 'edition_2027', 'active',
             ${entitlementStartsAt}, ${entitlementExpiresAt}, ${durationMonths}, 0,
             false, false, ${params.admin.id},
             ${params.adminNotes || `Verified bank transfer ${receiptNumber}`},
@@ -1456,27 +1571,11 @@ export async function verifyAndActivateBankTransfer(
           edition_year, period_starts_at, period_ends_at, duration_months,
           status, created_at
         ) VALUES (
-          ${userId}, ${entitlement ? Number(entitlement.id) : null}, ${purchaseId}, ${params.paymentId},
+          ${userId}, ${entitlement ? Number(entitlement.id) : null}, ${resolvedPurchaseId}, ${params.paymentId},
           2027, ${periodStartsAt}, ${periodEndsAt}, ${durationMonths},
           'active', ${nowIso}
         )
       `;
-
-      if (purchaseId) {
-        await tx`
-          UPDATE public.digital_purchases
-          SET status = 'succeeded',
-              transfer_reference = ${confirmedBankTxRef},
-              verified_by_admin_id = ${params.admin.id},
-              verified_at = ${nowIso},
-              is_renewal = ${isRenewal},
-              period_start_at = ${periodStartsAt},
-              period_end_at = ${periodEndsAt},
-              admin_notes = ${params.adminNotes || ""},
-              updated_at = ${nowIso}
-          WHERE id = ${purchaseId}
-        `;
-      }
     } else if (orderKind === "printed_order" && payment.printed_order_id) {
       const orderId = Number(payment.printed_order_id);
       await tx`
@@ -1508,6 +1607,8 @@ export async function verifyAndActivateBankTransfer(
     const [updatedPayment] = await tx`
       UPDATE public.bank_transfer_payments
       SET status = 'access_activated',
+          user_id = COALESCE(${resolvedUserId}, user_id),
+          digital_purchase_id = COALESCE(${resolvedPurchaseId}, digital_purchase_id),
           verified_amount_kobo = ${verifiedAmount},
           confirmed_bank_tx_ref = ${confirmedBankTxRef},
           normalized_confirmed_bank_tx_ref = ${normalizedConfirmedRef},
@@ -1521,6 +1622,17 @@ export async function verifyAndActivateBankTransfer(
           updated_at = ${nowIso}
       WHERE id = ${params.paymentId}
       RETURNING *
+    `;
+
+    await tx`
+      INSERT INTO public.admin_audit_logs (
+        admin_id, actor_name, actor_email, actor_role, entity_type, entity_id, action, created_at
+      ) VALUES (
+        ${params.admin.id}, ${params.admin.name}, ${params.admin.email}, ${params.admin.role},
+        'bank_transfer_payment', ${String(params.paymentId)},
+        ${`Verified bank transfer ${String(payment.payment_reference)} (${receiptNumber}) and activated access (${verifiedAmount} ${verifiedCurrency}, tx ${confirmedBankTxRef})`},
+        ${nowIso}
+      )
     `;
 
     await tx`
@@ -1569,10 +1681,15 @@ export async function verifyAndActivateBankTransfer(
       payment: updatedPayment,
       entitlement,
       isRenewal,
+      accountCreated,
+      setupCode,
     };
   });
 
-  // Queue transactional email confirmation outside transaction (Resend stays disabled unless explicitly enabled)
+  // Queue transactional email confirmation outside transaction (failures NEVER roll back or duplicate activation)
+  let emailStatus: "queued" | "skipped_replay" | "failed" = settled.replayed
+    ? "skipped_replay"
+    : "queued";
   if (!settled.replayed && settled.payment.customer_email) {
     const orderKind = String(settled.payment.order_kind) as BankTransferOrderKind;
     const payCurrency = String(settled.payment.currency || "NGN") as PaymentCurrency;
@@ -1583,61 +1700,87 @@ export async function verifyAndActivateBankTransfer(
       Number(settled.payment.verified_amount_kobo || settled.payment.expected_amount_kobo),
       payCurrency,
     );
-    if (orderKind === "digital_edition") {
-      const templateKey = settled.isRenewal ? "online_access_renewed" : "online_access_confirmed";
-      const rendered = renderEmailTemplate(
-        templateKey,
-        {
-          name: String(settled.payment.customer_name || "Reader"),
-          expiresAt: String(settled.entitlement?.expires_at || "").slice(0, 10),
-          receiptNumber: String(settled.payment.receipt_number || ""),
-          reference: String(settled.payment.payment_reference || ""),
-          amount: fmtAmount,
-          country: COUNTRY_NAME_MAP[payCountry],
-          paymentMethod: "Direct Bank Transfer",
-        },
-        config.appOrigin,
-      );
-      await enqueueEmail(sql, {
-        userId: settled.payment.user_id ? Number(settled.payment.user_id) : null,
-        recipientEmail: String(settled.payment.customer_email),
-        recipientName: String(settled.payment.customer_name || ""),
-        templateKey,
-        channelKind: "transactional",
-        subject: rendered.subject,
-        htmlBody: rendered.html,
-        textBody: rendered.text,
-        idempotencyKey: `btp-email:${params.paymentId}:${templateKey}`,
-      });
-    } else if (orderKind === "printed_order") {
-      const rendered = renderEmailTemplate(
-        "printed_payment_confirmed",
-        {
-          name: String(settled.payment.customer_name || "Reader"),
-          orderNumber: String(settled.payment.payment_reference || ""),
-          receiptNumber: String(settled.payment.receipt_number || ""),
-          totalAmount: fmtAmount,
-          amount: fmtAmount,
-          paymentMethod: "Direct Bank Transfer",
-        },
-        config.appOrigin,
-      );
-      await enqueueEmail(sql, {
-        userId: settled.payment.user_id ? Number(settled.payment.user_id) : null,
-        recipientEmail: String(settled.payment.customer_email),
-        recipientName: String(settled.payment.customer_name || ""),
-        templateKey: "printed_payment_confirmed",
-        channelKind: "transactional",
-        subject: rendered.subject,
-        htmlBody: rendered.html,
-        textBody: rendered.text,
-        idempotencyKey: `btp-email:${params.paymentId}:printed_payment_confirmed`,
+    const customerEmail = String(settled.payment.customer_email).trim().toLowerCase();
+    try {
+      if (orderKind === "digital_edition") {
+        const templateKey = settled.accountCreated
+          ? "online_access_account_setup"
+          : settled.isRenewal
+            ? "online_access_renewed"
+            : "online_access_confirmed";
+        const setupUrl = `${config.appOrigin.replace(/\/$/, "")}/forgot-password?email=${encodeURIComponent(customerEmail)}&setup=1`;
+        const rendered = renderEmailTemplate(
+          templateKey,
+          {
+            name: String(settled.payment.customer_name || "Reader"),
+            email: customerEmail,
+            expiresAt: String(settled.entitlement?.expires_at || "").slice(0, 10),
+            receiptNumber: String(settled.payment.receipt_number || ""),
+            reference: String(settled.payment.payment_reference || ""),
+            amount: fmtAmount,
+            country: COUNTRY_NAME_MAP[payCountry],
+            paymentMethod: "Direct Bank Transfer",
+            setupCode: settled.setupCode || "",
+            setupUrl,
+          },
+          config.appOrigin,
+        );
+        await enqueueEmail(sql, {
+          userId: settled.payment.user_id ? Number(settled.payment.user_id) : null,
+          createdByAdminId: params.admin.id,
+          recipientEmail: customerEmail,
+          recipientName: String(settled.payment.customer_name || ""),
+          templateKey,
+          channelKind: "transactional",
+          subject: rendered.subject,
+          htmlBody: rendered.html,
+          textBody: rendered.text,
+          idempotencyKey: `btp-email:${params.paymentId}:${templateKey}`,
+        });
+      } else if (orderKind === "printed_order") {
+        const rendered = renderEmailTemplate(
+          "printed_payment_confirmed",
+          {
+            name: String(settled.payment.customer_name || "Reader"),
+            orderNumber: String(settled.payment.payment_reference || ""),
+            receiptNumber: String(settled.payment.receipt_number || ""),
+            totalAmount: fmtAmount,
+            amount: fmtAmount,
+            paymentMethod: "Direct Bank Transfer",
+          },
+          config.appOrigin,
+        );
+        await enqueueEmail(sql, {
+          userId: settled.payment.user_id ? Number(settled.payment.user_id) : null,
+          createdByAdminId: params.admin.id,
+          recipientEmail: customerEmail,
+          recipientName: String(settled.payment.customer_name || ""),
+          templateKey: "printed_payment_confirmed",
+          channelKind: "transactional",
+          subject: rendered.subject,
+          htmlBody: rendered.html,
+          textBody: rendered.text,
+          idempotencyKey: `btp-email:${params.paymentId}:printed_payment_confirmed`,
+        });
+      }
+      emailStatus = "queued";
+    } catch (err) {
+      emailStatus = "failed";
+      logStructuredError({
+        service: "balanced-life-api",
+        requestId: `btp-verify-${params.paymentId}`,
+        route: `/api/v1/admin/bank-transfers/${params.paymentId}/verify`,
+        statusCode: 502,
+        error: err,
       });
     }
   }
 
   return {
     replayed: settled.replayed,
+    accountCreated: settled.accountCreated ?? false,
+    isRenewal: settled.isRenewal ?? false,
+    emailStatus,
     payment: formatBankTransferPayment(settled.payment),
     entitlement: settled.entitlement,
   };
@@ -1713,6 +1856,27 @@ export async function reviewBankTransferAction(
           updated_at = ${nowIso}
       WHERE id = ${params.paymentId}
       RETURNING *
+    `;
+
+    if (params.action === "reject" && payment.digital_purchase_id) {
+      await tx`
+        UPDATE public.digital_purchases
+        SET status = 'failed',
+            admin_notes = COALESCE(${params.adminNotes ?? null}, admin_notes),
+            updated_at = ${nowIso}
+        WHERE id = ${Number(payment.digital_purchase_id)}
+      `;
+    }
+
+    await tx`
+      INSERT INTO public.admin_audit_logs (
+        admin_id, actor_name, actor_email, actor_role, entity_type, entity_id, action, created_at
+      ) VALUES (
+        ${params.admin.id}, ${params.admin.name}, ${params.admin.email}, ${params.admin.role},
+        'bank_transfer_payment', ${String(params.paymentId)},
+        ${`Payment ${String(payment.payment_reference)} ${params.action}: ${params.message || nextStatus}`},
+        ${nowIso}
+      )
     `;
 
     if (params.action === "refund") {
@@ -2861,5 +3025,424 @@ export async function manualVerifyAndActivateOnlineAccess(
     emailStatus,
     emailTemplate: resolvedEmailTemplate,
     emailError: emailError || undefined,
+  };
+}
+
+export function buildGuestPaymentWhatsAppMessage(params: {
+  email: string;
+  paymentReference: string;
+  countryName: string;
+  currency: PaymentCurrency;
+  formattedAmount: string;
+}): string {
+  return [
+    "Hello, I have made a bank transfer for The Balanced Life Devotional (2027 Online Access).",
+    `Email: ${params.email}`,
+    `Payment Reference: ${params.paymentReference}`,
+    `Country: ${params.countryName}`,
+    `Currency: ${params.currency}`,
+    `Expected Amount: ${params.formattedAmount}`,
+    "",
+    "I am attaching my payment receipt below for verification and activation.",
+  ].join("\n");
+}
+
+export function mapCustomerPaymentStatus(rawStatus: string): {
+  displayStatus:
+    | "awaiting_verification"
+    | "clarification_requested"
+    | "verified"
+    | "rejected"
+    | "refunded"
+    | "cancelled";
+  statusLabel: string;
+} {
+  if (rawStatus === "verified" || rawStatus === "access_activated") {
+    return { displayStatus: "verified", statusLabel: "Payment Verified" };
+  }
+  if (rawStatus === "clarification_requested") {
+    return {
+      displayStatus: "clarification_requested",
+      statusLabel: "Clarification Requested",
+    };
+  }
+  if (rawStatus === "rejected") {
+    return { displayStatus: "rejected", statusLabel: "Payment Rejected" };
+  }
+  if (rawStatus === "refunded") {
+    return { displayStatus: "refunded", statusLabel: "Payment Refunded" };
+  }
+  if (rawStatus === "cancelled") {
+    return { displayStatus: "cancelled", statusLabel: "Cancelled" };
+  }
+  return {
+    displayStatus: "awaiting_verification",
+    statusLabel: "Awaiting Verification",
+  };
+}
+
+/**
+ * Phase 1: Persistent guest Online Access payment request.
+ * - Requires NO registration or login.
+ * - Saves a persistent bank_transfer_payments row (status = 'submitted', channel = 'online_access_guest')
+ *   with a unique reference BEFORE the customer opens WhatsApp.
+ * - Prevents duplicates via idempotencyKey and open-request deduplication within 30 minutes.
+ * - Issues a scoped statusToken for secure status polling without exposing any other customer's records.
+ * - Creates an admin in-app notification for new pending payments.
+ */
+export async function createGuestOnlineAccessPaymentRequest(
+  sql: SqlClient,
+  _config: EdgeEnvConfig,
+  params: {
+    email: string;
+    country: PaymentCountry;
+    customerName?: string;
+    idempotencyKey?: string;
+    ip?: string;
+  },
+) {
+  const email = params.email.trim().toLowerCase();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    throw new HttpError(400, "Please enter a valid email address.");
+  }
+  const country = params.country;
+  const currency = COUNTRY_CURRENCY_MAP[country];
+  const nowIso = new Date().toISOString();
+  const dateCompact = nowIso.slice(0, 10).replace(/-/g, "");
+  const ipHash = tokenHash(`guest-pay-ip:${params.ip || "unknown"}`);
+  const emailActorHash = tokenHash(`guest-pay-email:${email}`);
+  const oneHourAgo = new Date(Date.now() - 3600_000).toISOString();
+
+  // Abuse rate limits (per IP & per email)
+  const [ipRateRow] = await sql`
+    SELECT COUNT(*)::int AS cnt FROM public.bank_transfer_rate_events
+    WHERE event_type = 'guest_payment_request' AND ip_hash = ${ipHash} AND created_at > ${oneHourAgo}
+  `;
+  if (Number(ipRateRow?.cnt || 0) >= 15) {
+    throw new HttpError(429, "Too many payment requests from this network. Please wait a few minutes and try again.");
+  }
+  const [emailRateRow] = await sql`
+    SELECT COUNT(*)::int AS cnt FROM public.bank_transfer_rate_events
+    WHERE event_type = 'guest_payment_request' AND actor_hash = ${emailActorHash} AND created_at > ${oneHourAgo}
+  `;
+  if (Number(emailRateRow?.cnt || 0) >= 8) {
+    throw new HttpError(429, "Too many payment requests for this email address. Please check your existing payment status or wait a few minutes.");
+  }
+
+  const settings = await getAppSettings(sql);
+  if (!settings.bankTransferEnabled) {
+    throw new HttpError(400, "Online Access bank transfer payments are currently paused.");
+  }
+
+  const priceMinor = getDigitalPriceForCurrency(settings, currency);
+  if (!priceMinor || priceMinor <= 0) {
+    throw new HttpError(400, `${COUNTRY_NAME_MAP[country]} (${currency}) pricing is currently unavailable.`);
+  }
+
+  const accounts = await sql`
+    SELECT * FROM public.bank_accounts
+    WHERE enabled = true AND country = ${country} AND currency = ${currency}
+    ORDER BY is_default DESC, id ASC
+  `;
+  const matchingAccount = accounts.find((acc) => {
+    const formatted = formatBankAccount(acc);
+    return isBankAccountCompleteForCustomer(formatted, priceMinor);
+  });
+  if (!matchingAccount) {
+    throw new HttpError(
+      400,
+      `${COUNTRY_NAME_MAP[country]} (${currency}) bank transfer account is currently unavailable.`,
+    );
+  }
+
+  const formattedAccount = formatBankAccount(matchingAccount);
+  const formattedAmount = formatCurrencyAmount(priceMinor, currency);
+  const whatsappDigits = normalizeWhatsappDigits(
+    settings.whatsappSupportNumber || "+2349055002143",
+  );
+  const whatsappDisplay = settings.whatsappSupportDisplay || "0905 500 2143";
+  const cleanIdempotencyKey = (params.idempotencyKey || "").trim();
+  const idempotencyKeyHash = cleanIdempotencyKey
+    ? tokenHash(`guest-oa-req:${email}:${country}:${cleanIdempotencyKey}`)
+    : "";
+  const thirtyMinAgo = new Date(Date.now() - 30 * 60_000).toISOString();
+
+  const result = await sql.begin(async (tx) => {
+    await tx`SELECT pg_advisory_xact_lock(hashtext(${`btp-guest-req:${email}:${country}`}))`;
+
+    // 1. Exact idempotency key replay (double-clicks / network retries)
+    if (idempotencyKeyHash) {
+      const existingByKey = await tx`
+        SELECT * FROM public.bank_transfer_payments
+        WHERE idempotency_key_hash = ${idempotencyKeyHash}
+        LIMIT 1
+      `;
+      if (existingByKey.length > 0) {
+        const row = existingByKey[0];
+        const freshToken = newToken(24);
+        await tx`
+          UPDATE public.bank_transfer_payments
+          SET status_token_hash = ${tokenHash(freshToken)}, updated_at = ${nowIso}
+          WHERE id = ${Number(row.id)}
+        `;
+        return { reused: true, payment: row, statusToken: freshToken };
+      }
+    }
+
+    // 2. Open recent request deduplication for same email + country + bank account + amount (30-min window)
+    const existingOpen = await tx`
+      SELECT * FROM public.bank_transfer_payments
+      WHERE order_kind = 'digital_edition'
+        AND payment_channel = 'online_access_guest'
+        AND lower(customer_email) = ${email}
+        AND payment_country = ${country}
+        AND bank_account_id = ${Number(matchingAccount.id)}
+        AND expected_amount_kobo = ${priceMinor}
+        AND status IN ('submitted', 'under_verification', 'clarification_requested')
+        AND created_at > ${thirtyMinAgo}
+      ORDER BY id DESC
+      LIMIT 1
+    `;
+    if (existingOpen.length > 0) {
+      const row = existingOpen[0];
+      let statusToken = "";
+      if (!String(row.status_token_hash || "").trim()) {
+        statusToken = newToken(24);
+        await tx`
+          UPDATE public.bank_transfer_payments
+          SET status_token_hash = ${tokenHash(statusToken)}, updated_at = ${nowIso}
+          WHERE id = ${Number(row.id)}
+        `;
+      }
+      return { reused: true, payment: row, statusToken };
+    }
+
+    // 3. Create new persistent payment request
+    const paymentReference = `BLT-DIG-${dateCompact}-${newToken(3).toUpperCase()}`;
+    const statusToken = newToken(24);
+    const fallbackName =
+      (params.customerName || "").trim() ||
+      email
+        .split("@")[0]
+        .replace(/[._-]+/g, " ")
+        .replace(/\b\w/g, (ch) => ch.toUpperCase())
+        .slice(0, 80) ||
+      "Reader";
+
+    const [created] = await tx`
+      INSERT INTO public.bank_transfer_payments (
+        payment_reference, order_kind, payment_country, payment_channel,
+        user_id, digital_purchase_id, printed_order_id, bulk_order_id,
+        bank_account_id, customer_name, customer_email,
+        expected_amount_kobo, currency, submitted_amount_kobo, status,
+        submitted_at, submission_count,
+        status_token_hash, idempotency_key_hash,
+        created_at, updated_at
+      ) VALUES (
+        ${paymentReference}, 'digital_edition', ${country}, 'online_access_guest',
+        NULL, NULL, NULL, NULL,
+        ${Number(matchingAccount.id)}, ${fallbackName}, ${email},
+        ${priceMinor}, ${currency}, ${priceMinor}, 'submitted',
+        ${nowIso}, 1,
+        ${tokenHash(statusToken)}, ${idempotencyKeyHash},
+        ${nowIso}, ${nowIso}
+      )
+      RETURNING *
+    `;
+
+    await tx`
+      INSERT INTO public.bank_transfer_rate_events (event_type, actor_hash, ip_hash, created_at)
+      VALUES ('guest_payment_request', ${emailActorHash}, ${ipHash}, ${nowIso})
+    `;
+
+    await tx`
+      INSERT INTO public.bank_transfer_audit_events (
+        payment_id, actor_type, actor_id, actor_label,
+        event_type, from_status, to_status, detail, created_at
+      ) VALUES (
+        ${Number(created.id)}, 'reader', NULL, ${email},
+        'guest_payment_requested', '', 'submitted',
+        ${`Guest Online Access payment request created (${country}/${currency}, expected ${formattedAmount}, ref ${paymentReference})`},
+        ${nowIso}
+      )
+    `;
+
+    await tx`
+      INSERT INTO public.admin_notifications (
+        admin_id, required_permission, category, title, body, action_url, entity_type, entity_id, created_at
+      ) VALUES (
+        NULL, 'payments.read', 'payment_request',
+        'New payment awaiting verification',
+        ${`Online Access (${COUNTRY_NAME_MAP[country]} · ${formattedAmount}) request ${paymentReference} is awaiting bank verification.`},
+        '/payments', 'bank_transfer_payment', ${String(created.id)}, ${nowIso}
+      )
+    `;
+
+    return { reused: false, payment: created, statusToken };
+  });
+
+  const paymentRef = String(result.payment.payment_reference);
+  const statusInfo = mapCustomerPaymentStatus(String(result.payment.status || "submitted"));
+  const whatsappMessage = buildGuestPaymentWhatsAppMessage({
+    email,
+    paymentReference: paymentRef,
+    countryName: COUNTRY_NAME_MAP[country],
+    currency,
+    formattedAmount,
+  });
+  const whatsappUrl = `https://wa.me/${whatsappDigits}?text=${encodeURIComponent(whatsappMessage)}`;
+
+  return {
+    reused: result.reused,
+    paymentId: Number(result.payment.id),
+    paymentReference: paymentRef,
+    status: statusInfo.displayStatus,
+    statusLabel: statusInfo.statusLabel,
+    rawStatus: String(result.payment.status || "submitted"),
+    statusToken: result.statusToken,
+    email,
+    country,
+    countryName: COUNTRY_NAME_MAP[country],
+    currency,
+    expectedAmountMinor: priceMinor,
+    formattedAmount,
+    bankAccount: {
+      bankName: formattedAccount.bankName,
+      accountName: formattedAccount.accountName,
+      accountNumber: formattedAccount.accountNumber,
+      accountType: formattedAccount.accountType || formattedAccount.accountRailLabel,
+    },
+    createdAt: String(result.payment.created_at || nowIso),
+    verifiedAt: result.payment.verified_at ? String(result.payment.verified_at) : null,
+    receiptNumber: result.payment.receipt_number ? String(result.payment.receipt_number) : null,
+    clarificationMessage: String(result.payment.clarification_message || ""),
+    rejectionReason: String(result.payment.rejection_reason || ""),
+    whatsappMessage,
+    whatsappUrl,
+    whatsappDisplay,
+  };
+}
+
+/**
+ * Phase 1: Secure customer payment verification status lookup.
+ * Requires EITHER (paymentReference + valid statusToken) OR (paymentReference + exact customer email).
+ * Never exposes other customers' records, bank tx refs, or internal admin notes.
+ */
+export async function lookupGuestOnlineAccessPaymentStatus(
+  sql: SqlClient,
+  params: {
+    paymentReference: string;
+    email?: string;
+    statusToken?: string;
+    ip?: string;
+  },
+) {
+  const refClean = params.paymentReference.trim().toUpperCase();
+  const emailClean = (params.email || "").trim().toLowerCase();
+  const tokenClean = (params.statusToken || "").trim();
+
+  if (refClean.length < 6) {
+    throw new HttpError(400, "A valid payment reference is required.");
+  }
+  if (!tokenClean && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailClean)) {
+    throw new HttpError(400, "Enter the email address used for this payment.");
+  }
+
+  const ipHash = tokenHash(`guest-status-ip:${params.ip || "unknown"}`);
+  const oneHourAgo = new Date(Date.now() - 3600_000).toISOString();
+  const [rateRow] = await sql`
+    SELECT COUNT(*)::int AS cnt FROM public.bank_transfer_rate_events
+    WHERE event_type = 'guest_status_lookup' AND ip_hash = ${ipHash} AND created_at > ${oneHourAgo}
+  `;
+  if (Number(rateRow?.cnt || 0) >= 60) {
+    throw new HttpError(429, "Too many status lookup attempts. Please wait a few minutes.");
+  }
+
+  const rows = await sql`
+    SELECT p.*, ba.bank_name, ba.account_name, ba.account_number, ba.account_type, ba.account_rail,
+           ba.country AS ba_country, ba.currency AS ba_currency
+    FROM public.bank_transfer_payments p
+    INNER JOIN public.bank_accounts ba ON ba.id = p.bank_account_id
+    WHERE upper(p.payment_reference) = ${refClean}
+      AND p.order_kind = 'digital_edition'
+    LIMIT 1
+  `;
+
+  if (rows.length === 0) {
+    await sql`
+      INSERT INTO public.bank_transfer_rate_events (event_type, actor_hash, ip_hash, created_at)
+      VALUES ('guest_status_lookup', ${tokenHash(refClean)}, ${ipHash}, ${new Date().toISOString()})
+    `;
+    throw new HttpError(404, "No matching payment request was found for those details.");
+  }
+
+  const row = rows[0];
+  const rowEmail = String(row.customer_email || "").trim().toLowerCase();
+  const tokenMatches = Boolean(
+    tokenClean &&
+      row.status_token_hash &&
+      String(row.status_token_hash) === tokenHash(tokenClean),
+  );
+  const emailMatches = Boolean(emailClean && rowEmail && emailClean === rowEmail);
+
+  if (!tokenMatches && !emailMatches) {
+    await sql`
+      INSERT INTO public.bank_transfer_rate_events (event_type, actor_hash, ip_hash, created_at)
+      VALUES ('guest_status_lookup', ${tokenHash(refClean)}, ${ipHash}, ${new Date().toISOString()})
+    `;
+    throw new HttpError(404, "No matching payment request was found for those details.");
+  }
+
+  const settings = await getAppSettings(sql);
+  const currency = String(row.currency || "NGN") as PaymentCurrency;
+  const country = String(
+    row.payment_country || CURRENCY_COUNTRY_MAP[currency] || "NG",
+  ) as PaymentCountry;
+  const expectedAmountMinor = Number(row.expected_amount_kobo || 0);
+  const formattedAmount = formatCurrencyAmount(expectedAmountMinor, currency);
+  const statusInfo = mapCustomerPaymentStatus(String(row.status || "submitted"));
+  const whatsappDigits = normalizeWhatsappDigits(
+    settings.whatsappSupportNumber || "+2349055002143",
+  );
+  const whatsappDisplay = settings.whatsappSupportDisplay || "0905 500 2143";
+  const whatsappMessage = buildGuestPaymentWhatsAppMessage({
+    email: rowEmail,
+    paymentReference: String(row.payment_reference),
+    countryName: COUNTRY_NAME_MAP[country],
+    currency,
+    formattedAmount,
+  });
+
+  return {
+    paymentReference: String(row.payment_reference),
+    status: statusInfo.displayStatus,
+    statusLabel: statusInfo.statusLabel,
+    rawStatus: String(row.status || "submitted"),
+    email: rowEmail,
+    country,
+    countryName: COUNTRY_NAME_MAP[country],
+    currency,
+    expectedAmountMinor,
+    formattedAmount,
+    bankAccount: {
+      bankName: String(row.bank_name || ""),
+      accountName: String(row.account_name || ""),
+      accountNumber: String(row.account_number || ""),
+      accountType: String(row.account_type || ""),
+    },
+    createdAt: String(row.created_at || ""),
+    verifiedAt: row.verified_at ? String(row.verified_at) : null,
+    receiptNumber: row.receipt_number ? String(row.receipt_number) : null,
+    clarificationMessage:
+      statusInfo.displayStatus === "clarification_requested"
+        ? String(row.clarification_message || "")
+        : "",
+    rejectionReason:
+      statusInfo.displayStatus === "rejected"
+        ? String(row.rejection_reason || "")
+        : "",
+    whatsappMessage,
+    whatsappUrl: `https://wa.me/${whatsappDigits}?text=${encodeURIComponent(whatsappMessage)}`,
+    whatsappDisplay,
   };
 }

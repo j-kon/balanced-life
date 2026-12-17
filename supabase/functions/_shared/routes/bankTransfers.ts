@@ -5,6 +5,7 @@ import {
   logAdminAudit,
   requireAdminPermission,
   requireOwner,
+  requireRecentPasswordConfirmation,
   requireUser,
 } from "../auth.ts";
 import { tokenHash } from "../crypto.ts";
@@ -15,6 +16,7 @@ import {
   cancelIncompleteBankTransfer,
   COUNTRY_CURRENCY_MAP,
   COUNTRY_NAME_MAP,
+  createGuestOnlineAccessPaymentRequest,
   formatBankAccount,
   formatBankTransferPayment,
   getDigitalPriceForCurrency,
@@ -22,6 +24,7 @@ import {
   initiateBankTransfer,
   isBankAccountCompleteForCustomer,
   issueBulkOrderAccessToken,
+  lookupGuestOnlineAccessPaymentStatus,
   manualVerifyAndActivateOnlineAccess,
   normalizeWhatsappDigits,
   pruneExpiredBankTransferReceipts,
@@ -34,6 +37,7 @@ import {
   type PaymentCountry,
   type PaymentCurrency,
 } from "../bankTransfers.ts";
+import { dispatchAdminPaymentRequestPush } from "../notifications.ts";
 
 function validateRailForCountry(country: PaymentCountry, rail: BankAccountRail) {
   if (country === "NG" && rail !== "ng_local") {
@@ -48,6 +52,63 @@ function validateRailForCountry(country: PaymentCountry, rail: BankAccountRail) 
 }
 
 export function registerBankTransferRoutes(router: EdgeRouter, sql: SqlClient) {
+  // --- Phase 1: Guest Online Access Payment Requests & Secure Status Lookup ---
+
+  router.post("/api/v1/online-access/payment-requests", async (ctx) => {
+    const data = z
+      .object({
+        email: z.email().max(254),
+        country: z.enum(["NG", "US", "GB"]).default("NG"),
+        customerName: z.string().trim().max(120).optional(),
+        idempotencyKey: z.string().trim().max(160).optional(),
+      })
+      .parse(ctx.body);
+
+    const created = await createGuestOnlineAccessPaymentRequest(sql, ctx.config, {
+      email: data.email,
+      country: data.country,
+      customerName: data.customerName,
+      idempotencyKey: data.idempotencyKey,
+      ip: ctx.ip,
+    });
+
+    if (!created.reused) {
+      // Fire-and-forget PII-free admin push notification (never fails or slows customer submission)
+      dispatchAdminPaymentRequestPush(sql, ctx.config).catch(() => {});
+    }
+
+    return created;
+  });
+
+  router.get("/api/v1/online-access/payment-requests/status", async (ctx) => {
+    const reference = (ctx.query.get("reference") || "").trim();
+    const token = (ctx.query.get("token") || "").trim();
+    const email = (ctx.query.get("email") || "").trim();
+    return await lookupGuestOnlineAccessPaymentStatus(sql, {
+      paymentReference: reference,
+      statusToken: token || undefined,
+      email: email || undefined,
+      ip: ctx.ip,
+    });
+  });
+
+  router.post("/api/v1/online-access/payment-requests/status", async (ctx) => {
+    const data = z
+      .object({
+        paymentReference: z.string().trim().min(6).max(80),
+        email: z.email().max(254).optional(),
+        statusToken: z.string().trim().max(200).optional(),
+      })
+      .parse(ctx.body);
+
+    return await lookupGuestOnlineAccessPaymentStatus(sql, {
+      paymentReference: data.paymentReference,
+      email: data.email,
+      statusToken: data.statusToken,
+      ip: ctx.ip,
+    });
+  });
+
   // --- Public / Customer Bank Transfer Configuration & Checkout ---
 
   router.get("/api/v1/bank-transfers/config", async (ctx) => {
@@ -338,7 +399,7 @@ export function registerBankTransferRoutes(router: EdgeRouter, sql: SqlClient) {
     `;
     if (!payment) throw new HttpError(404, "Payment record not found.");
 
-    const isAdmin = Boolean(ctx.admin && ctx.admin.mfaVerified);
+    const isAdmin = Boolean(ctx.admin && (!ctx.admin.mfaEnabled || ctx.admin.mfaVerified));
     const isOwner = Boolean(ctx.user && payment.user_id && Number(payment.user_id) === ctx.user.id);
     let validOrderToken = false;
     if (!isAdmin && !isOwner && token) {
@@ -500,8 +561,10 @@ export function registerBankTransferRoutes(router: EdgeRouter, sql: SqlClient) {
         enabled: z.boolean().default(false),
         isDefault: z.boolean().default(false),
         instructions: z.string().trim().max(1000).default(""),
+        currentPassword: z.string().max(128).optional(),
       })
       .parse(ctx.body || {});
+    await requireRecentPasswordConfirmation(sql, ctx, data.currentPassword);
 
     const country = data.country as PaymentCountry;
     const currency = COUNTRY_CURRENCY_MAP[country];
@@ -622,8 +685,10 @@ export function registerBankTransferRoutes(router: EdgeRouter, sql: SqlClient) {
         enabled: z.boolean().optional(),
         isDefault: z.boolean().optional(),
         instructions: z.string().trim().max(1000).optional(),
+        currentPassword: z.string().max(128).optional(),
       })
       .parse(ctx.body || {});
+    await requireRecentPasswordConfirmation(sql, ctx, data.currentPassword);
     const nowIso = new Date().toISOString();
 
     const updated = await sql.begin(async (tx) => {
@@ -749,8 +814,10 @@ export function registerBankTransferRoutes(router: EdgeRouter, sql: SqlClient) {
         enabled: z.boolean().default(false),
         isDefault: z.boolean().default(true),
         instructions: z.string().trim().max(1000).optional(),
+        currentPassword: z.string().max(128).optional(),
       })
       .parse(ctx.body || {});
+    await requireRecentPasswordConfirmation(sql, ctx, data.currentPassword);
     const nowIso = new Date().toISOString();
 
     const result = await sql.begin(async (tx) => {

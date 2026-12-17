@@ -285,7 +285,7 @@ export const requireAdminSessionPendingOk = (
 
 export const requireAdmin = (req: FastifyRequest): PublicAdmin => {
   const admin = requireAdminSessionPendingOk(req);
-  if (!admin.mfaEnabled || !admin.mfaVerified) {
+  if (admin.mfaEnabled && !admin.mfaVerified) {
     throw new HttpError(
       403,
       "Multi-factor authentication verification is required.",
@@ -293,6 +293,65 @@ export const requireAdmin = (req: FastifyRequest): PublicAdmin => {
   }
   return admin;
 };
+
+export async function requireRecentPasswordConfirmation(
+  store: Store,
+  req: FastifyRequest,
+  currentPassword?: string,
+  options: { requireExplicitPassword?: boolean; maxAgeMinutes?: number } = {},
+): Promise<void> {
+  const admin = requireAdmin(req);
+  const maxAgeMinutes = options.maxAgeMinutes ?? 15;
+  const nowIso = new Date().toISOString();
+
+  if (currentPassword && currentPassword.length > 0) {
+    const row = store.db
+      .select({ passwordHash: s.adminUsers.passwordHash })
+      .from(s.adminUsers)
+      .where(eq(s.adminUsers.id, admin.id))
+      .get();
+    if (!row || !(await verifyPassword(currentPassword, row.passwordHash))) {
+      throw new HttpError(401, "Current password is incorrect.");
+    }
+    if (req.adminSessionTokenHash) {
+      store.db
+        .update(s.adminSessions)
+        .set({ lastPasswordConfirmedAt: nowIso })
+        .where(eq(s.adminSessions.tokenHash, req.adminSessionTokenHash))
+        .run();
+    }
+    return;
+  }
+
+  if (options.requireExplicitPassword) {
+    throw new HttpError(400, "Please confirm your current password to continue.");
+  }
+
+  if (req.adminSessionTokenHash) {
+    const sess = store.db
+      .select({
+        lastPasswordConfirmedAt: s.adminSessions.lastPasswordConfirmedAt,
+        createdAt: s.adminSessions.createdAt,
+      })
+      .from(s.adminSessions)
+      .where(eq(s.adminSessions.tokenHash, req.adminSessionTokenHash))
+      .get();
+    const confirmedMs = Date.parse(
+      sess?.lastPasswordConfirmedAt || sess?.createdAt || "",
+    );
+    if (
+      Number.isFinite(confirmedMs) &&
+      Date.now() - confirmedMs <= maxAgeMinutes * 60_000
+    ) {
+      return;
+    }
+  }
+
+  throw new HttpError(
+    403,
+    "Recent password confirmation is required for this sensitive action. Please confirm your password.",
+  );
+}
 
 export const adminHasPermission = (
   admin: PublicAdmin,
@@ -455,6 +514,7 @@ export async function establishAdminSession(
       ipAddress: req.ip || "",
       userAgent,
       lastActivityAt: now,
+      lastPasswordConfirmedAt: now,
       expiresAt: new Date(Date.now() + maxSeconds * 1000).toISOString(),
       createdAt: now,
     })

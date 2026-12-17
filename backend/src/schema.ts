@@ -62,6 +62,7 @@ export const adminSessions = sqliteTable("admin_sessions", {
   ipAddress: text("ip_address").notNull().default(""),
   userAgent: text("user_agent").notNull().default(""),
   lastActivityAt: text("last_activity_at").notNull(),
+  lastPasswordConfirmedAt: text("last_password_confirmed_at"),
   expiresAt: text("expires_at").notNull(),
   createdAt: text("created_at").notNull(),
 });
@@ -207,6 +208,7 @@ export const digitalPurchases = sqliteTable("digital_purchases", {
     .default("The Balanced Life Devotional — 2027 Digital Edition"),
   amountKobo: integer("amount_kobo").notNull(),
   currency: text("currency").notNull().default("NGN"),
+  paymentCountry: text("payment_country").notNull().default("NG"),
   paymentMethod: text("payment_method").notNull(),
   reference: text("reference").notNull().unique(),
   authorizationUrl: text("authorization_url"),
@@ -772,5 +774,287 @@ export const emailDeliveryEvents = sqliteTable("email_delivery_events", {
   providerName: text("provider_name").notNull().default(""),
   providerEventId: text("provider_event_id").notNull().default(""),
   detail: text("detail").notNull().default(""),
+  createdAt: text("created_at").notNull(),
+});
+
+export const bankAccounts = sqliteTable("bank_accounts", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  bankName: text("bank_name").notNull(),
+  accountName: text("account_name").notNull(),
+  accountNumber: text("account_number").notNull(),
+  currency: text("currency").notNull().default("NGN"),
+  country: text("country").notNull().default("NG"),
+  accountRail: text("account_rail").notNull().default(""),
+  routingNumber: text("routing_number").notNull().default(""),
+  sortCode: text("sort_code").notNull().default(""),
+  accountType: text("account_type").notNull().default(""),
+  iban: text("iban").notNull().default(""),
+  swiftBic: text("swift_bic").notNull().default(""),
+  version: integer("version").notNull().default(1),
+  replacesBankAccountId: integer("replaces_bank_account_id"),
+  isDefault: integer("is_default", { mode: "boolean" }).notNull().default(false),
+  enabled: integer("enabled", { mode: "boolean" }).notNull().default(false),
+  instructions: text("instructions").notNull().default(""),
+  updatedByAdminId: integer("updated_by_admin_id").references(
+    () => adminUsers.id,
+    { onDelete: "set null" },
+  ),
+  createdAt: text("created_at").notNull(),
+  updatedAt: text("updated_at").notNull(),
+});
+
+export const bankTransferPayments = sqliteTable("bank_transfer_payments", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  paymentReference: text("payment_reference").notNull().unique(),
+  orderKind: text("order_kind").notNull().default("digital_edition"),
+  paymentCountry: text("payment_country").notNull().default("NG"),
+  paymentChannel: text("payment_channel").notNull().default("checkout"),
+  userId: integer("user_id").references(() => users.id, {
+    onDelete: "set null",
+  }),
+  digitalPurchaseId: integer("digital_purchase_id").references(
+    () => digitalPurchases.id,
+    { onDelete: "set null" },
+  ),
+  printedOrderId: integer("printed_order_id").references(
+    () => printedOrders.id,
+    { onDelete: "set null" },
+  ),
+  bulkOrderId: integer("bulk_order_id").references(() => bulkOrders.id, {
+    onDelete: "set null",
+  }),
+  bankAccountId: integer("bank_account_id")
+    .notNull()
+    .references(() => bankAccounts.id),
+  customerName: text("customer_name").notNull().default(""),
+  customerEmail: text("customer_email").notNull().default(""),
+  expectedAmountKobo: integer("expected_amount_kobo").notNull(),
+  currency: text("currency").notNull().default("NGN"),
+  submittedAmountKobo: integer("submitted_amount_kobo"),
+  verifiedAmountKobo: integer("verified_amount_kobo"),
+  status: text("status").notNull().default("awaiting_transfer"),
+  senderName: text("sender_name").notNull().default(""),
+  senderBank: text("sender_bank").notNull().default(""),
+  transactionReference: text("transaction_reference").notNull().default(""),
+  normalizedTxRef: text("normalized_tx_ref").notNull().default(""),
+  confirmedBankTxRef: text("confirmed_bank_tx_ref").notNull().default(""),
+  normalizedConfirmedBankTxRef: text("normalized_confirmed_bank_tx_ref")
+    .notNull()
+    .default(""),
+  transferDate: text("transfer_date").notNull().default(""),
+  customerNote: text("customer_note").notNull().default(""),
+  submittedAt: text("submitted_at"),
+  submissionCount: integer("submission_count").notNull().default(0),
+  hasReceipt: integer("has_receipt", { mode: "boolean" })
+    .notNull()
+    .default(false),
+  receiptFileName: text("receipt_file_name").notNull().default(""),
+  receiptMimeType: text("receipt_mime_type").notNull().default(""),
+  receiptSizeBytes: integer("receipt_size_bytes").notNull().default(0),
+  receiptSha256: text("receipt_sha256").notNull().default(""),
+  receiptUploadedAt: text("receipt_uploaded_at"),
+  receiptPrunedAt: text("receipt_pruned_at"),
+  fundsReceivedConfirmed: integer("funds_received_confirmed", {
+    mode: "boolean",
+  })
+    .notNull()
+    .default(false),
+  verifiedByAdminId: integer("verified_by_admin_id").references(
+    () => adminUsers.id,
+    { onDelete: "set null" },
+  ),
+  verifiedAt: text("verified_at"),
+  activatedAt: text("activated_at"),
+  receiptNumber: text("receipt_number").unique(),
+  overpaymentHandlingNote: text("overpayment_handling_note")
+    .notNull()
+    .default(""),
+  adminNotes: text("admin_notes").notNull().default(""),
+  clarificationMessage: text("clarification_message").notNull().default(""),
+  rejectionReason: text("rejection_reason").notNull().default(""),
+  refundedAt: text("refunded_at"),
+  refundReason: text("refund_reason").notNull().default(""),
+  refundTransferConfirmed: integer("refund_transfer_confirmed", {
+    mode: "boolean",
+  })
+    .notNull()
+    .default(false),
+  refundReference: text("refund_reference").notNull().default(""),
+  statusTokenHash: text("status_token_hash").notNull().default(""),
+  idempotencyKeyHash: text("idempotency_key_hash").notNull().default(""),
+  createdAt: text("created_at").notNull(),
+  updatedAt: text("updated_at").notNull(),
+});
+
+export const bankTransferReceipts = sqliteTable("bank_transfer_receipts", {
+  paymentId: integer("payment_id")
+    .primaryKey()
+    .references(() => bankTransferPayments.id, { onDelete: "cascade" }),
+  fileName: text("file_name").notNull(),
+  mimeType: text("mime_type").notNull(),
+  sizeBytes: integer("size_bytes").notNull(),
+  sha256: text("sha256").notNull(),
+  contentBase64: text("content_base64").notNull(),
+  uploadedAt: text("uploaded_at").notNull(),
+});
+
+export const bankTransferAuditEvents = sqliteTable(
+  "bank_transfer_audit_events",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    paymentId: integer("payment_id")
+      .notNull()
+      .references(() => bankTransferPayments.id, { onDelete: "cascade" }),
+    actorType: text("actor_type").notNull().default("system"),
+    actorId: integer("actor_id"),
+    actorLabel: text("actor_label").notNull().default(""),
+    eventType: text("event_type").notNull(),
+    fromStatus: text("from_status").notNull().default(""),
+    toStatus: text("to_status").notNull().default(""),
+    detail: text("detail").notNull().default(""),
+    createdAt: text("created_at").notNull(),
+  },
+);
+
+export const bankAccountAuditLogs = sqliteTable("bank_account_audit_logs", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  bankAccountId: integer("bank_account_id")
+    .notNull()
+    .references(() => bankAccounts.id, { onDelete: "cascade" }),
+  adminId: integer("admin_id").references(() => adminUsers.id, {
+    onDelete: "set null",
+  }),
+  actorEmail: text("actor_email").notNull().default(""),
+  action: text("action").notNull(),
+  previousState: text("previous_state").notNull().default("{}"),
+  nextState: text("next_state").notNull().default("{}"),
+  createdAt: text("created_at").notNull(),
+});
+
+export const bankTransactionAllocations = sqliteTable(
+  "bank_transaction_allocations",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    bankAccountId: integer("bank_account_id")
+      .notNull()
+      .references(() => bankAccounts.id),
+    normalizedBankTxRef: text("normalized_bank_tx_ref").notNull(),
+    rawBankTxRef: text("raw_bank_tx_ref").notNull(),
+    paymentId: integer("payment_id")
+      .notNull()
+      .unique()
+      .references(() => bankTransferPayments.id),
+    verifiedAmountKobo: integer("verified_amount_kobo").notNull(),
+    currency: text("currency").notNull().default("NGN"),
+    status: text("status").notNull().default("allocated"),
+    allocatedByAdminId: integer("allocated_by_admin_id").references(
+      () => adminUsers.id,
+      { onDelete: "set null" },
+    ),
+    allocatedAt: text("allocated_at").notNull(),
+    updatedAt: text("updated_at").notNull(),
+  },
+);
+
+export const digitalEntitlementPeriods = sqliteTable(
+  "digital_entitlement_periods",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    userId: integer("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    entitlementId: integer("entitlement_id")
+      .notNull()
+      .references(() => digitalEntitlements.id, { onDelete: "cascade" }),
+    purchaseId: integer("purchase_id").references(() => digitalPurchases.id, {
+      onDelete: "set null",
+    }),
+    bankTransferPaymentId: integer("bank_transfer_payment_id")
+      .unique()
+      .references(() => bankTransferPayments.id, { onDelete: "set null" }),
+    editionYear: integer("edition_year").notNull().default(2027),
+    periodStartsAt: text("period_starts_at").notNull(),
+    periodEndsAt: text("period_ends_at").notNull(),
+    durationMonths: integer("duration_months").notNull().default(12),
+    status: text("status").notNull().default("active"),
+    createdAt: text("created_at").notNull(),
+    revokedAt: text("revoked_at"),
+    revokeReason: text("revoke_reason").notNull().default(""),
+  },
+);
+
+export const adminInvitations = sqliteTable("admin_invitations", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  email: text("email").notNull(),
+  name: text("name").notNull().default(""),
+  role: text("role").notNull(),
+  tokenHash: text("token_hash").notNull().unique(),
+  invitedByAdminId: integer("invited_by_admin_id").references(
+    () => adminUsers.id,
+    { onDelete: "set null" },
+  ),
+  status: text("status").notNull().default("pending"),
+  expiresAt: text("expires_at").notNull(),
+  acceptedAt: text("accepted_at"),
+  revokedAt: text("revoked_at"),
+  createdAt: text("created_at").notNull(),
+});
+
+export const adminOwnershipTransfers = sqliteTable(
+  "admin_ownership_transfers",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    fromOwnerAdminId: integer("from_owner_admin_id")
+      .notNull()
+      .references(() => adminUsers.id, { onDelete: "cascade" }),
+    toAdminId: integer("to_admin_id")
+      .notNull()
+      .references(() => adminUsers.id, { onDelete: "cascade" }),
+    previousOwnerNewRole: text("previous_owner_new_role").notNull(),
+    tokenHash: text("token_hash").notNull().unique(),
+    status: text("status").notNull().default("pending"),
+    expiresAt: text("expires_at").notNull(),
+    acceptedAt: text("accepted_at"),
+    cancelledAt: text("cancelled_at"),
+    createdAt: text("created_at").notNull(),
+  },
+);
+
+export const adminPushSubscriptions = sqliteTable("admin_push_subscriptions", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  adminId: integer("admin_id")
+    .notNull()
+    .references(() => adminUsers.id, { onDelete: "cascade" }),
+  endpoint: text("endpoint").notNull().unique(),
+  p256dhKey: text("p256dh_key").notNull(),
+  authKey: text("auth_key").notNull(),
+  userAgent: text("user_agent").notNull().default(""),
+  deviceLabel: text("device_label").notNull().default(""),
+  paymentAlertsEnabled: integer("payment_alerts_enabled", { mode: "boolean" })
+    .notNull()
+    .default(true),
+  status: text("status").notNull().default("active"),
+  failureCount: integer("failure_count").notNull().default(0),
+  lastError: text("last_error").notNull().default(""),
+  lastSuccessAt: text("last_success_at"),
+  createdAt: text("created_at").notNull(),
+  updatedAt: text("updated_at").notNull(),
+});
+
+export const adminNotifications = sqliteTable("admin_notifications", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  adminId: integer("admin_id").references(() => adminUsers.id, {
+    onDelete: "cascade",
+  }),
+  requiredPermission: text("required_permission")
+    .notNull()
+    .default("payments.read"),
+  category: text("category").notNull().default("payment_request"),
+  title: text("title").notNull(),
+  body: text("body").notNull(),
+  actionUrl: text("action_url").notNull().default("/payments"),
+  entityType: text("entity_type").notNull().default("bank_transfer_payment"),
+  entityId: text("entity_id").notNull().default(""),
+  readAt: text("read_at"),
   createdAt: text("created_at").notNull(),
 });
