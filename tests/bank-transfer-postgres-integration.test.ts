@@ -2279,9 +2279,9 @@ if (!PG_URL) {
     `;
     assert.ok(String(savedReconciled.customer_note).includes("[VERIFIED_QUOTE_PRIOR_TERMS]"));
 
-    // Admin overview explicitly surfaces the verified prior-quote discrepancy (350000 vs current 480000)
-    const adminOverviewPrior = await invoke("GET", "/api/v1/admin/overview", { admin: financeAdmin });
-    assert.equal(adminOverviewPrior.status, 200);
+    // Admin overview & bank transfers queue explicitly surface the verified prior-quote discrepancy (350000 vs current 480000)
+    const adminOverviewPrior = await invoke("GET", "/api/v1/admin/overview", { admin: ownerAdmin });
+    assert.equal(adminOverviewPrior.status, 200, JSON.stringify(adminOverviewPrior.json));
     const priorPending = (
       adminOverviewPrior.json.pendingPayments as Array<{
         id: number;
@@ -2320,8 +2320,9 @@ if (!PG_URL) {
     );
     const manualRecId = Number(underpayNoQuote.json.paymentId);
 
-    // Admin overview & queue explicitly flag unverified discrepancy
-    const adminOverviewManual = await invoke("GET", "/api/v1/admin/overview", { admin: financeAdmin });
+    // Admin overview & finance queue explicitly flag unverified discrepancy
+    const adminOverviewManual = await invoke("GET", "/api/v1/admin/overview", { admin: ownerAdmin });
+    assert.equal(adminOverviewManual.status, 200, JSON.stringify(adminOverviewManual.json));
     const manualRecRow = (
       adminOverviewManual.json.pendingPayments as Array<{
         id: number;
@@ -2337,6 +2338,10 @@ if (!PG_URL) {
     assert.equal(manualRecRow.submittedAmountKobo, 100);
     assert.equal(manualRecRow.amountDiscrepancy?.hasDiscrepancy, true);
     assert.equal(manualRecRow.amountDiscrepancy?.kind, "unverified_manual_reconciliation");
+
+    const financeQueue = await invoke("GET", "/api/v1/admin/bank-transfers", { admin: financeAdmin });
+    assert.equal(financeQueue.status, 200, JSON.stringify(financeQueue.json));
+    assert.ok(Number((financeQueue.json.counts as { manualReconciliation: number }).manualReconciliation) >= 1);
 
     // Normal access activation MUST be strictly blocked (409 MANUAL_RECONCILIATION_REQUIRED)
     const blockedVerify = await invoke("POST", `/api/v1/admin/bank-transfers/${manualRecId}/verify`, {
