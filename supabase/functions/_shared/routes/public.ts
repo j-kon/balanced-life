@@ -105,14 +105,17 @@ export function registerPublicRoutes(router: EdgeRouter, sql: SqlClient) {
       `,
     ]);
     const currentDate = new Date().toISOString().slice(0, 10);
-    const onlineAccessPayment = buildOnlineAccessPaymentConfig(settings, allBankAccounts);
+    const allowedForUser = isBankTransferAllowedForUser(ctx.config, ctx.user);
+    const rawOnlineAccessPayment = buildOnlineAccessPaymentConfig(settings, allBankAccounts);
+    const onlineAccessPayment = {
+      ...rawOnlineAccessPayment,
+      enabled: Boolean(rawOnlineAccessPayment.enabled && allowedForUser),
+    };
     const ngnEnabledCount = allBankAccounts.filter(
       (a) => Boolean(a.enabled) && String(a.currency) === "NGN",
     ).length;
     const paymentsAvailable = Boolean(
-      settings.bankTransferEnabled &&
-        ngnEnabledCount > 0 &&
-        isBankTransferAllowedForUser(ctx.config, ctx.user),
+      settings.bankTransferEnabled && ngnEnabledCount > 0 && allowedForUser,
     );
     const sampleRow = sampleRows[0];
     return {

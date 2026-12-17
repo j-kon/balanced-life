@@ -5218,6 +5218,8 @@ test("Phases 1-8 Upgrade: guest payment requests (NG/US/GB), duplicate protectio
   assert.equal(ngReqDup.statusCode, 200);
   assert.equal(ngReqDup.json().reused, true);
   assert.equal(ngReqDup.json().paymentReference, ngBody1.paymentReference);
+  const ngStatusToken = String(ngReqDup.json().statusToken);
+  assert.ok(ngStatusToken.length >= 16);
 
   // US & GB guest requests
   const usReq = await send("POST", "/online-access/payment-requests", {
@@ -5235,24 +5237,34 @@ test("Phases 1-8 Upgrade: guest payment requests (NG/US/GB), duplicate protectio
   assert.equal(gbReq.statusCode, 200);
   assert.equal(gbReq.json().currency, "GBP");
   assert.equal(gbReq.json().expectedAmountMinor, 400);
+  const gbStatusToken = String(gbReq.json().statusToken);
 
-  // 2. Payment status isolation: right email/ref succeeds; wrong email is rejected
+  // 2. Payment status isolation: valid statusToken succeeds; unverified email-only is 403; wrong token is 404
   const statusOk = await send("POST", "/online-access/payment-requests/status", {
-    email: ngEmail,
     paymentReference: ngBody1.paymentReference,
+    statusToken: ngStatusToken,
   });
   assert.equal(statusOk.statusCode, 200);
   assert.equal(statusOk.json().status, "awaiting_verification");
 
-  const statusWrongEmail = await send(
+  const statusUnverified = await send(
     "POST",
     "/online-access/payment-requests/status",
     {
-      email: "intruder@example.org",
       paymentReference: ngBody1.paymentReference,
     },
   );
-  assert.equal(statusWrongEmail.statusCode, 404);
+  assert.equal(statusUnverified.statusCode, 403);
+
+  const statusWrongToken = await send(
+    "POST",
+    "/online-access/payment-requests/status",
+    {
+      paymentReference: ngBody1.paymentReference,
+      statusToken: "wrong-token-value-1234567890",
+    },
+  );
+  assert.equal(statusWrongToken.statusCode, 404);
 
   // 3. Admin overview exposes pendingPayments & currency-separated revenue
   const overviewBefore = await send("GET", "/admin/overview", undefined, adminCookie);
@@ -5290,8 +5302,8 @@ test("Phases 1-8 Upgrade: guest payment requests (NG/US/GB), duplicate protectio
     "POST",
     "/online-access/payment-requests/status",
     {
-      email: ngEmail,
       paymentReference: ngBody1.paymentReference,
+      statusToken: ngStatusToken,
     },
   );
   assert.equal(statusAfterVerify.statusCode, 200);
@@ -5351,8 +5363,8 @@ test("Phases 1-8 Upgrade: guest payment requests (NG/US/GB), duplicate protectio
   );
   assert.equal(rejectGb.statusCode, 200);
   const gbStatusAfter = await send("POST", "/online-access/payment-requests/status", {
-    email: "guest-gb-upgrade@example.org",
     paymentReference: gbReq.json().paymentReference,
+    statusToken: gbStatusToken,
   });
   assert.equal(gbStatusAfter.statusCode, 200);
   assert.equal(gbStatusAfter.json().status, "rejected");
@@ -5537,4 +5549,279 @@ test("Phases 1-8 Upgrade: guest payment requests (NG/US/GB), duplicate protectio
   assert.equal(acceptBack.statusCode, 200);
   assert.equal(acceptBack.json().admin.role, "owner");
   adminCookie = origCookie;
+});
+
+test("Post-deployment audit: displayed terms reconciliation, idempotent original snapshot, status privacy & recovery, eligibility & rate limits", async () => {
+  // Fetch initial config & NG bank account snapshot
+  const cfg1 = (await send("GET", "/config")).json();
+  const ngOpt1 = (
+    cfg1.onlineAccessPayment.countries as Array<{
+      country: string;
+      priceMinor: number;
+      bankAccount: { id: number; accountNumber: string };
+    }>
+  ).find((c) => c.country === "NG")!;
+  assert.ok(ngOpt1 && ngOpt1.bankAccount?.id);
+  const originalNgAccountId = ngOpt1.bankAccount.id;
+  const originalNgAccountNumber = ngOpt1.bankAccount.accountNumber;
+  const originalNgPrice = ngOpt1.priceMinor;
+
+  // 1. Privacy: Two callers with same email + country and DIFFERENT idempotency keys must NEVER disclose each other's reference
+  const victimEmail = "privacy-victim@example.org";
+  const victimReq = await send("POST", "/online-access/payment-requests", {
+    email: victimEmail,
+    country: "NG",
+    idempotencyKey: "victim-unique-attempt-key-0001",
+    displayedBankAccountId: originalNgAccountId,
+    displayedAmountMinor: originalNgPrice,
+  });
+  assert.equal(victimReq.statusCode, 200);
+  const victimBody = victimReq.json();
+
+  const probeReq = await send("POST", "/online-access/payment-requests", {
+    email: victimEmail,
+    country: "NG",
+    idempotencyKey: "attacker-different-attempt-0002",
+    displayedBankAccountId: originalNgAccountId,
+    displayedAmountMinor: originalNgPrice,
+  });
+  assert.equal(probeReq.statusCode, 200);
+  assert.equal(probeReq.json().reused, false);
+  assert.notEqual(
+    probeReq.json().paymentReference,
+    victimBody.paymentReference,
+    "Different caller must NEVER receive an existing customer's payment reference",
+  );
+
+  // Unverified email-only lookup is rejected with 403 STATUS_VERIFICATION_REQUIRED
+  const unverifiedStatus = await send("POST", "/online-access/payment-requests/status", {
+    paymentReference: victimBody.paymentReference,
+    email: victimEmail,
+  });
+  assert.equal(unverifiedStatus.statusCode, 403);
+  assert.equal(unverifiedStatus.json().code, "STATUS_VERIFICATION_REQUIRED");
+
+  // Verified 6-digit email recovery issues fresh statusToken & loads payment status
+  const prevEmailCount = emailService.sentEmails.length;
+  const recReq = await send("POST", "/online-access/payment-requests/recovery/request", {
+    email: victimEmail,
+    paymentReference: victimBody.paymentReference,
+  });
+  assert.equal(recReq.statusCode, 200);
+  assert.equal(recReq.json().ok, true);
+  assert.ok(emailService.sentEmails.length > prevEmailCount);
+  const recoveryEmail = emailService.sentEmails[emailService.sentEmails.length - 1];
+  const codeMatch = recoveryEmail.text.match(/\b(\d{6})\b/);
+  assert.ok(codeMatch, "Recovery email must include a 6-digit verification code");
+
+  // Wrong code increments attempts and rejects without disclosing anything
+  const badVerify = await send("POST", "/online-access/payment-requests/recovery/verify", {
+    email: victimEmail,
+    code: codeMatch[1] === "000000" ? "111111" : "000000",
+  });
+  assert.equal(badVerify.statusCode, 400);
+
+  // Valid code returns saved payment status + fresh statusToken
+  const goodVerify = await send("POST", "/online-access/payment-requests/recovery/verify", {
+    email: victimEmail,
+    code: codeMatch[1],
+  });
+  assert.equal(goodVerify.statusCode, 200);
+  assert.equal(goodVerify.json().paymentReference, victimBody.paymentReference);
+  assert.ok(String(goodVerify.json().statusToken || "").length >= 16);
+
+  // Reusing the same 6-digit code fails
+  const replayVerify = await send("POST", "/online-access/payment-requests/recovery/verify", {
+    email: victimEmail,
+    code: codeMatch[1],
+  });
+  assert.equal(replayVerify.statusCode, 400);
+
+  // 2 & 3. Admin changes NG price AND replaces default NG bank account mid-flight
+  const newNgAccRes = await send(
+    "POST",
+    "/admin/bank-accounts",
+    {
+      country: "NG",
+      currency: "NGN",
+      accountRail: "ng_local",
+      bankName: "GTBank",
+      accountName: "Cossy Teens Replacement",
+      accountNumber: "0123456789",
+      enabled: true,
+      isDefault: true,
+      currentPassword: "Admin-Strong-Pass-2027!",
+    },
+    adminCookie,
+  );
+  assert.equal(newNgAccRes.statusCode, 200);
+  const replacementNgAccountId = newNgAccRes.json().account.id as number;
+
+  const updatePriceRes = await send(
+    "PUT",
+    "/admin/payment-settings",
+    {
+      digitalEditionPriceKobo: 450000,
+      digitalPriceUsdCents: 500,
+      digitalPriceGbpPence: 400,
+      digitalAccessDurationMonths: 12,
+      whatsappSupportNumber: "+2349055002143",
+      whatsappSupportDisplay: "0905 500 2143",
+      bankTransferEnabled: true,
+    },
+    adminCookie,
+  );
+  assert.equal(updatePriceRes.statusCode, 200);
+
+  // 3. Idempotent retry of victimReq MUST return ORIGINAL saved amount (350000) & ORIGINAL bank account
+  const idempReplayAfterChange = await send("POST", "/online-access/payment-requests", {
+    email: victimEmail,
+    country: "NG",
+    idempotencyKey: "victim-unique-attempt-key-0001",
+    displayedBankAccountId: replacementNgAccountId,
+    displayedAmountMinor: 450000,
+  });
+  assert.equal(idempReplayAfterChange.statusCode, 200);
+  assert.equal(idempReplayAfterChange.json().reused, true);
+  assert.equal(idempReplayAfterChange.json().paymentReference, victimBody.paymentReference);
+  assert.equal(idempReplayAfterChange.json().expectedAmountMinor, originalNgPrice);
+  assert.equal(idempReplayAfterChange.json().bankAccount.accountNumber, originalNgAccountNumber);
+  assert.ok(idempReplayAfterChange.json().whatsappMessage.includes("3,500"));
+
+  // 2. Customer who opened page BEFORE price/account update gets 409 PAYMENT_DETAILS_CHANGED
+  const staleCustomerEmail = "stale-terms-customer@example.org";
+  const mismatchRes = await send("POST", "/online-access/payment-requests", {
+    email: staleCustomerEmail,
+    country: "NG",
+    idempotencyKey: "stale-terms-attempt-key-0001",
+    displayedBankAccountId: originalNgAccountId,
+    displayedAmountMinor: originalNgPrice,
+  });
+  assert.equal(mismatchRes.statusCode, 409);
+  assert.equal(mismatchRes.json().code, "PAYMENT_DETAILS_CHANGED");
+  assert.equal(mismatchRes.json().previousAccountValid, true);
+  assert.equal(mismatchRes.json().latest.priceMinor, 450000);
+  assert.equal(mismatchRes.json().latest.bankAccount.id, replacementNgAccountId);
+
+  // Safe reconciliation path: customer confirms they already transferred under prior displayed details
+  const reconciledRes = await send("POST", "/online-access/payment-requests", {
+    email: staleCustomerEmail,
+    country: "NG",
+    idempotencyKey: "stale-terms-attempt-key-0001",
+    displayedBankAccountId: originalNgAccountId,
+    displayedAmountMinor: originalNgPrice,
+    confirmAlreadyTransferred: true,
+  });
+  assert.equal(reconciledRes.statusCode, 200);
+  assert.equal(reconciledRes.json().expectedAmountMinor, originalNgPrice);
+  assert.equal(reconciledRes.json().bankAccount.id, originalNgAccountId);
+  assert.equal(reconciledRes.json().bankAccount.accountNumber, originalNgAccountNumber);
+
+  // Restore original NG bank account & price so later tests stay clean
+  await send(
+    "PATCH",
+    `/admin/bank-accounts/${replacementNgAccountId}`,
+    { enabled: false, isDefault: false, currentPassword: "Admin-Strong-Pass-2027!" },
+    adminCookie,
+  );
+  await send(
+    "PATCH",
+    `/admin/bank-accounts/${originalNgAccountId}`,
+    { enabled: true, isDefault: true, currentPassword: "Admin-Strong-Pass-2027!" },
+    adminCookie,
+  );
+  await send(
+    "PUT",
+    "/admin/payment-settings",
+    {
+      digitalEditionPriceKobo: originalNgPrice,
+      digitalPriceUsdCents: 500,
+      digitalPriceGbpPence: 400,
+      digitalAccessDurationMonths: 12,
+      whatsappSupportNumber: "+2349055002143",
+      whatsappSupportDisplay: "0905 500 2143",
+      bankTransferEnabled: true,
+    },
+    adminCookie,
+  );
+
+  // 5a. Pilot mode eligibility restriction enforced consistently on /config and /online-access/payment-requests
+  const prevPilot = process.env.BANK_TRANSFER_PILOT_MODE;
+  const prevAllowedEmails = process.env.BANK_TRANSFER_ALLOWED_EMAILS;
+  try {
+    process.env.BANK_TRANSFER_PILOT_MODE = "true";
+    process.env.BANK_TRANSFER_ALLOWED_EMAILS = "only-pilot@example.org";
+    const pilotCfg = (await send("GET", "/config")).json();
+    assert.equal(pilotCfg.onlineAccessPayment.enabled, false);
+    const pilotBlocked = await send("POST", "/online-access/payment-requests", {
+      email: "non-pilot@example.org",
+      country: "NG",
+      idempotencyKey: "pilot-blocked-attempt-0001",
+    });
+    assert.equal(pilotBlocked.statusCode, 403);
+  } finally {
+    if (prevPilot === undefined) delete process.env.BANK_TRANSFER_PILOT_MODE;
+    else process.env.BANK_TRANSFER_PILOT_MODE = prevPilot;
+    if (prevAllowedEmails === undefined) delete process.env.BANK_TRANSFER_ALLOWED_EMAILS;
+    else process.env.BANK_TRANSFER_ALLOWED_EMAILS = prevAllowedEmails;
+  }
+
+  // 5b. Availability restriction (digitalEditionAvailability !== "available") enforced consistently
+  const pauseAvail = await send(
+    "PUT",
+    "/admin/settings",
+    { digitalEditionAvailability: "unavailable" },
+    adminCookie,
+  );
+  assert.equal(pauseAvail.statusCode, 200);
+  const unavailableCfg = (await send("GET", "/config")).json();
+  assert.equal(unavailableCfg.onlineAccessPayment.enabled, false);
+  const unavailableBlocked = await send("POST", "/online-access/payment-requests", {
+    email: "availability-check@example.org",
+    country: "NG",
+    idempotencyKey: "avail-blocked-attempt-0001",
+  });
+  assert.equal(unavailableBlocked.statusCode, 400);
+  const restoreAvail = await send(
+    "PUT",
+    "/admin/settings",
+    { digitalEditionAvailability: "available" },
+    adminCookie,
+  );
+  assert.equal(restoreAvail.statusCode, 200);
+
+  // 5c. Abuse rate limiting enforced per email (8 requests/hr -> 9th returns 429)
+  const spamEmail = "rate-limit-spam@example.org";
+  for (let i = 1; i <= 8; i++) {
+    const r = await app.inject({
+      method: "POST",
+      url: "/api/v1/online-access/payment-requests",
+      remoteAddress: `203.0.113.${20 + i}`,
+      headers: {
+        "x-requested-with": "BalancedLife",
+        origin: "http://localhost:5173",
+      },
+      payload: {
+        email: spamEmail,
+        country: "NG",
+        idempotencyKey: `spam-rate-limit-attempt-000${i}`,
+      },
+    });
+    assert.equal(r.statusCode, 200, `Attempt ${i} should succeed before hitting limit`);
+  }
+  const ninth = await app.inject({
+    method: "POST",
+    url: "/api/v1/online-access/payment-requests",
+    remoteAddress: "203.0.113.99",
+    headers: {
+      "x-requested-with": "BalancedLife",
+      origin: "http://localhost:5173",
+    },
+    payload: {
+      email: spamEmail,
+      country: "NG",
+      idempotencyKey: "spam-rate-limit-attempt-0009",
+    },
+  });
+  assert.equal(ninth.statusCode, 429);
 });

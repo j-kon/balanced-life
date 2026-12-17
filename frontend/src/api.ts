@@ -162,7 +162,10 @@ async function executeRequest<T>(
         message: errorMsg,
       });
     }
-    throw new Error(errorMsg);
+    const err = new Error(errorMsg) as Error & { status?: number; data?: any };
+    err.status = res.status;
+    err.data = data;
+    throw err;
   }
   return data as T;
 }

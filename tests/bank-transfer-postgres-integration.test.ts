@@ -99,6 +99,7 @@ if (!PG_URL) {
       user?: PublicUser | null;
       admin?: PublicAdmin | null;
       ip?: string;
+      configOverride?: Partial<EdgeEnvConfig>;
     },
   ): Promise<{ status: number; json: Record<string, unknown> }> {
     const rawBody = opts?.body !== undefined ? JSON.stringify(opts.body) : "";
@@ -129,7 +130,7 @@ if (!PG_URL) {
         ip: opts?.ip || "198.51.100.77",
         userAgent: "pg-bt-integration",
         setCookies,
-        config: testConfig,
+        config: opts?.configOverride ? { ...testConfig, ...opts.configOverride } : testConfig,
         user: opts?.user ?? null,
         admin: opts?.admin ?? null,
         adminSessionTokenHash: null,
@@ -1872,10 +1873,10 @@ if (!PG_URL) {
       UPDATE public.bank_accounts SET enabled = true WHERE id IN (${ngnAccountId}, ${usdAccountId})
     `;
 
-    // 1. Guest submits NG payment request with idempotencyKey
+    // 1. Guest submits NG payment request with idempotencyKey (>= 16 chars)
     const guestEmail = "pg-guest-phase1@example.com";
     const req1 = await invoke("POST", "/api/v1/online-access/payment-requests", {
-      body: { email: guestEmail, country: "NG", idempotencyKey: "pg-idem-001" },
+      body: { email: guestEmail, country: "NG", idempotencyKey: "pg-idem-guest-00001" },
     });
     assert.equal(req1.status, 200, JSON.stringify(req1.json));
     assert.equal(req1.json.status, "awaiting_verification");
@@ -1888,21 +1889,34 @@ if (!PG_URL) {
 
     // Repeated submission with same idempotencyKey reuses existing request without creating duplicates
     const reqDup = await invoke("POST", "/api/v1/online-access/payment-requests", {
-      body: { email: guestEmail, country: "NG", idempotencyKey: "pg-idem-001" },
+      body: { email: guestEmail, country: "NG", idempotencyKey: "pg-idem-guest-00001" },
     });
     assert.equal(reqDup.status, 200);
     assert.equal(reqDup.json.reused, true);
     assert.equal(reqDup.json.paymentReference, req1.json.paymentReference);
+    const activeStatusToken = String(reqDup.json.statusToken);
+    assert.ok(activeStatusToken.length >= 16);
 
-    // 2. Status lookup enforces email/reference match (cannot inspect another customer's payment)
+    // 2. Status lookup enforces secret statusToken (unverified email-only returns 403; wrong token returns 404)
     const statusValid = await invoke("POST", "/api/v1/online-access/payment-requests/status", {
-      body: { email: guestEmail, paymentReference: String(req1.json.paymentReference) },
+      body: {
+        paymentReference: String(req1.json.paymentReference),
+        statusToken: activeStatusToken,
+      },
     });
     assert.equal(statusValid.status, 200);
     assert.equal(statusValid.json.status, "awaiting_verification");
 
+    const statusUnverified = await invoke("POST", "/api/v1/online-access/payment-requests/status", {
+      body: { paymentReference: String(req1.json.paymentReference) },
+    });
+    assert.equal(statusUnverified.status, 403);
+
     const statusWrong = await invoke("POST", "/api/v1/online-access/payment-requests/status", {
-      body: { email: "other-person@example.com", paymentReference: String(req1.json.paymentReference) },
+      body: {
+        paymentReference: String(req1.json.paymentReference),
+        statusToken: "invalid-token-00000000000000",
+      },
     });
     assert.equal(statusWrong.status, 404);
 
@@ -1945,7 +1959,10 @@ if (!PG_URL) {
     assert.equal(periods.length, 1, "Concurrent verification must create exactly one 12-month entitlement period");
 
     const statusVerified = await invoke("POST", "/api/v1/online-access/payment-requests/status", {
-      body: { email: guestEmail, paymentReference: String(req1.json.paymentReference) },
+      body: {
+        paymentReference: String(req1.json.paymentReference),
+        statusToken: activeStatusToken,
+      },
     });
     assert.equal(statusVerified.status, 200);
     assert.equal(statusVerified.json.status, "verified");
@@ -2026,6 +2043,284 @@ if (!PG_URL) {
       body: { currentPassword: "Pg-Invited-Pass-2027!" },
     });
     assert.equal(selfRemove.status, 400);
+  });
+
+  test("18. Post-deployment audit: .complete check, displayed terms reconciliation, idempotent original snapshot, privacy + email recovery & consistent eligibility/rate limits", async () => {
+    // 1. Verify .complete check rejects an enabled us_domestic account missing its ABA routing number
+    await sql`UPDATE public.bank_accounts SET enabled = false WHERE country = 'US'`;
+    const [incompleteUs] = await sql`
+      INSERT INTO public.bank_accounts (
+        bank_name, account_name, account_number, currency, country, account_rail,
+        routing_number, sort_code, account_type, iban, swift_bic, instructions,
+        version, is_default, enabled, created_at, updated_at
+      ) VALUES (
+        'Test US Domestic Bank', 'Cossy Teens US', '9876543210', 'USD', 'US', 'us_domestic',
+        '', '', 'US Domestic Checking', '', '', '',
+        1, true, true, NOW()::text, NOW()::text
+      )
+      RETURNING id
+    `;
+    const incompleteUsReq = await invoke("POST", "/api/v1/online-access/payment-requests", {
+      ip: "203.0.113.10",
+      body: {
+        email: "incomplete-us-check@example.com",
+        country: "US",
+        idempotencyKey: "pg-incomplete-us-check-0001",
+      },
+    });
+    assert.equal(
+      incompleteUsReq.status,
+      400,
+      "Enabled us_domestic account missing routing number MUST be rejected by .complete check",
+    );
+    // Clean up incomplete US account & restore valid USD account
+    await sql`DELETE FROM public.bank_accounts WHERE id = ${Number(incompleteUs.id)}`;
+    await sql`UPDATE public.bank_accounts SET enabled = true WHERE id = ${usdAccountId}`;
+
+    // 2. Privacy: different callers using same email+country MUST NOT disclose existing payment reference
+    const victimEmail = "pg-privacy-victim@example.com";
+    const [origNgAcc] = await sql`SELECT id, account_number FROM public.bank_accounts WHERE id = ${ngnAccountId}`;
+    const victimReq = await invoke("POST", "/api/v1/online-access/payment-requests", {
+      ip: "203.0.113.11",
+      body: {
+        email: victimEmail,
+        country: "NG",
+        idempotencyKey: "pg-victim-attempt-key-0001",
+        displayedBankAccountId: ngnAccountId,
+        displayedAmountMinor: 350000,
+      },
+    });
+    assert.equal(victimReq.status, 200, JSON.stringify(victimReq.json));
+    const victimRef = String(victimReq.json.paymentReference);
+
+    const attackerReq = await invoke("POST", "/api/v1/online-access/payment-requests", {
+      ip: "203.0.113.12",
+      body: {
+        email: victimEmail,
+        country: "NG",
+        idempotencyKey: "pg-attacker-attempt-key-0002",
+        displayedBankAccountId: ngnAccountId,
+        displayedAmountMinor: 350000,
+      },
+    });
+    assert.equal(attackerReq.status, 200);
+    assert.equal(attackerReq.json.reused, false);
+    assert.notEqual(
+      attackerReq.json.paymentReference,
+      victimRef,
+      "Second caller with same email+country must NEVER receive the first caller's paymentReference",
+    );
+
+    // 3. Verified email recovery (capture Resend payload via mocked fetch) + wrong-code attempt persistence + lockout
+    const capturedBodies: Array<Record<string, unknown>> = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+      if (init?.body && typeof init.body === "string") {
+        capturedBodies.push(JSON.parse(init.body) as Record<string, unknown>);
+      }
+      return new Response(JSON.stringify({ id: "re_mock_msg_1" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }) as typeof fetch;
+
+    const emailEnabledOverride: Partial<EdgeEnvConfig> = {
+      email: {
+        ...testConfig.email,
+        enabled: true,
+        configured: true,
+        provider: "resend",
+        apiKey: "re_test_key_0123456789",
+      },
+    };
+    try {
+      const recReq = await invoke("POST", "/api/v1/online-access/payment-requests/recovery/request", {
+        ip: "203.0.113.13",
+        configOverride: emailEnabledOverride,
+        body: { email: victimEmail, paymentReference: victimRef },
+      });
+      assert.equal(recReq.status, 200, JSON.stringify(recReq.json));
+      assert.equal(recReq.json.ok, true);
+      assert.equal(capturedBodies.length, 1);
+      const sentText = String(capturedBodies[0].text || "");
+      const codeMatch = sentText.match(/\b(\d{6})\b/);
+      assert.ok(codeMatch, "Recovery email must contain 6-digit code");
+      const validCode = codeMatch[1];
+      const wrongCode = validCode === "000000" ? "111111" : "000000";
+
+      // Fail once -> verify attempt_count persisted (NOT rolled back by transaction!)
+      const badTry = await invoke("POST", "/api/v1/online-access/payment-requests/recovery/verify", {
+        ip: "203.0.113.13",
+        body: { email: victimEmail, code: wrongCode },
+      });
+      assert.equal(badTry.status, 400);
+      const [chAfterFail] = await sql`
+        SELECT attempt_count, status FROM public.guest_payment_status_recoveries
+        WHERE lower(email) = ${victimEmail} ORDER BY id DESC LIMIT 1
+      `;
+      assert.equal(Number(chAfterFail.attempt_count), 1, "Failed verification attempt must persist");
+      assert.equal(String(chAfterFail.status), "active");
+
+      // Valid code succeeds & rotates fresh statusToken
+      const goodTry = await invoke("POST", "/api/v1/online-access/payment-requests/recovery/verify", {
+        ip: "203.0.113.13",
+        body: { email: victimEmail, code: validCode },
+      });
+      assert.equal(goodTry.status, 200, JSON.stringify(goodTry.json));
+      assert.equal(goodTry.json.paymentReference, victimRef);
+      assert.ok(String(goodTry.json.statusToken || "").length >= 16);
+
+      // Replaying used code fails
+      const replayTry = await invoke("POST", "/api/v1/online-access/payment-requests/recovery/verify", {
+        ip: "203.0.113.13",
+        body: { email: victimEmail, code: validCode },
+      });
+      assert.equal(replayTry.status, 400);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+
+    // 4. Admin replaces NG bank account AND changes price -> idempotent retry returns ORIGINAL saved snapshot,
+    //    while a new customer with stale displayed details gets 409 and can safely reconcile!
+    const [replacementNg] = await sql`
+      INSERT INTO public.bank_accounts (
+        bank_name, account_name, account_number, currency, country, account_rail,
+        routing_number, sort_code, account_type, iban, swift_bic, instructions,
+        version, is_default, enabled, created_at, updated_at
+      ) VALUES (
+        'Replacement PG Bank', 'Cossy Teens New', '5555666677', 'NGN', 'NG', 'ng_local',
+        '', '', 'Nigerian Local Bank Account', '', '', '',
+        1, true, true, NOW()::text, NOW()::text
+      )
+      RETURNING id
+    `;
+    const replacementNgId = Number(replacementNg.id);
+    await sql`UPDATE public.bank_accounts SET is_default = false WHERE id = ${ngnAccountId}`;
+    await sql`UPDATE public.app_settings SET digital_edition_price_kobo = 480000 WHERE id = 1`;
+
+    // Idempotent retry of victimReq MUST return ORIGINAL 350000 & ORIGINAL bank account number
+    const idempReplay = await invoke("POST", "/api/v1/online-access/payment-requests", {
+      ip: "203.0.113.14",
+      body: {
+        email: victimEmail,
+        country: "NG",
+        idempotencyKey: "pg-victim-attempt-key-0001",
+        displayedBankAccountId: replacementNgId,
+        displayedAmountMinor: 480000,
+      },
+    });
+    assert.equal(idempReplay.status, 200, JSON.stringify(idempReplay.json));
+    assert.equal(idempReplay.json.reused, true);
+    assert.equal(idempReplay.json.paymentReference, victimRef);
+    assert.equal(idempReplay.json.expectedAmountMinor, 350000);
+    assert.equal(
+      (idempReplay.json.bankAccount as { accountNumber: string }).accountNumber,
+      String(origNgAcc.account_number),
+    );
+    assert.ok(String(idempReplay.json.whatsappMessage).includes("3,500"));
+
+    // New customer who opened page before update gets 409 PAYMENT_DETAILS_CHANGED
+    const staleEmail = "pg-stale-terms@example.com";
+    const mismatch = await invoke("POST", "/api/v1/online-access/payment-requests", {
+      ip: "203.0.113.15",
+      body: {
+        email: staleEmail,
+        country: "NG",
+        idempotencyKey: "pg-stale-attempt-key-0001",
+        displayedBankAccountId: ngnAccountId,
+        displayedAmountMinor: 350000,
+      },
+    });
+    assert.equal(mismatch.status, 409);
+    assert.equal(mismatch.json.code, "PAYMENT_DETAILS_CHANGED");
+    assert.equal(mismatch.json.previousAccountValid, true);
+
+    // Safe reconciliation path saves original bank account & amount with audit note
+    const reconciled = await invoke("POST", "/api/v1/online-access/payment-requests", {
+      ip: "203.0.113.15",
+      body: {
+        email: staleEmail,
+        country: "NG",
+        idempotencyKey: "pg-stale-attempt-key-0001",
+        displayedBankAccountId: ngnAccountId,
+        displayedAmountMinor: 350000,
+        confirmAlreadyTransferred: true,
+      },
+    });
+    assert.equal(reconciled.status, 200, JSON.stringify(reconciled.json));
+    assert.equal(reconciled.json.expectedAmountMinor, 350000);
+    assert.equal(
+      (reconciled.json.bankAccount as { id: number }).id,
+      ngnAccountId,
+    );
+    const [savedReconciled] = await sql`
+      SELECT customer_note FROM public.bank_transfer_payments WHERE id = ${Number(reconciled.json.paymentId)}
+    `;
+    assert.ok(String(savedReconciled.customer_note).includes("[PRIOR_TERMS_RECONCILIATION]"));
+
+    // Restore original NG bank account & price
+    await sql`DELETE FROM public.bank_accounts WHERE id = ${replacementNgId}`;
+    await sql`UPDATE public.bank_accounts SET is_default = true WHERE id = ${ngnAccountId}`;
+    await sql`UPDATE public.app_settings SET digital_edition_price_kobo = 350000 WHERE id = 1`;
+
+    // 5. Consistent eligibility (pilot mode), availability restriction, and rate limits
+    const pilotCfg = await invoke("GET", "/api/v1/config", {
+      configOverride: {
+        bankTransferPilotMode: true,
+        bankTransferAllowedEmails: new Set(["pilot-only@example.com"]),
+      },
+    });
+    assert.equal((pilotCfg.json.onlineAccessPayment as { enabled: boolean }).enabled, false);
+
+    const pilotBlocked = await invoke("POST", "/api/v1/online-access/payment-requests", {
+      ip: "203.0.113.16",
+      configOverride: {
+        bankTransferPilotMode: true,
+        bankTransferAllowedEmails: new Set(["pilot-only@example.com"]),
+      },
+      body: {
+        email: "ordinary-user@example.com",
+        country: "NG",
+        idempotencyKey: "pg-pilot-blocked-attempt-0001",
+      },
+    });
+    assert.equal(pilotBlocked.status, 403);
+
+    // Availability restriction
+    await sql`UPDATE public.app_settings SET digital_edition_availability = 'unavailable' WHERE id = 1`;
+    const unavailableBlocked = await invoke("POST", "/api/v1/online-access/payment-requests", {
+      ip: "203.0.113.17",
+      body: {
+        email: "pg-unavailable@example.com",
+        country: "NG",
+        idempotencyKey: "pg-unavailable-attempt-0001",
+      },
+    });
+    assert.equal(unavailableBlocked.status, 400);
+    await sql`UPDATE public.app_settings SET digital_edition_availability = 'available' WHERE id = 1`;
+
+    // Abuse rate limits (8 requests/hr per email -> 9th returns 429)
+    const spamEmail = "pg-rate-limit-spam@example.com";
+    for (let i = 1; i <= 8; i++) {
+      const r = await invoke("POST", "/api/v1/online-access/payment-requests", {
+        ip: `203.0.113.${50 + i}`,
+        body: {
+          email: spamEmail,
+          country: "NG",
+          idempotencyKey: `pg-spam-rate-limit-key-000${i}`,
+        },
+      });
+      assert.equal(r.status, 200, `Attempt ${i} should succeed`);
+    }
+    const ninth = await invoke("POST", "/api/v1/online-access/payment-requests", {
+      ip: "203.0.113.99",
+      body: {
+        email: spamEmail,
+        country: "NG",
+        idempotencyKey: "pg-spam-rate-limit-key-0009",
+      },
+    });
+    assert.equal(ninth.status, 429);
   });
 
 }

@@ -3316,29 +3316,43 @@ export function registerAdminRoutes(
     const currency = COUNTRY_CURRENCY_MAP[data.country];
     const rail = resolveBankAccountRail({ ...data, country: data.country });
     const nowIso = new Date().toISOString();
-    const created = db
-      .insert(s.bankAccounts)
-      .values({
-        country: data.country,
-        currency,
-        accountRail: rail,
-        bankName: data.bankName,
-        accountName: data.accountName,
-        accountNumber: data.accountNumber,
-        routingNumber: data.routingNumber,
-        sortCode: data.sortCode,
-        accountType: data.accountType,
-        iban: data.iban,
-        swiftBic: data.swiftBic,
-        enabled: data.enabled,
-        isDefault: data.isDefault,
-        instructions: data.instructions,
-        updatedByAdminId: owner.id,
-        createdAt: nowIso,
-        updatedAt: nowIso,
-      })
-      .returning()
-      .get();
+    const created = store.sqlite.transaction(() => {
+      if (data.isDefault) {
+        db.update(s.bankAccounts)
+          .set({ isDefault: false, updatedAt: nowIso })
+          .where(
+            and(
+              eq(s.bankAccounts.country, data.country),
+              eq(s.bankAccounts.currency, currency),
+              eq(s.bankAccounts.isDefault, true),
+            ),
+          )
+          .run();
+      }
+      return db
+        .insert(s.bankAccounts)
+        .values({
+          country: data.country,
+          currency,
+          accountRail: rail,
+          bankName: data.bankName,
+          accountName: data.accountName,
+          accountNumber: data.accountNumber,
+          routingNumber: data.routingNumber,
+          sortCode: data.sortCode,
+          accountType: data.accountType,
+          iban: data.iban,
+          swiftBic: data.swiftBic,
+          enabled: data.enabled,
+          isDefault: data.isDefault,
+          instructions: data.instructions,
+          updatedByAdminId: owner.id,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        })
+        .returning()
+        .get();
+    })();
     audit(owner, `Created ${data.country}/${currency} bank account #${created.id}`, "bank_account", created.id);
     return { account: formatBankAccountRow(created) };
   });
@@ -3367,27 +3381,41 @@ export function registerAdminRoutes(
     const existing = db.select().from(s.bankAccounts).where(eq(s.bankAccounts.id, accId)).get();
     if (!existing) throw new HttpError(404, "Bank account not found.");
     const nowIso = new Date().toISOString();
-    const updated = db
-      .update(s.bankAccounts)
-      .set({
-        accountRail: data.accountRail ?? existing.accountRail,
-        bankName: data.bankName ?? existing.bankName,
-        accountName: data.accountName ?? existing.accountName,
-        accountNumber: data.accountNumber ?? existing.accountNumber,
-        routingNumber: data.routingNumber ?? existing.routingNumber,
-        sortCode: data.sortCode ?? existing.sortCode,
-        accountType: data.accountType ?? existing.accountType,
-        iban: data.iban ?? existing.iban,
-        swiftBic: data.swiftBic ?? existing.swiftBic,
-        enabled: data.enabled ?? existing.enabled,
-        isDefault: data.isDefault ?? existing.isDefault,
-        instructions: data.instructions ?? existing.instructions,
-        updatedByAdminId: owner.id,
-        updatedAt: nowIso,
-      })
-      .where(eq(s.bankAccounts.id, accId))
-      .returning()
-      .get();
+    const updated = store.sqlite.transaction(() => {
+      if (data.isDefault === true) {
+        db.update(s.bankAccounts)
+          .set({ isDefault: false, updatedAt: nowIso })
+          .where(
+            and(
+              eq(s.bankAccounts.country, existing.country),
+              eq(s.bankAccounts.currency, existing.currency),
+              eq(s.bankAccounts.isDefault, true),
+            ),
+          )
+          .run();
+      }
+      return db
+        .update(s.bankAccounts)
+        .set({
+          accountRail: data.accountRail ?? existing.accountRail,
+          bankName: data.bankName ?? existing.bankName,
+          accountName: data.accountName ?? existing.accountName,
+          accountNumber: data.accountNumber ?? existing.accountNumber,
+          routingNumber: data.routingNumber ?? existing.routingNumber,
+          sortCode: data.sortCode ?? existing.sortCode,
+          accountType: data.accountType ?? existing.accountType,
+          iban: data.iban ?? existing.iban,
+          swiftBic: data.swiftBic ?? existing.swiftBic,
+          enabled: data.enabled ?? existing.enabled,
+          isDefault: data.isDefault ?? existing.isDefault,
+          instructions: data.instructions ?? existing.instructions,
+          updatedByAdminId: owner.id,
+          updatedAt: nowIso,
+        })
+        .where(eq(s.bankAccounts.id, accId))
+        .returning()
+        .get();
+    })();
     audit(owner, `Updated bank account #${accId}`, "bank_account", accId);
     return { account: formatBankAccountRow(updated) };
   });

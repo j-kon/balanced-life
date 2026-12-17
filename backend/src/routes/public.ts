@@ -19,7 +19,7 @@ import {
   printedOrderQuoteApproveSchema,
 } from "../validation.js";
 import { timingSafeEqual } from "node:crypto";
-import { getEnvConfig } from "../config.js";
+import { getEnvConfig, isBankTransferAllowedForUser } from "../config.js";
 import {
   applyEmailUnsubscribe,
   maskEmailAddress,
@@ -43,6 +43,8 @@ import {
   buildOnlineAccessPaymentConfigLocal,
   createGuestPaymentRequestLocal,
   lookupGuestPaymentStatusLocal,
+  requestGuestPaymentStatusRecoveryLocal,
+  verifyGuestPaymentStatusRecoveryLocal,
 } from "../services/bankTransfers.js";
 import type { EmailService } from "../services/email.js";
 import type { WebPushProvider } from "../services/notifications.js";
@@ -133,17 +135,25 @@ export function registerPublicRoutes(
         country: z.enum(["NG", "US", "GB"]).default("NG"),
         customerName: z.string().trim().max(120).optional(),
         idempotencyKey: z.string().trim().max(160).optional(),
+        displayedBankAccountId: z.number().int().positive().optional(),
+        displayedAmountMinor: z.number().int().positive().optional(),
+        confirmAlreadyTransferred: z.boolean().optional(),
       })
       .parse(req.body || {});
-    return createGuestPaymentRequestLocal(store, data);
+    return createGuestPaymentRequestLocal(store, {
+      ...data,
+      user: req.user ?? null,
+      ip: req.ip,
+    });
   });
 
   app.get(prefix + "/online-access/payment-requests/status", async (req) => {
     const q = (req.query || {}) as Record<string, string | undefined>;
     return lookupGuestPaymentStatusLocal(store, {
       paymentReference: String(q.reference || ""),
-      email: q.email,
       statusToken: q.token,
+      user: req.user ?? null,
+      ip: req.ip,
     });
   });
 
@@ -151,16 +161,50 @@ export function registerPublicRoutes(
     const data = z
       .object({
         paymentReference: z.string().trim().min(6).max(80),
-        email: z.string().email().max(254).optional(),
         statusToken: z.string().trim().max(200).optional(),
       })
       .parse(req.body || {});
-    return lookupGuestPaymentStatusLocal(store, data);
+    return lookupGuestPaymentStatusLocal(store, {
+      ...data,
+      user: req.user ?? null,
+      ip: req.ip,
+    });
   });
 
-  app.get(prefix + "/config", async () => {
+  app.post(prefix + "/online-access/payment-requests/recovery/request", async (req) => {
+    const data = z
+      .object({
+        email: z.string().email().max(254),
+        paymentReference: z.string().trim().max(80).optional(),
+      })
+      .parse(req.body || {});
+    return requestGuestPaymentStatusRecoveryLocal(store, emailService, {
+      ...data,
+      ip: req.ip,
+      appOrigin,
+    });
+  });
+
+  app.post(prefix + "/online-access/payment-requests/recovery/verify", async (req) => {
+    const data = z
+      .object({
+        email: z.string().email().max(254),
+        code: z.string().trim().min(4).max(12),
+      })
+      .parse(req.body || {});
+    return verifyGuestPaymentStatusRecoveryLocal(store, {
+      ...data,
+      ip: req.ip,
+    });
+  });
+
+  app.get(prefix + "/config", async (req) => {
     const currentDate = new Date().toISOString().slice(0, 10);
     const settings = getAppSettings(store);
+    const bankTransferAllowed = isBankTransferAllowedForUser(
+      getEnvConfig(),
+      req.user ?? null,
+    );
     const publishedCount = db
       .select({ count: sql<number>`count(*)` })
       .from(s.devotionals)
@@ -202,12 +246,19 @@ export function registerPublicRoutes(
         .all(),
       settings: {
         ...settings,
-        bankAccounts: settings.bankTransferEnabled ? settings.bankAccounts : [],
+        bankAccounts:
+          settings.bankTransferEnabled && bankTransferAllowed
+            ? settings.bankAccounts
+            : [],
       },
-      onlineAccessPayment: buildOnlineAccessPaymentConfigLocal(store),
+      onlineAccessPayment: buildOnlineAccessPaymentConfigLocal(
+        store,
+        req.user ?? null,
+      ),
       payments: {
-        configured: Boolean(settings.bankTransferEnabled),
-        mode: settings.bankTransferEnabled ? "live" : "disabled",
+        configured: Boolean(settings.bankTransferEnabled && bankTransferAllowed),
+        mode:
+          settings.bankTransferEnabled && bankTransferAllowed ? "live" : "disabled",
         provider: "bank_transfer",
         publicKey: null,
       },

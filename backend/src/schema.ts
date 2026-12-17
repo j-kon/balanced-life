@@ -1058,3 +1058,30 @@ export const adminNotifications = sqliteTable("admin_notifications", {
   readAt: text("read_at"),
   createdAt: text("created_at").notNull(),
 });
+
+export const bankTransferRateEvents = sqliteTable("bank_transfer_rate_events", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  actorKey: text("actor_key").notNull(),
+  ipHash: text("ip_hash").notNull(),
+  createdAt: text("created_at").notNull(),
+});
+
+export const guestPaymentStatusRecoveries = sqliteTable(
+  "guest_payment_status_recoveries",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    paymentId: integer("payment_id")
+      .notNull()
+      .references(() => bankTransferPayments.id, { onDelete: "cascade" }),
+    email: text("email").notNull(),
+    codeHash: text("code_hash").notNull(),
+    salt: text("salt").notNull(),
+    attemptCount: integer("attempt_count").notNull().default(0),
+    maxAttempts: integer("max_attempts").notNull().default(5),
+    status: text("status").notNull().default("active"),
+    ipHash: text("ip_hash").notNull().default(""),
+    expiresAt: text("expires_at").notNull(),
+    usedAt: text("used_at"),
+    createdAt: text("created_at").notNull(),
+  },
+);

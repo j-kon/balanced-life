@@ -119,15 +119,15 @@ function getOrCreateAttemptKey(email: string, country: string): string {
   const key = `bl_oa_idem_${country}_${email}`;
   try {
     const existing = window.sessionStorage.getItem(key);
-    if (existing) return existing;
+    if (existing && existing.length >= 16) return existing;
     const generated =
       typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
         ? crypto.randomUUID()
-        : `${Date.now()}-${Math.random().toString(36).slice(2, 12)}`;
+        : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}-${Math.random().toString(36).slice(2, 12)}`;
     window.sessionStorage.setItem(key, generated);
     return generated;
   } catch {
-    return `${email}-${country}-${new Date().toISOString().slice(0, 13)}`;
+    return `${Date.now().toString(36)}-${country}-${email.slice(0, 16)}-${Math.random().toString(36).slice(2, 12)}`;
   }
 }
 
@@ -146,7 +146,7 @@ export function OnlineAccessPaymentCard({
   compact?: boolean;
   id?: string;
 }) {
-  const { config, user, toast } = useApp();
+  const { config, user, toast, refreshConfig } = useApp();
   const paymentCfg = config.onlineAccessPayment;
 
   // Always present Nigeria, United States, and United Kingdom in canonical order (Nigeria first)
@@ -193,16 +193,29 @@ export function OnlineAccessPaymentCard({
   const [copiedKey, setCopiedKey] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState("");
+  const [pendingMismatch, setPendingMismatch] = useState<{
+    email: string;
+    country: "NG" | "US" | "GB";
+    priorBankAccountId: number;
+    priorBankLabel: string;
+    priorAmountMinor: number;
+    priorFormattedAmount: string;
+    previousAccountValid: boolean;
+    message: string;
+  } | null>(null);
   const [activeRequest, setActiveRequest] = useState<GuestPaymentRequestState | null>(() =>
     readStoredPayment(),
   );
   const [refreshingStatus, setRefreshingStatus] = useState(false);
   const [whatsappOpened, setWhatsappOpened] = useState(false);
 
-  // Manual status check form (for returning customers on any device)
+  // Verified email recovery form (for returning customers on any device without exposing other customers' data)
   const [showStatusLookup, setShowStatusLookup] = useState(false);
+  const [lookupStep, setLookupStep] = useState<"request" | "verify">("request");
   const [lookupRef, setLookupRef] = useState("");
   const [lookupEmail, setLookupEmail] = useState(user?.email || "");
+  const [lookupCode, setLookupCode] = useState("");
+  const [lookupNotice, setLookupNotice] = useState("");
   const [lookupBusy, setLookupBusy] = useState(false);
   const [lookupError, setLookupError] = useState("");
 
@@ -224,7 +237,6 @@ export function OnlineAccessPaymentCard({
           "/online-access/payment-requests/status",
           {
             paymentReference: activeRequest.paymentReference,
-            email: activeRequest.email,
             statusToken: activeRequest.statusToken || undefined,
           },
           "POST",
@@ -242,8 +254,13 @@ export function OnlineAccessPaymentCard({
               : `Current status: ${merged.statusLabel}.`,
           );
         }
-      } catch {
-        // Keep current displayed state if offline/transient error during silent poll
+      } catch (err) {
+        if (!silent) {
+          const apiErr = err as Error & { status?: number; data?: Record<string, unknown> };
+          if (apiErr.status === 403 || apiErr.data?.code === "STATUS_VERIFICATION_REQUIRED") {
+            toast("Please verify your email under Check payment status to refresh this payment.");
+          }
+        }
       } finally {
         if (!silent) setRefreshingStatus(false);
       }
@@ -296,60 +313,137 @@ export function OnlineAccessPaymentCard({
     }
   };
 
-  const handleSubmitPaymentRequest = async () => {
+  const handleSubmitPaymentRequest = async (confirmAlreadyTransferred = false) => {
     setEmailTouched(true);
     setSubmitError("");
-    if (!emailValid || !isSelectedAvailable || submitting) return;
+    if (submitting) return;
+    if (!confirmAlreadyTransferred && (!emailValid || !isSelectedAvailable || !bank || !activeOption.priceMinor)) {
+      return;
+    }
+
+    const targetEmail = confirmAlreadyTransferred && pendingMismatch ? pendingMismatch.email : cleanEmail;
+    const targetCountry = confirmAlreadyTransferred && pendingMismatch ? pendingMismatch.country : activeOption.country;
+    const displayedBankAccountId =
+      confirmAlreadyTransferred && pendingMismatch
+        ? pendingMismatch.priorBankAccountId
+        : bank?.id;
+    const displayedAmountMinor =
+      confirmAlreadyTransferred && pendingMismatch
+        ? pendingMismatch.priorAmountMinor
+        : activeOption.priceMinor ?? undefined;
 
     setSubmitting(true);
     try {
-      const idempotencyKey = getOrCreateAttemptKey(cleanEmail, activeOption.country);
+      const idempotencyKey = getOrCreateAttemptKey(targetEmail, targetCountry);
       const created = await api<GuestPaymentRequestState>(
         "/online-access/payment-requests",
         {
-          email: cleanEmail,
-          country: activeOption.country,
+          email: targetEmail,
+          country: targetCountry,
           idempotencyKey,
+          displayedBankAccountId,
+          displayedAmountMinor,
+          ...(confirmAlreadyTransferred ? { confirmAlreadyTransferred: true } : {}),
         },
         "POST",
       );
+      setPendingMismatch(null);
       setActiveRequest(created);
       writeStoredPayment(created);
       setWhatsappOpened(false);
       toast(`Payment request ${created.paymentReference} saved.`);
     } catch (err) {
-      setSubmitError((err as Error).message || "Could not save your payment request. Please try again.");
+      const apiErr = err as Error & { status?: number; data?: Record<string, unknown> };
+      if (
+        !confirmAlreadyTransferred &&
+        apiErr.status === 409 &&
+        apiErr.data?.code === "PAYMENT_DETAILS_CHANGED" &&
+        bank &&
+        activeOption.priceMinor
+      ) {
+        setPendingMismatch({
+          email: cleanEmail,
+          country: activeOption.country,
+          priorBankAccountId: bank.id,
+          priorBankLabel: `${bank.bankName} · ${bank.accountNumber}`,
+          priorAmountMinor: activeOption.priceMinor,
+          priorFormattedAmount: formattedAmount,
+          previousAccountValid: apiErr.data?.previousAccountValid !== false,
+          message:
+            apiErr.message ||
+            "Payment details were updated after you opened this page.",
+        });
+        void refreshConfig();
+      } else {
+        setSubmitError(apiErr.message || "Could not save your payment request. Please try again.");
+      }
     } finally {
       setSubmitting(false);
     }
   };
 
-  const handleLookupStatus = async (e: FormEvent) => {
+  const handleRequestStatusRecovery = async (e: FormEvent) => {
     e.preventDefault();
     setLookupError("");
-    const ref = lookupRef.trim().toUpperCase();
+    setLookupNotice("");
     const em = lookupEmail.trim().toLowerCase();
-    if (ref.length < 6) {
-      setLookupError("Enter your payment reference (e.g. BLT-DIG-...).");
-      return;
-    }
+    const ref = lookupRef.trim().toUpperCase();
     if (!EMAIL_RE.test(em)) {
       setLookupError("Enter the email address used for your payment.");
       return;
     }
     setLookupBusy(true);
     try {
+      const res = await api<{ ok: boolean; message: string }>(
+        "/online-access/payment-requests/recovery/request",
+        {
+          email: em,
+          ...(ref.length >= 6 ? { paymentReference: ref } : {}),
+        },
+        "POST",
+      );
+      setLookupNotice(
+        res.message ||
+          "If a matching payment request exists for that email address, we have sent a 6-digit verification code.",
+      );
+      setLookupCode("");
+      setLookupStep("verify");
+    } catch (err) {
+      setLookupError((err as Error).message || "Could not send a verification code right now.");
+    } finally {
+      setLookupBusy(false);
+    }
+  };
+
+  const handleVerifyStatusRecovery = async (e: FormEvent) => {
+    e.preventDefault();
+    setLookupError("");
+    const em = lookupEmail.trim().toLowerCase();
+    const code = lookupCode.replace(/\D/g, "");
+    if (!EMAIL_RE.test(em)) {
+      setLookupError("Enter the email address used for your payment.");
+      return;
+    }
+    if (code.length !== 6) {
+      setLookupError("Enter the 6-digit verification code sent to your email.");
+      return;
+    }
+    setLookupBusy(true);
+    try {
       const found = await api<GuestPaymentRequestState>(
-        "/online-access/payment-requests/status",
-        { paymentReference: ref, email: em },
+        "/online-access/payment-requests/recovery/verify",
+        { email: em, code },
         "POST",
       );
       setActiveRequest(found);
       writeStoredPayment(found);
       setShowStatusLookup(false);
+      setLookupStep("request");
+      setLookupCode("");
+      setLookupNotice("");
       toast(`Loaded payment ${found.paymentReference}.`);
     } catch (err) {
-      setLookupError((err as Error).message || "No matching payment request found.");
+      setLookupError((err as Error).message || "Invalid or expired verification code.");
     } finally {
       setLookupBusy(false);
     }
@@ -676,6 +770,7 @@ export function OnlineAccessPaymentCard({
                   setSelectedCountry(opt.country);
                   setCopiedKey("");
                   setSubmitError("");
+                  setPendingMismatch(null);
                 }}
               >
                 <span>{opt.countryName}</span>
@@ -866,6 +961,42 @@ export function OnlineAccessPaymentCard({
               </p>
             )}
 
+            {pendingMismatch && (
+              <div className="notice" role="alert" data-testid="oa-payment-details-changed">
+                <AlertCircle size={18} aria-hidden="true" />
+                <div style={{ display: "grid", gap: "8px" }}>
+                  <strong>Payment details were just updated</strong>
+                  <p style={{ margin: 0 }}>{pendingMismatch.message}</p>
+                  <div className="actions" style={{ marginTop: "2px" }}>
+                    {pendingMismatch.previousAccountValid && (
+                      <button
+                        type="button"
+                        className="button small"
+                        disabled={submitting}
+                        onClick={() => void handleSubmitPaymentRequest(true)}
+                      >
+                        {submitting
+                          ? "Saving..."
+                          : `I already transferred ${pendingMismatch.priorFormattedAmount} — Save for verification`}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="button outline small"
+                      disabled={submitting}
+                      onClick={() => {
+                        clearAttemptKey(pendingMismatch.email, pendingMismatch.country);
+                        setPendingMismatch(null);
+                        setSubmitError("");
+                      }}
+                    >
+                      Use updated payment details
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+
             <div className="oa-receipt-reminder">
               <Paperclip size={16} aria-hidden="true" />
               <span>
@@ -949,42 +1080,92 @@ export function OnlineAccessPaymentCard({
       </div>
 
       {showStatusLookup && (
-        <form className="oa-lookup-form" onSubmit={handleLookupStatus}>
-          <div className="oa-lookup-fields">
-            <label className="oa-email-label">
-              <span>Payment reference</span>
-              <input
-                type="text"
-                placeholder="BLT-DIG-20261217-XXXXXX"
-                value={lookupRef}
-                onChange={(e) => setLookupRef(e.target.value)}
-                required
-              />
-            </label>
-            <label className="oa-email-label">
-              <span>Email address</span>
-              <input
-                type="email"
-                placeholder="you@example.com"
-                value={lookupEmail}
-                onChange={(e) => setLookupEmail(e.target.value)}
-                required
-              />
-            </label>
-          </div>
-          {lookupError && (
-            <p className="oa-field-error" role="alert">
-              {lookupError}
-            </p>
-          )}
-          <button
-            type="submit"
-            className="button outline small"
-            disabled={lookupBusy}
-          >
-            {lookupBusy ? "Checking..." : "Check Verification Status"}
-          </button>
-        </form>
+        lookupStep === "request" ? (
+          <form className="oa-lookup-form" onSubmit={handleRequestStatusRecovery}>
+            <div className="oa-lookup-fields">
+              <label className="oa-email-label">
+                <span>Email address *</span>
+                <input
+                  type="email"
+                  placeholder="you@example.com"
+                  value={lookupEmail}
+                  onChange={(e) => setLookupEmail(e.target.value)}
+                  required
+                />
+              </label>
+              <label className="oa-email-label">
+                <span>Payment reference (optional)</span>
+                <input
+                  type="text"
+                  placeholder="BLT-DIG-20261217-XXXXXX"
+                  value={lookupRef}
+                  onChange={(e) => setLookupRef(e.target.value)}
+                />
+              </label>
+            </div>
+            {lookupError && (
+              <p className="oa-field-error" role="alert">
+                {lookupError}
+              </p>
+            )}
+            <button
+              type="submit"
+              className="button outline small"
+              disabled={lookupBusy}
+            >
+              {lookupBusy ? "Sending code..." : "Email 6-Digit Verification Code"}
+            </button>
+          </form>
+        ) : (
+          <form className="oa-lookup-form" onSubmit={handleVerifyStatusRecovery}>
+            {lookupNotice && (
+              <p className="oa-payment-sub" role="status" style={{ margin: 0 }}>
+                {lookupNotice}
+              </p>
+            )}
+            <div className="oa-lookup-fields">
+              <label className="oa-email-label">
+                <span>6-digit verification code *</span>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  maxLength={6}
+                  placeholder="123456"
+                  value={lookupCode}
+                  onChange={(e) => setLookupCode(e.target.value.replace(/\D/g, "").slice(0, 6))}
+                  required
+                />
+              </label>
+            </div>
+            {lookupError && (
+              <p className="oa-field-error" role="alert">
+                {lookupError}
+              </p>
+            )}
+            <div className="actions">
+              <button
+                type="submit"
+                className="button small"
+                disabled={lookupBusy || lookupCode.length !== 6}
+              >
+                {lookupBusy ? "Verifying..." : "Verify & Check Status"}
+              </button>
+              <button
+                type="button"
+                className="button outline small"
+                disabled={lookupBusy}
+                onClick={() => {
+                  setLookupStep("request");
+                  setLookupError("");
+                  setLookupCode("");
+                }}
+              >
+                Send new code
+              </button>
+            </div>
+          </form>
+        )
       )}
     </div>
   );

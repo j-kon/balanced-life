@@ -28,11 +28,13 @@ import {
   manualVerifyAndActivateOnlineAccess,
   normalizeWhatsappDigits,
   pruneExpiredBankTransferReceipts,
+  requestGuestPaymentStatusRecovery,
   resolveBankAccountRail,
   reviewBankTransferAction,
   submitBankTransferProof,
   verifyAndActivateBankTransfer,
   verifyBulkOrderAccess,
+  verifyGuestPaymentStatusRecovery,
   type BankAccountRail,
   type PaymentCountry,
   type PaymentCurrency,
@@ -61,6 +63,9 @@ export function registerBankTransferRoutes(router: EdgeRouter, sql: SqlClient) {
         country: z.enum(["NG", "US", "GB"]).default("NG"),
         customerName: z.string().trim().max(120).optional(),
         idempotencyKey: z.string().trim().max(160).optional(),
+        displayedBankAccountId: z.coerce.number().int().positive().optional(),
+        displayedAmountMinor: z.coerce.number().int().positive().optional(),
+        confirmAlreadyTransferred: z.boolean().optional(),
       })
       .parse(ctx.body);
 
@@ -69,6 +74,10 @@ export function registerBankTransferRoutes(router: EdgeRouter, sql: SqlClient) {
       country: data.country,
       customerName: data.customerName,
       idempotencyKey: data.idempotencyKey,
+      displayedBankAccountId: data.displayedBankAccountId,
+      displayedAmountMinor: data.displayedAmountMinor,
+      confirmAlreadyTransferred: data.confirmAlreadyTransferred,
+      user: ctx.user,
       ip: ctx.ip,
     });
 
@@ -83,11 +92,10 @@ export function registerBankTransferRoutes(router: EdgeRouter, sql: SqlClient) {
   router.get("/api/v1/online-access/payment-requests/status", async (ctx) => {
     const reference = (ctx.query.get("reference") || "").trim();
     const token = (ctx.query.get("token") || "").trim();
-    const email = (ctx.query.get("email") || "").trim();
     return await lookupGuestOnlineAccessPaymentStatus(sql, {
       paymentReference: reference,
       statusToken: token || undefined,
-      email: email || undefined,
+      user: ctx.user,
       ip: ctx.ip,
     });
   });
@@ -96,15 +104,42 @@ export function registerBankTransferRoutes(router: EdgeRouter, sql: SqlClient) {
     const data = z
       .object({
         paymentReference: z.string().trim().min(6).max(80),
-        email: z.email().max(254).optional(),
         statusToken: z.string().trim().max(200).optional(),
       })
       .parse(ctx.body);
 
     return await lookupGuestOnlineAccessPaymentStatus(sql, {
       paymentReference: data.paymentReference,
-      email: data.email,
       statusToken: data.statusToken,
+      user: ctx.user,
+      ip: ctx.ip,
+    });
+  });
+
+  router.post("/api/v1/online-access/payment-requests/recovery/request", async (ctx) => {
+    const data = z
+      .object({
+        email: z.email().max(254),
+        paymentReference: z.string().trim().max(80).optional(),
+      })
+      .parse(ctx.body);
+    return await requestGuestPaymentStatusRecovery(sql, ctx.config, {
+      email: data.email,
+      paymentReference: data.paymentReference,
+      ip: ctx.ip,
+    });
+  });
+
+  router.post("/api/v1/online-access/payment-requests/recovery/verify", async (ctx) => {
+    const data = z
+      .object({
+        email: z.email().max(254),
+        code: z.string().trim().min(6).max(12),
+      })
+      .parse(ctx.body);
+    return await verifyGuestPaymentStatusRecovery(sql, {
+      email: data.email,
+      code: data.code,
       ip: ctx.ip,
     });
   });

@@ -5,6 +5,7 @@ export class HttpError extends Error {
   constructor(
     public statusCode: number,
     message: string,
+    public details?: Record<string, unknown>,
   ) {
     super(message);
   }
@@ -21,7 +22,10 @@ export function handleError(
       .send({ message: error.issues.map((i) => i.message).join(" ") });
   }
   if (error instanceof HttpError) {
-    return reply.code(error.statusCode).send({ message: error.message });
+    return reply.code(error.statusCode).send({
+      message: error.message,
+      ...(error.details ? error.details : {}),
+    });
   }
   const err = error as Error & { code?: string; statusCode?: number };
   if (err.code?.includes("SQLITE_CONSTRAINT_UNIQUE")) {

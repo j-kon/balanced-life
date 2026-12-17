@@ -110,6 +110,20 @@ export const getEnvConfig = () => {
   const vapidSubject =
     process.env.VAPID_SUBJECT?.trim() || "mailto:cossyteensconsult@gmail.com";
 
+  const bankTransferPilotMode = process.env.BANK_TRANSFER_PILOT_MODE === "true";
+  const bankTransferAllowedUserIds = new Set(
+    (process.env.BANK_TRANSFER_ALLOWED_USER_IDS || "")
+      .split(",")
+      .map((s) => Number(s.trim()))
+      .filter((n) => Number.isInteger(n) && n > 0),
+  );
+  const bankTransferAllowedEmails = new Set(
+    (process.env.BANK_TRANSFER_ALLOWED_EMAILS || "")
+      .split(",")
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean),
+  );
+
   return {
     environment,
     isProduction: environment === "production",
@@ -120,6 +134,9 @@ export const getEnvConfig = () => {
     adminMfaEncryptionKey,
     adminSessionIdleMinutes,
     adminSessionMaxHours,
+    bankTransferPilotMode,
+    bankTransferAllowedUserIds,
+    bankTransferAllowedEmails,
     email: {
       configured: emailConfigured,
       provider: emailProvider,
@@ -156,3 +173,35 @@ export const getEnvConfig = () => {
     },
   };
 };
+
+export function isBankTransferAllowedForUser(
+  config: ReturnType<typeof getEnvConfig>,
+  user?: { id: number; email: string } | null,
+): boolean {
+  const pilotMode = Boolean(config.bankTransferPilotMode);
+  const allowedIds = config.bankTransferAllowedUserIds;
+  const allowedEmails = config.bankTransferAllowedEmails;
+  const hasIdAllowlist = Boolean(allowedIds && allowedIds.size > 0);
+  const hasEmailAllowlist = Boolean(allowedEmails && allowedEmails.size > 0);
+
+  if (pilotMode) {
+    if (!user || !Number.isInteger(user.id) || user.id <= 0 || !hasIdAllowlist) {
+      return false;
+    }
+    if (!allowedIds.has(user.id)) return false;
+    if (hasEmailAllowlist) {
+      const normalized = (user.email || "").trim().toLowerCase();
+      if (!normalized || !allowedEmails.has(normalized)) return false;
+    }
+    return true;
+  }
+
+  if (!hasIdAllowlist && !hasEmailAllowlist) return true;
+  if (!user || !Number.isInteger(user.id) || user.id <= 0) return false;
+  if (hasIdAllowlist && !allowedIds.has(user.id)) return false;
+  if (hasEmailAllowlist) {
+    const normalized = (user.email || "").trim().toLowerCase();
+    if (!normalized || !allowedEmails.has(normalized)) return false;
+  }
+  return true;
+}

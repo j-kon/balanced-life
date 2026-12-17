@@ -1,5 +1,5 @@
-import { createHash, createHmac, randomBytes, randomInt } from "node:crypto";
-import { and, desc, eq, gt, sql } from "drizzle-orm";
+import { createHash, createHmac, randomBytes, randomInt, timingSafeEqual } from "node:crypto";
+import { and, desc, eq, gt, like, sql } from "drizzle-orm";
 import type { Store } from "../db.js";
 import * as schema from "../schema.js";
 import { HttpError } from "../errors.js";
@@ -7,7 +7,9 @@ import { hashPassword, logAdminAudit, type PublicAdmin } from "../auth.js";
 import { getAppSettings } from "./settings.js";
 import { computeDigitalTermWindow } from "./commerce.js";
 import { enqueueEmail } from "./emailQueue.js";
-import { getEnvConfig } from "../config.js";
+import { getEnvConfig, isBankTransferAllowedForUser } from "../config.js";
+import type { EmailService } from "./email.js";
+import { renderEmailTemplate } from "./emailTemplates.js";
 
 export type PaymentCountry = "NG" | "US" | "GB";
 export type PaymentCurrency = "NGN" | "USD" | "GBP";
@@ -40,6 +42,13 @@ export const ACCOUNT_RAIL_LABELS: Record<BankAccountRail, string> = {
 
 function sha256Hex(input: string): string {
   return createHash("sha256").update(input).digest("hex");
+}
+
+function safeEqualStrings(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, "utf8");
+  const bufB = Buffer.from(b, "utf8");
+  if (bufA.length !== bufB.length) return false;
+  return timingSafeEqual(bufA, bufB);
 }
 
 function randomTokenHex(bytes = 24): string {
@@ -222,13 +231,30 @@ export function getDigitalPriceForCurrency(
   settings: ReturnType<typeof getAppSettings>,
   currency: PaymentCurrency,
 ): number | null {
-  if (currency === "NGN") return settings.digitalEditionPriceKobo || 350000;
-  if (currency === "USD") return settings.digitalPriceUsdCents || 500;
-  return settings.digitalPriceGbpPence || 400;
+  if (currency === "NGN") {
+    return settings.digitalEditionPriceKobo > 0 ? settings.digitalEditionPriceKobo : 350000;
+  }
+  if (currency === "USD") {
+    return settings.digitalPriceUsdCents && settings.digitalPriceUsdCents > 0
+      ? settings.digitalPriceUsdCents
+      : null;
+  }
+  return settings.digitalPriceGbpPence && settings.digitalPriceGbpPence > 0
+    ? settings.digitalPriceGbpPence
+    : null;
 }
 
-export function buildOnlineAccessPaymentConfigLocal(store: Store) {
+export function buildOnlineAccessPaymentConfigLocal(
+  store: Store,
+  user?: { id: number; email: string } | null,
+) {
   const settings = getAppSettings(store);
+  const envCfg = getEnvConfig();
+  const eligible =
+    settings.digitalEditionAvailability === "available" &&
+    settings.bankTransferEnabled &&
+    isBankTransferAllowedForUser(envCfg, user ?? null);
+
   const allAccounts = store.db
     .select()
     .from(schema.bankAccounts)
@@ -246,7 +272,7 @@ export function buildOnlineAccessPaymentConfigLocal(store: Store) {
     const matching = allAccounts.find(
       (a) => a.country === country && a.currency === currency && isBankAccountComplete(a, priceMinor),
     );
-    const available = Boolean(settings.bankTransferEnabled && matching && priceMinor && priceMinor > 0);
+    const available = Boolean(eligible && matching && priceMinor && priceMinor > 0);
     return {
       country,
       countryName: COUNTRY_NAME_MAP[country],
@@ -279,13 +305,77 @@ export function buildOnlineAccessPaymentConfigLocal(store: Store) {
 
   const anyAvailable = countries.some((c) => c.available);
   return {
-    enabled: Boolean(settings.bankTransferEnabled && anyAvailable),
+    enabled: Boolean(eligible && anyAvailable),
     defaultCountry: "NG" as const,
     durationMonths: settings.digitalAccessDurationMonths || 12,
     whatsappNumber: settings.whatsappSupportNumber || "+2349055002143",
     whatsappDisplay,
     whatsappDigits,
     countries,
+  };
+}
+
+function formatGuestPaymentResponseLocal(params: {
+  reused: boolean;
+  payment: typeof schema.bankTransferPayments.$inferSelect;
+  bankAccount: ReturnType<typeof formatBankAccountRow>;
+  statusToken?: string;
+  whatsappDigits: string;
+  whatsappDisplay: string;
+}) {
+  const { payment, bankAccount, whatsappDigits, whatsappDisplay } = params;
+  const currency = (payment.currency || bankAccount.currency || "NGN") as PaymentCurrency;
+  const rawCountry = String(payment.paymentCountry || bankAccount.country || "").toUpperCase();
+  const country = (
+    rawCountry === "NG" || rawCountry === "US" || rawCountry === "GB"
+      ? rawCountry
+      : CURRENCY_COUNTRY_MAP[currency] || "NG"
+  ) as PaymentCountry;
+  const email = payment.customerEmail.trim().toLowerCase();
+  const expectedAmountMinor = payment.expectedAmountKobo;
+  const formattedAmount = formatCurrencyAmount(expectedAmountMinor, currency);
+  const statusInfo = mapCustomerStatus(payment.status);
+  const whatsappMessage = buildGuestWhatsAppMessage({
+    email,
+    paymentReference: payment.paymentReference,
+    countryName: COUNTRY_NAME_MAP[country],
+    currency,
+    formattedAmount,
+  });
+
+  return {
+    reused: params.reused,
+    paymentId: payment.id,
+    paymentReference: payment.paymentReference,
+    status: statusInfo.displayStatus,
+    statusLabel: statusInfo.statusLabel,
+    rawStatus: payment.status,
+    ...(params.statusToken ? { statusToken: params.statusToken } : {}),
+    email,
+    country,
+    countryName: COUNTRY_NAME_MAP[country],
+    currency,
+    expectedAmountMinor,
+    formattedAmount,
+    bankAccount: {
+      id: bankAccount.id,
+      bankName: bankAccount.bankName,
+      accountName: bankAccount.accountName,
+      accountNumber: bankAccount.accountNumber,
+      accountType: bankAccount.accountType || bankAccount.accountRailLabel,
+    },
+    createdAt: payment.createdAt,
+    verifiedAt: payment.verifiedAt ?? null,
+    receiptNumber: payment.receiptNumber ?? null,
+    clarificationMessage:
+      statusInfo.displayStatus === "clarification_requested"
+        ? payment.clarificationMessage || ""
+        : "",
+    rejectionReason:
+      statusInfo.displayStatus === "rejected" ? payment.rejectionReason || "" : "",
+    whatsappMessage,
+    whatsappUrl: `https://wa.me/${whatsappDigits}?text=${encodeURIComponent(whatsappMessage)}`,
+    whatsappDisplay,
   };
 }
 
@@ -296,6 +386,11 @@ export function createGuestPaymentRequestLocal(
     country: PaymentCountry;
     customerName?: string;
     idempotencyKey?: string;
+    displayedBankAccountId?: number;
+    displayedAmountMinor?: number;
+    confirmAlreadyTransferred?: boolean;
+    user?: { id: number; email: string } | null;
+    ip?: string;
   },
 ) {
   const email = params.email.trim().toLowerCase();
@@ -304,14 +399,113 @@ export function createGuestPaymentRequestLocal(
   }
   const country = params.country;
   const currency = COUNTRY_CURRENCY_MAP[country];
+
+  const envCfg = getEnvConfig();
+  if (!isBankTransferAllowedForUser(envCfg, params.user ?? null)) {
+    throw new HttpError(
+      403,
+      "Direct bank transfer checkout is currently restricted to authorized accounts.",
+    );
+  }
+
+  const cleanIdem = (params.idempotencyKey || "").trim();
+  if (cleanIdem && cleanIdem.length < 16) {
+    throw new HttpError(400, "Invalid payment attempt idempotency key.");
+  }
+  const idemHash = cleanIdem ? sha256Hex(`guest-oa-req:${email}:${country}:${cleanIdem}`) : "";
+
+  const nowIso = new Date().toISOString();
+  const dateCompact = nowIso.slice(0, 10).replace(/-/g, "");
+  const oneHourAgo = new Date(Date.now() - 3600_000).toISOString();
+  const ipHash = sha256Hex(`guest-pay-ip:${params.ip || "unknown"}`);
+  const emailActorKey = `guest_payment_request:${sha256Hex(`guest-pay-email:${email}`)}`;
+
   const settings = getAppSettings(store);
-  if (!settings.bankTransferEnabled) {
+  const whatsappDigits = (settings.whatsappSupportNumber || "+2349055002143")
+    .replace(/\D/g, "") || "2349055002143";
+  const whatsappDisplay = settings.whatsappSupportDisplay || "0905 500 2143";
+
+  // 1. Exact idempotency key replay FIRST — always returns the ORIGINAL saved payment & bank account
+  if (idemHash) {
+    const byKey = store.db
+      .select()
+      .from(schema.bankTransferPayments)
+      .where(eq(schema.bankTransferPayments.idempotencyKeyHash, idemHash))
+      .get();
+    if (byKey) {
+      const savedAccountRow = store.db
+        .select()
+        .from(schema.bankAccounts)
+        .where(eq(schema.bankAccounts.id, byKey.bankAccountId))
+        .get();
+      if (!savedAccountRow) {
+        throw new HttpError(500, "Original receiving bank account record could not be loaded.");
+      }
+      const freshToken = randomTokenHex(24);
+      store.db
+        .update(schema.bankTransferPayments)
+        .set({ statusTokenHash: sha256Hex(freshToken), updatedAt: nowIso })
+        .where(eq(schema.bankTransferPayments.id, byKey.id))
+        .run();
+      return formatGuestPaymentResponseLocal({
+        reused: true,
+        payment: byKey,
+        bankAccount: formatBankAccountRow(savedAccountRow),
+        statusToken: freshToken,
+        whatsappDigits,
+        whatsappDisplay,
+      });
+    }
+  }
+
+  // 2. Abuse rate limits (per IP & per email)
+  const ipRateCount =
+    store.db
+      .select({ cnt: sql<number>`count(*)` })
+      .from(schema.bankTransferRateEvents)
+      .where(
+        and(
+          like(schema.bankTransferRateEvents.actorKey, "guest_payment_request:%"),
+          eq(schema.bankTransferRateEvents.ipHash, ipHash),
+          gt(schema.bankTransferRateEvents.createdAt, oneHourAgo),
+        ),
+      )
+      .get()?.cnt ?? 0;
+  if (Number(ipRateCount) >= 15) {
+    throw new HttpError(
+      429,
+      "Too many payment requests from this network. Please wait a few minutes and try again.",
+    );
+  }
+  const emailRateCount =
+    store.db
+      .select({ cnt: sql<number>`count(*)` })
+      .from(schema.bankTransferRateEvents)
+      .where(
+        and(
+          eq(schema.bankTransferRateEvents.actorKey, emailActorKey),
+          gt(schema.bankTransferRateEvents.createdAt, oneHourAgo),
+        ),
+      )
+      .get()?.cnt ?? 0;
+  if (Number(emailRateCount) >= 8) {
+    throw new HttpError(
+      429,
+      "Too many payment requests for this email address. Please check your existing payment status or wait a few minutes.",
+    );
+  }
+
+  // 3. Enforce availability & bank-transfer enablement consistently with /api/v1/config
+  if (settings.digitalEditionAvailability !== "available" || !settings.bankTransferEnabled) {
     throw new HttpError(400, "Online Access bank transfer payments are currently paused.");
   }
 
   const priceMinor = getDigitalPriceForCurrency(settings, currency);
   if (!priceMinor || priceMinor <= 0) {
-    throw new HttpError(400, `${COUNTRY_NAME_MAP[country]} (${currency}) pricing is currently unavailable.`);
+    throw new HttpError(
+      400,
+      `${COUNTRY_NAME_MAP[country]} (${currency}) pricing is currently unavailable.`,
+    );
   }
 
   const accounts = store.db
@@ -323,18 +517,94 @@ export function createGuestPaymentRequestLocal(
     .map(formatBankAccountRow);
   const matching = accounts.find((a) => isBankAccountComplete(a, priceMinor));
   if (!matching) {
-    throw new HttpError(400, `${COUNTRY_NAME_MAP[country]} (${currency}) bank transfer account is currently unavailable.`);
+    throw new HttpError(
+      400,
+      `${COUNTRY_NAME_MAP[country]} (${currency}) bank transfer account is currently unavailable.`,
+    );
   }
 
-  const nowIso = new Date().toISOString();
-  const dateCompact = nowIso.slice(0, 10).replace(/-/g, "");
-  const cleanIdem = (params.idempotencyKey || "").trim();
-  const idemHash = cleanIdem ? sha256Hex(`guest-oa-req:${email}:${country}:${cleanIdem}`) : "";
-  const thirtyMinAgo = new Date(Date.now() - 30 * 60_000).toISOString();
-  const formattedAmount = formatCurrencyAmount(priceMinor, currency);
-  const whatsappDigits = (settings.whatsappSupportNumber || "+2349055002143")
-    .replace(/\D/g, "") || "2349055002143";
-  const whatsappDisplay = settings.whatsappSupportDisplay || "0905 500 2143";
+  const currentFormattedAmount = formatCurrencyAmount(priceMinor, currency);
+
+  // 4. Consistency check against originally displayed bank account & amount
+  const hasDisplayedAccount =
+    typeof params.displayedBankAccountId === "number" &&
+    Number.isInteger(params.displayedBankAccountId) &&
+    params.displayedBankAccountId > 0;
+  const hasDisplayedAmount =
+    typeof params.displayedAmountMinor === "number" &&
+    Number.isInteger(params.displayedAmountMinor) &&
+    params.displayedAmountMinor > 0;
+
+  const accountMismatch =
+    hasDisplayedAccount && params.displayedBankAccountId !== matching.id;
+  const amountMismatch =
+    hasDisplayedAmount && params.displayedAmountMinor !== priceMinor;
+
+  let resolvedAccount = matching;
+  let resolvedAmountMinor = priceMinor;
+  let reconciliationNote = "";
+  let isPriorTermsReconciliation = false;
+
+  if (accountMismatch || amountMismatch) {
+    const displayedAccountRow = hasDisplayedAccount
+      ? store.db
+          .select()
+          .from(schema.bankAccounts)
+          .where(
+            and(
+              eq(schema.bankAccounts.id, params.displayedBankAccountId!),
+              eq(schema.bankAccounts.country, country),
+              eq(schema.bankAccounts.currency, currency),
+            ),
+          )
+          .get() ?? null
+      : null;
+
+    if (!params.confirmAlreadyTransferred) {
+      throw new HttpError(
+        409,
+        "Payment details were updated after you opened this page. If you have not transferred yet, use the updated details shown. If you already transferred using the earlier details, confirm below so our team can reconcile your payment.",
+        {
+          code: "PAYMENT_DETAILS_CHANGED",
+          previousAccountValid: hasDisplayedAccount ? Boolean(displayedAccountRow) : true,
+          latest: {
+            country,
+            currency,
+            priceMinor,
+            formattedAmount: currentFormattedAmount,
+            bankAccount: {
+              id: matching.id,
+              bankName: matching.bankName,
+              accountName: matching.accountName,
+              accountNumber: matching.accountNumber,
+              accountType: matching.accountType || matching.accountRailLabel,
+            },
+          },
+        },
+      );
+    }
+
+    if (hasDisplayedAccount) {
+      if (!displayedAccountRow) {
+        throw new HttpError(
+          400,
+          "The previously displayed bank account could not be verified for this country and currency. Please refresh and contact support on WhatsApp with your receipt.",
+        );
+      }
+      resolvedAccount = formatBankAccountRow(displayedAccountRow);
+    }
+    if (hasDisplayedAmount) {
+      if (params.displayedAmountMinor! < 100 || params.displayedAmountMinor! > 100_000_000_00) {
+        throw new HttpError(400, "Invalid previously displayed transfer amount.");
+      }
+      resolvedAmountMinor = params.displayedAmountMinor!;
+    }
+    isPriorTermsReconciliation = true;
+    const resolvedFormattedAmount = formatCurrencyAmount(resolvedAmountMinor, currency);
+    reconciliationNote = `[PRIOR_TERMS_RECONCILIATION] Customer confirmed transfer already sent using prior displayed details (${resolvedFormattedAmount} to ${resolvedAccount.bankName} ${resolvedAccount.accountNumber} [#${resolvedAccount.id}]; current config is ${currentFormattedAmount} / acct #${matching.id}).`;
+  }
+
+  const resolvedFormattedAmount = formatCurrencyAmount(resolvedAmountMinor, currency);
 
   const outcome = store.sqlite.transaction(() => {
     if (idemHash) {
@@ -344,47 +614,27 @@ export function createGuestPaymentRequestLocal(
         .where(eq(schema.bankTransferPayments.idempotencyKeyHash, idemHash))
         .get();
       if (byKey) {
+        const savedAcc = store.db
+          .select()
+          .from(schema.bankAccounts)
+          .where(eq(schema.bankAccounts.id, byKey.bankAccountId))
+          .get();
         const freshToken = randomTokenHex(24);
         store.db
           .update(schema.bankTransferPayments)
           .set({ statusTokenHash: sha256Hex(freshToken), updatedAt: nowIso })
           .where(eq(schema.bankTransferPayments.id, byKey.id))
           .run();
-        return { reused: true, payment: byKey, statusToken: freshToken };
+        return {
+          reused: true,
+          payment: byKey,
+          bankAccount: savedAcc ? formatBankAccountRow(savedAcc) : resolvedAccount,
+          statusToken: freshToken,
+        };
       }
     }
 
-    const openExisting = store.db
-      .select()
-      .from(schema.bankTransferPayments)
-      .where(
-        and(
-          eq(schema.bankTransferPayments.orderKind, "digital_edition"),
-          eq(schema.bankTransferPayments.paymentChannel, "online_access_guest"),
-          sql`lower(${schema.bankTransferPayments.customerEmail}) = ${email}`,
-          eq(schema.bankTransferPayments.paymentCountry, country),
-          eq(schema.bankTransferPayments.bankAccountId, matching.id),
-          eq(schema.bankTransferPayments.expectedAmountKobo, priceMinor),
-          gt(schema.bankTransferPayments.createdAt, thirtyMinAgo),
-        ),
-      )
-      .orderBy(desc(schema.bankTransferPayments.id))
-      .all()
-      .find((r) => ["submitted", "under_verification", "clarification_requested"].includes(r.status));
-
-    if (openExisting) {
-      let statusToken = "";
-      if (!openExisting.statusTokenHash) {
-        statusToken = randomTokenHex(24);
-        store.db
-          .update(schema.bankTransferPayments)
-          .set({ statusTokenHash: sha256Hex(statusToken), updatedAt: nowIso })
-          .where(eq(schema.bankTransferPayments.id, openExisting.id))
-          .run();
-      }
-      return { reused: true, payment: openExisting, statusToken };
-    }
-
+    // Create a new persistent payment request (NEVER deduplicate across different callers by email+country)
     const paymentReference = `BLT-DIG-${dateCompact}-${randomBytes(3).toString("hex").toUpperCase()}`;
     const statusToken = randomTokenHex(24);
     const fallbackName =
@@ -403,13 +653,14 @@ export function createGuestPaymentRequestLocal(
         orderKind: "digital_edition",
         paymentCountry: country,
         paymentChannel: "online_access_guest",
-        bankAccountId: matching.id,
+        bankAccountId: resolvedAccount.id,
         customerName: fallbackName,
         customerEmail: email,
-        expectedAmountKobo: priceMinor,
+        expectedAmountKobo: resolvedAmountMinor,
         currency,
-        submittedAmountKobo: priceMinor,
+        submittedAmountKobo: resolvedAmountMinor,
         status: "submitted",
+        customerNote: reconciliationNote,
         submittedAt: nowIso,
         submissionCount: 1,
         statusTokenHash: sha256Hex(statusToken),
@@ -421,15 +672,28 @@ export function createGuestPaymentRequestLocal(
       .get();
 
     store.db
+      .insert(schema.bankTransferRateEvents)
+      .values({
+        actorKey: emailActorKey,
+        ipHash,
+        createdAt: nowIso,
+      })
+      .run();
+
+    store.db
       .insert(schema.bankTransferAuditEvents)
       .values({
         paymentId: created.id,
         actorType: "reader",
         actorLabel: email,
-        eventType: "guest_payment_requested",
+        eventType: isPriorTermsReconciliation
+          ? "guest_payment_requested_prior_terms"
+          : "guest_payment_requested",
         fromStatus: "",
         toStatus: "submitted",
-        detail: `Guest Online Access payment request created (${country}/${currency}, ${formattedAmount}, ${paymentReference})`,
+        detail: isPriorTermsReconciliation
+          ? `${reconciliationNote} Ref ${paymentReference}`
+          : `Guest Online Access payment request created (${country}/${currency}, ${resolvedFormattedAmount}, ${paymentReference})`,
         createdAt: nowIso,
       })
       .run();
@@ -440,7 +704,7 @@ export function createGuestPaymentRequestLocal(
         requiredPermission: "payments.read",
         category: "payment_request",
         title: "New payment awaiting verification",
-        body: `Online Access (${COUNTRY_NAME_MAP[country]} · ${formattedAmount}) request ${paymentReference} is awaiting bank verification.`,
+        body: `Online Access (${COUNTRY_NAME_MAP[country]} · ${resolvedFormattedAmount}) request ${paymentReference} is awaiting bank verification.${isPriorTermsReconciliation ? " [Prior terms reconciliation]" : ""}`,
         actionUrl: "/payments",
         entityType: "bank_transfer_payment",
         entityId: String(created.id),
@@ -448,62 +712,60 @@ export function createGuestPaymentRequestLocal(
       })
       .run();
 
-    return { reused: false, payment: created, statusToken };
+    return { reused: false, payment: created, bankAccount: resolvedAccount, statusToken };
   })();
 
-  const statusInfo = mapCustomerStatus(outcome.payment.status);
-  const whatsappMessage = buildGuestWhatsAppMessage({
-    email,
-    paymentReference: outcome.payment.paymentReference,
-    countryName: COUNTRY_NAME_MAP[country],
-    currency,
-    formattedAmount,
-  });
-
-  return {
+  return formatGuestPaymentResponseLocal({
     reused: outcome.reused,
-    paymentId: outcome.payment.id,
-    paymentReference: outcome.payment.paymentReference,
-    status: statusInfo.displayStatus,
-    statusLabel: statusInfo.statusLabel,
-    rawStatus: outcome.payment.status,
+    payment: outcome.payment,
+    bankAccount: outcome.bankAccount,
     statusToken: outcome.statusToken,
-    email,
-    country,
-    countryName: COUNTRY_NAME_MAP[country],
-    currency,
-    expectedAmountMinor: priceMinor,
-    formattedAmount,
-    bankAccount: {
-      bankName: matching.bankName,
-      accountName: matching.accountName,
-      accountNumber: matching.accountNumber,
-      accountType: matching.accountType,
-    },
-    createdAt: outcome.payment.createdAt,
-    verifiedAt: outcome.payment.verifiedAt ?? null,
-    receiptNumber: outcome.payment.receiptNumber ?? null,
-    clarificationMessage: outcome.payment.clarificationMessage || "",
-    rejectionReason: outcome.payment.rejectionReason || "",
-    whatsappMessage,
-    whatsappUrl: `https://wa.me/${whatsappDigits}?text=${encodeURIComponent(whatsappMessage)}`,
+    whatsappDigits,
     whatsappDisplay,
-  };
+  });
 }
 
 export function lookupGuestPaymentStatusLocal(
   store: Store,
-  params: { paymentReference: string; email?: string; statusToken?: string },
+  params: {
+    paymentReference: string;
+    statusToken?: string;
+    user?: { id: number; email: string } | null;
+    ip?: string;
+  },
 ) {
   const refClean = params.paymentReference.trim().toUpperCase();
-  const emailClean = (params.email || "").trim().toLowerCase();
   const tokenClean = (params.statusToken || "").trim();
+  const authedEmail = (params.user?.email || "").trim().toLowerCase();
 
   if (refClean.length < 6) {
     throw new HttpError(400, "A valid payment reference is required.");
   }
-  if (!tokenClean && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailClean)) {
-    throw new HttpError(400, "Enter the email address used for this payment.");
+  if (!tokenClean && !authedEmail) {
+    throw new HttpError(
+      403,
+      "A secure status token or verified email recovery code is required to check payment status.",
+      { code: "STATUS_VERIFICATION_REQUIRED" },
+    );
+  }
+
+  const ipHash = sha256Hex(`guest-status-ip:${params.ip || "unknown"}`);
+  const oneHourAgo = new Date(Date.now() - 3600_000).toISOString();
+  const statusRateKey = `guest_status_lookup:${sha256Hex(refClean)}`;
+  const rateCount =
+    store.db
+      .select({ cnt: sql<number>`count(*)` })
+      .from(schema.bankTransferRateEvents)
+      .where(
+        and(
+          like(schema.bankTransferRateEvents.actorKey, "guest_status_lookup:%"),
+          eq(schema.bankTransferRateEvents.ipHash, ipHash),
+          gt(schema.bankTransferRateEvents.createdAt, oneHourAgo),
+        ),
+      )
+      .get()?.cnt ?? 0;
+  if (Number(rateCount) >= 30) {
+    throw new HttpError(429, "Too many status lookup attempts. Please wait a few minutes.");
   }
 
   const row = store.db
@@ -517,13 +779,25 @@ export function lookupGuestPaymentStatusLocal(
     )
     .get();
   if (!row) {
+    store.db
+      .insert(schema.bankTransferRateEvents)
+      .values({ actorKey: statusRateKey, ipHash, createdAt: new Date().toISOString() })
+      .run();
     throw new HttpError(404, "No matching payment request was found for those details.");
   }
 
   const rowEmail = row.customerEmail.trim().toLowerCase();
-  const tokenMatch = Boolean(tokenClean && row.statusTokenHash && row.statusTokenHash === sha256Hex(tokenClean));
-  const emailMatch = Boolean(emailClean && rowEmail && emailClean === rowEmail);
-  if (!tokenMatch && !emailMatch) {
+  const tokenMatch = Boolean(
+    tokenClean &&
+      row.statusTokenHash &&
+      safeEqualStrings(row.statusTokenHash, sha256Hex(tokenClean)),
+  );
+  const authedOwnerMatch = Boolean(authedEmail && rowEmail && authedEmail === rowEmail);
+  if (!tokenMatch && !authedOwnerMatch) {
+    store.db
+      .insert(schema.bankTransferRateEvents)
+      .values({ actorKey: statusRateKey, ipHash, createdAt: new Date().toISOString() })
+      .run();
     throw new HttpError(404, "No matching payment request was found for those details.");
   }
 
@@ -532,52 +806,345 @@ export function lookupGuestPaymentStatusLocal(
     .from(schema.bankAccounts)
     .where(eq(schema.bankAccounts.id, row.bankAccountId))
     .get();
+  if (!account) {
+    throw new HttpError(500, "Original receiving bank account record could not be loaded.");
+  }
   const settings = getAppSettings(store);
-  const currency = (row.currency || "NGN") as PaymentCurrency;
-  const country = (row.paymentCountry || CURRENCY_COUNTRY_MAP[currency] || "NG") as PaymentCountry;
-  const formattedAmount = formatCurrencyAmount(row.expectedAmountKobo, currency);
-  const statusInfo = mapCustomerStatus(row.status);
   const whatsappDigits = (settings.whatsappSupportNumber || "+2349055002143")
     .replace(/\D/g, "") || "2349055002143";
   const whatsappDisplay = settings.whatsappSupportDisplay || "0905 500 2143";
-  const whatsappMessage = buildGuestWhatsAppMessage({
-    email: rowEmail,
-    paymentReference: row.paymentReference,
-    countryName: COUNTRY_NAME_MAP[country],
-    currency,
-    formattedAmount,
-  });
 
-  return {
-    paymentReference: row.paymentReference,
-    status: statusInfo.displayStatus,
-    statusLabel: statusInfo.statusLabel,
-    rawStatus: row.status,
-    email: rowEmail,
-    country,
-    countryName: COUNTRY_NAME_MAP[country],
-    currency,
-    expectedAmountMinor: row.expectedAmountKobo,
-    formattedAmount,
-    bankAccount: account
-      ? {
-          bankName: account.bankName,
-          accountName: account.accountName,
-          accountNumber: account.accountNumber,
-          accountType: account.accountType,
-        }
-      : undefined,
-    createdAt: row.createdAt,
-    verifiedAt: row.verifiedAt ?? null,
-    receiptNumber: row.receiptNumber ?? null,
-    clarificationMessage:
-      statusInfo.displayStatus === "clarification_requested" ? row.clarificationMessage || "" : "",
-    rejectionReason:
-      statusInfo.displayStatus === "rejected" ? row.rejectionReason || "" : "",
-    whatsappMessage,
-    whatsappUrl: `https://wa.me/${whatsappDigits}?text=${encodeURIComponent(whatsappMessage)}`,
+  return formatGuestPaymentResponseLocal({
+    reused: false,
+    payment: row,
+    bankAccount: formatBankAccountRow(account),
+    whatsappDigits,
     whatsappDisplay,
+  });
+}
+
+export async function requestGuestPaymentStatusRecoveryLocal(
+  store: Store,
+  emailService: EmailService,
+  params: {
+    email: string;
+    paymentReference?: string;
+    ip?: string;
+    appOrigin?: string;
+  },
+) {
+  const email = params.email.trim().toLowerCase();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    throw new HttpError(400, "Enter a valid email address.");
+  }
+  const refClean = (params.paymentReference || "").trim().toUpperCase();
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const oneHourAgo = new Date(nowMs - 3600_000).toISOString();
+  const ipHash = sha256Hex(`guest-status-rec-ip:${params.ip || "unknown"}`);
+  const emailActorKey = `guest_status_recovery:${sha256Hex(email)}`;
+
+  const ipRateCount =
+    store.db
+      .select({ cnt: sql<number>`count(*)` })
+      .from(schema.bankTransferRateEvents)
+      .where(
+        and(
+          like(schema.bankTransferRateEvents.actorKey, "guest_status_recovery:%"),
+          eq(schema.bankTransferRateEvents.ipHash, ipHash),
+          gt(schema.bankTransferRateEvents.createdAt, oneHourAgo),
+        ),
+      )
+      .get()?.cnt ?? 0;
+  if (Number(ipRateCount) >= 15) {
+    throw new HttpError(429, "Too many verification code requests. Please wait a few minutes.");
+  }
+  const emailRateCount =
+    store.db
+      .select({ cnt: sql<number>`count(*)` })
+      .from(schema.bankTransferRateEvents)
+      .where(
+        and(
+          eq(schema.bankTransferRateEvents.actorKey, emailActorKey),
+          gt(schema.bankTransferRateEvents.createdAt, oneHourAgo),
+        ),
+      )
+      .get()?.cnt ?? 0;
+  if (Number(emailRateCount) >= 5) {
+    throw new HttpError(
+      429,
+      "Too many verification codes requested for this email. Please wait a few minutes.",
+    );
+  }
+
+  store.db
+    .insert(schema.bankTransferRateEvents)
+    .values({ actorKey: emailActorKey, ipHash, createdAt: nowIso })
+    .run();
+
+  const neutral = {
+    ok: true,
+    expiresInSeconds: 600,
+    message:
+      "If a matching payment request exists for that email address, we have sent a 6-digit verification code.",
   };
+
+  const payment = refClean
+    ? store.db
+        .select()
+        .from(schema.bankTransferPayments)
+        .where(
+          and(
+            eq(schema.bankTransferPayments.orderKind, "digital_edition"),
+            sql`lower(${schema.bankTransferPayments.customerEmail}) = ${email}`,
+            sql`upper(${schema.bankTransferPayments.paymentReference}) = ${refClean}`,
+          ),
+        )
+        .orderBy(desc(schema.bankTransferPayments.id))
+        .get()
+    : store.db
+        .select()
+        .from(schema.bankTransferPayments)
+        .where(
+          and(
+            eq(schema.bankTransferPayments.orderKind, "digital_edition"),
+            sql`lower(${schema.bankTransferPayments.customerEmail}) = ${email}`,
+          ),
+        )
+        .orderBy(desc(schema.bankTransferPayments.id))
+        .get();
+
+  if (!payment) {
+    return neutral;
+  }
+
+  const code = String(randomInt(100000, 1000000));
+  const salt = randomTokenHex(16);
+  const codeHash = sha256Hex(`${salt}:${code}`);
+  const expiresAt = new Date(nowMs + 10 * 60_000).toISOString();
+
+  const challengeId = store.sqlite.transaction(() => {
+    store.db
+      .update(schema.guestPaymentStatusRecoveries)
+      .set({ status: "invalidated" })
+      .where(
+        and(
+          sql`lower(${schema.guestPaymentStatusRecoveries.email}) = ${email}`,
+          eq(schema.guestPaymentStatusRecoveries.status, "active"),
+        ),
+      )
+      .run();
+
+    const inserted = store.db
+      .insert(schema.guestPaymentStatusRecoveries)
+      .values({
+        paymentId: payment.id,
+        email,
+        codeHash,
+        salt,
+        attemptCount: 0,
+        maxAttempts: 5,
+        status: "active",
+        ipHash,
+        expiresAt,
+        createdAt: nowIso,
+      })
+      .returning({ id: schema.guestPaymentStatusRecoveries.id })
+      .get();
+    return inserted.id;
+  })();
+
+  const rendered = renderEmailTemplate("password_reset_code", {
+    recipientName: payment.customerName || "Reader",
+    code,
+    expiresMinutes: 10,
+    audience: "reader",
+    appBaseUrl: params.appOrigin || "http://localhost:5173",
+  });
+  const subject = `Your payment status verification code: ${code}`;
+
+  try {
+    if (emailService.configured) {
+      const delivery = await emailService.sendEmail({
+        to: email,
+        subject,
+        html: rendered.html,
+        text: `Your verification code to check payment status (${payment.paymentReference}) is: ${code}\n\nThis code expires in 10 minutes. If you did not request this, you can safely ignore this email.`,
+        templateId: "password_reset_code",
+        category: "transactional",
+        idempotencyKey: `guest-payment-status-code:${challengeId}`,
+      });
+      if (!delivery.delivered) {
+        store.db
+          .update(schema.guestPaymentStatusRecoveries)
+          .set({ status: "invalidated" })
+          .where(eq(schema.guestPaymentStatusRecoveries.id, challengeId))
+          .run();
+      }
+    }
+  } catch {
+    store.db
+      .update(schema.guestPaymentStatusRecoveries)
+      .set({ status: "invalidated" })
+      .where(eq(schema.guestPaymentStatusRecoveries.id, challengeId))
+      .run();
+  }
+
+  return neutral;
+}
+
+export function verifyGuestPaymentStatusRecoveryLocal(
+  store: Store,
+  params: {
+    email: string;
+    code: string;
+    ip?: string;
+  },
+) {
+  const email = params.email.trim().toLowerCase();
+  const cleanCode = params.code.replace(/\D/g, "");
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    throw new HttpError(400, "Enter a valid email address.");
+  }
+  if (cleanCode.length !== 6) {
+    throw new HttpError(400, "Enter the 6-digit verification code sent to your email.");
+  }
+
+  const nowIso = new Date().toISOString();
+  const oneHourAgo = new Date(Date.now() - 3600_000).toISOString();
+  const ipHash = sha256Hex(`guest-status-ver-ip:${params.ip || "unknown"}`);
+  const verifyRateKey = `guest_status_verify:${sha256Hex(email)}`;
+
+  const ipRateCount =
+    store.db
+      .select({ cnt: sql<number>`count(*)` })
+      .from(schema.bankTransferRateEvents)
+      .where(
+        and(
+          like(schema.bankTransferRateEvents.actorKey, "guest_status_verify:%"),
+          eq(schema.bankTransferRateEvents.ipHash, ipHash),
+          gt(schema.bankTransferRateEvents.createdAt, oneHourAgo),
+        ),
+      )
+      .get()?.cnt ?? 0;
+  if (Number(ipRateCount) >= 15) {
+    throw new HttpError(429, "Too many verification attempts. Please wait a few minutes.");
+  }
+
+  const outcome = store.sqlite.transaction(() => {
+    const ch = store.db
+      .select()
+      .from(schema.guestPaymentStatusRecoveries)
+      .where(
+        and(
+          sql`lower(${schema.guestPaymentStatusRecoveries.email}) = ${email}`,
+          eq(schema.guestPaymentStatusRecoveries.status, "active"),
+        ),
+      )
+      .orderBy(desc(schema.guestPaymentStatusRecoveries.id))
+      .get();
+
+    if (!ch) {
+      store.db
+        .insert(schema.bankTransferRateEvents)
+        .values({ actorKey: verifyRateKey, ipHash, createdAt: nowIso })
+        .run();
+      return { ok: false as const, status: 400, message: "Invalid or expired verification code." };
+    }
+
+    if (ch.expiresAt <= nowIso) {
+      store.db
+        .update(schema.guestPaymentStatusRecoveries)
+        .set({ status: "expired" })
+        .where(eq(schema.guestPaymentStatusRecoveries.id, ch.id))
+        .run();
+      return {
+        ok: false as const,
+        status: 400,
+        message: "Verification code has expired. Please request a new code.",
+      };
+    }
+
+    const actualHash = sha256Hex(`${ch.salt}:${cleanCode}`);
+    if (!safeEqualStrings(ch.codeHash, actualHash)) {
+      const nextAttempts = (ch.attemptCount || 0) + 1;
+      const locked = nextAttempts >= (ch.maxAttempts || 5);
+      store.db
+        .update(schema.guestPaymentStatusRecoveries)
+        .set({
+          attemptCount: nextAttempts,
+          status: locked ? "locked" : "active",
+        })
+        .where(eq(schema.guestPaymentStatusRecoveries.id, ch.id))
+        .run();
+      store.db
+        .insert(schema.bankTransferRateEvents)
+        .values({ actorKey: verifyRateKey, ipHash, createdAt: nowIso })
+        .run();
+      return {
+        ok: false as const,
+        status: 400,
+        message: locked
+          ? "Too many incorrect attempts. Please request a new verification code."
+          : "Invalid verification code.",
+      };
+    }
+
+    store.db
+      .update(schema.guestPaymentStatusRecoveries)
+      .set({ status: "used", usedAt: nowIso })
+      .where(eq(schema.guestPaymentStatusRecoveries.id, ch.id))
+      .run();
+
+    const payment = store.db
+      .select()
+      .from(schema.bankTransferPayments)
+      .where(eq(schema.bankTransferPayments.id, ch.paymentId))
+      .get();
+    if (!payment) {
+      return { ok: false as const, status: 404, message: "Payment request not found." };
+    }
+    const bankAccRow = store.db
+      .select()
+      .from(schema.bankAccounts)
+      .where(eq(schema.bankAccounts.id, payment.bankAccountId))
+      .get();
+    if (!bankAccRow) {
+      return { ok: false as const, status: 500, message: "Receiving bank account record not found." };
+    }
+
+    const freshToken = randomTokenHex(24);
+    store.db
+      .update(schema.bankTransferPayments)
+      .set({ statusTokenHash: sha256Hex(freshToken), updatedAt: nowIso })
+      .where(eq(schema.bankTransferPayments.id, payment.id))
+      .run();
+
+    return {
+      ok: true as const,
+      payment,
+      bankAccount: formatBankAccountRow(bankAccRow),
+      statusToken: freshToken,
+    };
+  })();
+
+  if (!outcome.ok) {
+    throw new HttpError(outcome.status, outcome.message);
+  }
+
+  const settings = getAppSettings(store);
+  const whatsappDigits = (settings.whatsappSupportNumber || "+2349055002143")
+    .replace(/\D/g, "") || "2349055002143";
+  const whatsappDisplay = settings.whatsappSupportDisplay || "0905 500 2143";
+
+  return formatGuestPaymentResponseLocal({
+    reused: false,
+    payment: outcome.payment,
+    bankAccount: outcome.bankAccount,
+    statusToken: outcome.statusToken,
+    whatsappDigits,
+    whatsappDisplay,
+  });
 }
 
 export function formatBankTransferForAdmin(

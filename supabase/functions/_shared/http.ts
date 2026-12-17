@@ -6,6 +6,7 @@ export class HttpError extends Error {
   constructor(
     public statusCode: number,
     message: string,
+    public details?: Record<string, unknown>,
   ) {
     super(message);
   }
@@ -244,7 +245,11 @@ export function errorToResponse(
   }
   if (error instanceof HttpError) {
     return jsonResponse(
-      { message: error.message, ...(error.statusCode >= 500 && requestId ? { requestId } : {}) },
+      {
+        message: error.message,
+        ...(error.details ? error.details : {}),
+        ...(error.statusCode >= 500 && requestId ? { requestId } : {}),
+      },
       error.statusCode,
       setCookies,
       extraHeaders,

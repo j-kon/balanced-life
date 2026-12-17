@@ -133,10 +133,19 @@ for (const width of [320, 390, 768, 1280]) {
         return;
       }
       if (path === "/online-access/payment-requests" && route.request().method() === "POST") {
-        const body = route.request().postDataJSON() as { email: string; country: "NG" | "US" | "GB" };
+        const body = route.request().postDataJSON() as {
+          email: string;
+          country: "NG" | "US" | "GB";
+          idempotencyKey?: string;
+          displayedBankAccountId?: number;
+          displayedAmountMinor?: number;
+        };
         const chosen =
           MOCK_ONLINE_ACCESS_PAYMENT.countries.find((c) => c.country === body.country) ||
           MOCK_ONLINE_ACCESS_PAYMENT.countries[0];
+        expect(body.displayedBankAccountId).toBe(chosen.bankAccount.id);
+        expect(body.displayedAmountMinor).toBe(chosen.priceMinor);
+        expect((body.idempotencyKey || "").length).toBeGreaterThanOrEqual(16);
         const ref = `BLT-DIG-20261217-${body.country}99`;
         const msg = [
           "Hello, I have made payment for The Balanced Life Devotional Online Access.",
@@ -158,7 +167,7 @@ for (const width of [320, 390, 768, 1280]) {
             statusLabel: "Awaiting Verification",
             rawStatus: "submitted",
             statusToken: "mock-status-token-1234567890",
-            customerEmail: body.email,
+            email: body.email,
             country: chosen.country,
             countryName: chosen.countryName,
             currency: chosen.currency,
@@ -174,14 +183,20 @@ for (const width of [320, 390, 768, 1280]) {
         return;
       }
       if (path === "/online-access/payment-requests/status" && route.request().method() === "POST") {
-        const body = route.request().postDataJSON() as { email: string; paymentReference: string };
+        const body = route.request().postDataJSON() as {
+          paymentReference: string;
+          statusToken?: string;
+          email?: string;
+        };
+        expect(body.statusToken).toBe("mock-status-token-1234567890");
+        expect(body.email).toBeUndefined();
         await route.fulfill({
           json: {
             paymentReference: body.paymentReference,
             status: "verified",
             statusLabel: "Payment Verified",
             rawStatus: "access_activated",
-            customerEmail: body.email,
+            email: "reader.intl@example.com",
             country: "NG",
             countryName: "Nigeria",
             currency: "NGN",
@@ -399,4 +414,154 @@ test("Unavailable country is clearly identified in selector rather than silently
   await card.getByRole("button", { name: /Pay in Nigeria/i }).click();
   await expect(card.getByRole("radio", { name: /Nigeria/i })).toHaveAttribute("aria-checked", "true");
   await expect(card.getByText("1996043204")).toBeVisible();
+});
+
+test("Mid-flight price/account change reconciliation (409) & verified 6-digit email status recovery", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  let configCalls = 0;
+  let capturedReconcilePayload: Record<string, unknown> | null = null;
+
+  await page.route("**/api/v1/**", async (route) => {
+    const path = new URL(route.request().url()).pathname.replace("/api/v1", "");
+    if (path === "/config") {
+      configCalls += 1;
+      const ngPrice = configCalls > 1 ? 450000 : 350000;
+      const ngFormatted = configCalls > 1 ? "₦4,500" : "₦3,500";
+      await route.fulfill({
+        json: {
+          ...defaultConfig,
+          settings: { ...defaultConfig.settings, bankTransferEnabled: true },
+          onlineAccessPayment: {
+            ...MOCK_ONLINE_ACCESS_PAYMENT,
+            countries: [
+              {
+                ...MOCK_ONLINE_ACCESS_PAYMENT.countries[0],
+                priceMinor: ngPrice,
+                formattedPrice: ngFormatted,
+              },
+              MOCK_ONLINE_ACCESS_PAYMENT.countries[1],
+              MOCK_ONLINE_ACCESS_PAYMENT.countries[2],
+            ],
+          },
+          payments: { configured: true, mode: "live", provider: "bank_transfer", publicKey: null },
+        },
+      });
+      return;
+    }
+    if (path === "/auth/me") {
+      await route.fulfill({ json: { user: null } });
+      return;
+    }
+    if (path === "/online-access/payment-requests" && route.request().method() === "POST") {
+      const body = route.request().postDataJSON() as Record<string, unknown>;
+      if (!body.confirmAlreadyTransferred) {
+        await route.fulfill({
+          status: 409,
+          json: {
+            message:
+              "Payment details were updated after you opened this page. Confirm below if you already transferred using the earlier details.",
+            code: "PAYMENT_DETAILS_CHANGED",
+            previousAccountValid: true,
+          },
+        });
+        return;
+      }
+      capturedReconcilePayload = body;
+      await route.fulfill({
+        json: {
+          reused: false,
+          paymentId: 777,
+          paymentReference: "BLT-DIG-20261217-REC77",
+          status: "awaiting_verification",
+          statusLabel: "Awaiting Verification",
+          rawStatus: "submitted",
+          statusToken: "reconciled-token-1234567890",
+          email: body.email,
+          country: "NG",
+          countryName: "Nigeria",
+          currency: "NGN",
+          expectedAmountMinor: 350000,
+          formattedAmount: "₦3,500",
+          whatsappMessage: "Ref BLT-DIG-20261217-REC77 ₦3,500",
+          whatsappUrl: "https://wa.me/2349055002143?text=reconciled",
+          whatsappDisplay: "0905 500 2143",
+          bankAccount: MOCK_ONLINE_ACCESS_PAYMENT.countries[0].bankAccount,
+          createdAt: "2026-12-17T08:10:00.000Z",
+        },
+      });
+      return;
+    }
+    if (path === "/online-access/payment-requests/recovery/request" && route.request().method() === "POST") {
+      await route.fulfill({
+        json: {
+          ok: true,
+          expiresInSeconds: 600,
+          message:
+            "If a matching payment request exists for that email address, we have sent a 6-digit verification code.",
+        },
+      });
+      return;
+    }
+    if (path === "/online-access/payment-requests/recovery/verify" && route.request().method() === "POST") {
+      const body = route.request().postDataJSON() as { email: string; code: string };
+      expect(body.code).toBe("654321");
+      await route.fulfill({
+        json: {
+          reused: false,
+          paymentId: 777,
+          paymentReference: "BLT-DIG-20261217-REC77",
+          status: "verified",
+          statusLabel: "Payment Verified",
+          rawStatus: "access_activated",
+          statusToken: "recovered-token-9876543210",
+          email: body.email,
+          country: "NG",
+          countryName: "Nigeria",
+          currency: "NGN",
+          expectedAmountMinor: 350000,
+          formattedAmount: "₦3,500",
+          receiptNumber: "BLR-20261217-000777",
+          whatsappMessage: "Ref BLT-DIG-20261217-REC77",
+          whatsappUrl: "https://wa.me/2349055002143?text=verified",
+          whatsappDisplay: "0905 500 2143",
+          createdAt: "2026-12-17T08:10:00.000Z",
+        },
+      });
+      return;
+    }
+    await route.fulfill({ json: {} });
+  });
+
+  await page.goto("/");
+  const card = page.getByTestId("online-access-payment-card");
+  await card.getByLabel(/Your email address/i).fill("reconcile.reader@example.com");
+  await card.getByRole("button", { name: /I've Made Payment/i }).click();
+
+  // Inline 409 notice appears & lets customer safely save their already-sent transfer
+  const mismatchNotice = card.getByTestId("oa-payment-details-changed");
+  await expect(mismatchNotice).toBeVisible();
+  await mismatchNotice.getByRole("button", { name: /I already transferred ₦3,500/i }).click();
+  await expect(card.getByTestId("oa-payment-reference")).toHaveText("BLT-DIG-20261217-REC77");
+  expect(capturedReconcilePayload).not.toBeNull();
+  expect(capturedReconcilePayload!.confirmAlreadyTransferred).toBe(true);
+  expect(capturedReconcilePayload!.displayedAmountMinor).toBe(350000);
+  expect(capturedReconcilePayload!.displayedBankAccountId).toBe(1);
+
+  // Start fresh & test verified 6-digit email recovery flow under "Check payment status"
+  await card.getByRole("button", { name: /Use a different email or country/i }).click();
+  await card.getByRole("button", { name: /Check payment status/i }).click();
+  await card.locator(".oa-lookup-form input[type='email']").fill("reconcile.reader@example.com");
+  await card.getByRole("button", { name: /Email 6-Digit Verification Code/i }).click();
+  await expect(card.getByText(/we have sent a 6-digit verification code/i)).toBeVisible();
+  await card.locator(".oa-lookup-form input[inputmode='numeric']").fill("654321");
+  await card.getByRole("button", { name: /Verify & Check Status/i }).click();
+  await expect(card.getByTestId("oa-payment-reference")).toHaveText("BLT-DIG-20261217-REC77");
+  await expect(card.getByText(/Payment Verified/i).first()).toBeVisible();
+
+  const overflow = await page.evaluate(
+    () => document.documentElement.scrollWidth > window.innerWidth + 1,
+  );
+  expect(overflow).toBe(false);
 });
