@@ -650,17 +650,20 @@ test.describe("End-to-End Production Workflows", () => {
     // Reader email cannot log into admin portal
     await page.getByLabel(/Administrator email/i).fill(readerEmail);
     await page.getByLabel(/Administrator password/i).fill(readerUpdatedPassword);
-    await page.getByRole("button", { name: /Continue to verification/i }).click();
+    await page.getByRole("button", { name: /^Sign In$/i }).click();
     await expect(
       page.getByText(/Administrator email or password is incorrect/i),
     ).toBeVisible();
 
-    // Log in with dedicated admin credentials -> mandatory first-login MFA enrollment
+    // Log in with dedicated admin credentials -> simplified email+password login goes straight to /dashboard
     await page.getByLabel(/Administrator email/i).fill(adminEmail);
     await page.getByLabel(/Administrator password/i).fill(adminPassword);
-    await page.getByRole("button", { name: /Continue to verification/i }).click();
+    await page.getByRole("button", { name: /^Sign In$/i }).click();
 
-    await expect(page).toHaveURL(/5174\/mfa-setup$/);
+    await expect(page).toHaveURL(/5174\/dashboard$/);
+
+    // Optionally enroll 2FA via /mfa-setup so downstream optional-MFA challenge tests also remain covered
+    await page.goto(`${ADMIN_URL}/mfa-setup`);
     const manualKeyEl = page.locator(".mfa-manual-key");
     await expect(manualKeyEl).toBeVisible();
     e2eAdminMfaSecret = (await manualKeyEl.textContent())?.trim() || "";
@@ -690,7 +693,7 @@ test.describe("End-to-End Production Workflows", () => {
       page.getByText(/Verified Revenue/i).first(),
     ).toBeVisible();
     await expect(
-      page.getByText(/Active Online Readers/i).first(),
+      page.getByText(/Active Readers/i).first(),
     ).toBeVisible();
     await expect(
       page.getByRole("heading", { name: /Needs Your Attention/i }),
@@ -870,7 +873,7 @@ test.describe("End-to-End Production Workflows", () => {
     await adminPage.goto(`${ADMIN_URL}/login`);
     await adminPage.getByLabel(/Administrator email/i).fill(adminEmail);
     await adminPage.getByLabel(/Administrator password/i).fill(adminPassword);
-    await adminPage.getByRole("button", { name: /Continue to verification/i }).click();
+    await adminPage.getByRole("button", { name: /^Sign In$/i }).click();
     await expect(adminPage).toHaveURL(/5174\/mfa-verify$/);
     await adminPage
       .getByLabel(/6-digit authenticator code/i)
@@ -1064,7 +1067,7 @@ test.describe("End-to-End Production Workflows", () => {
     await adminPage.getByLabel(/Administrator email/i).fill(adminEmail);
     await adminPage.getByLabel(/Administrator password/i).fill(adminPassword);
     await adminPage
-      .getByRole("button", { name: /Continue to verification/i })
+      .getByRole("button", { name: /^Sign In$/i })
       .click();
     await expect(adminPage).toHaveURL(/5174\/mfa-verify$/);
     await adminPage
@@ -1873,7 +1876,7 @@ test.describe("End-to-End Production Workflows", () => {
     await page.goto(`${ADMIN_URL}/login`);
     await page.getByLabel(/Administrator email/i).fill(adminEmail);
     await page.getByLabel(/Administrator password/i).fill(adminPassword);
-    await page.getByRole("button", { name: /Continue to verification/i }).click();
+    await page.getByRole("button", { name: /^Sign In$/i }).click();
     await expect(page).toHaveURL(/5174\/mfa-verify$/);
     await page
       .getByLabel(/6-digit authenticator code/i)
@@ -1954,26 +1957,14 @@ test.describe("End-to-End Production Workflows", () => {
     await page.getByRole("button", { name: /Create administrator account/i }).click();
     await expect(page.getByText(editorEmail).first()).toBeVisible();
 
-    // Sign in as Content Editor in fresh context & confirm scoped nav + zero fake revenue cards
+    // Sign in as Content Editor in fresh context -> direct /dashboard login (no mandatory MFA!)
     const edCtx = await browser.newContext();
     const edPage = await edCtx.newPage();
     await edPage.setViewportSize({ width: 1440, height: 960 });
     await edPage.goto(`${ADMIN_URL}/login`);
     await edPage.getByLabel(/Administrator email/i).fill(editorEmail);
     await edPage.getByLabel(/Administrator password/i).fill(editorPassword);
-    await edPage.getByRole("button", { name: /Continue to verification/i }).click();
-    await expect(edPage).toHaveURL(/5174\/mfa-setup$/);
-    const edManualKey = edPage.locator(".mfa-manual-key");
-    await expect(edManualKey).toBeVisible();
-    const edSecret = (await edManualKey.textContent())?.trim() || "";
-    await edPage
-      .getByLabel(/Enter the 6-digit code/i)
-      .fill(generateTestTotp(edSecret));
-    await edPage.getByRole("button", { name: /Verify & enable MFA/i }).click();
-    await edPage.locator('input[type="checkbox"]').check();
-    await edPage
-      .getByRole("button", { name: /Enter Administration Dashboard/i })
-      .click();
+    await edPage.getByRole("button", { name: /^Sign In$/i }).click();
     await expect(edPage).toHaveURL(/5174\/dashboard$/);
 
     await expect(edPage.getByRole("link", { name: /^Devotionals$/i })).toBeVisible();
@@ -2229,7 +2220,7 @@ test.describe("End-to-End Production Workflows", () => {
       adminResetPage.getByRole("heading", { name: /Forgot your password\?/i }),
     ).toBeVisible();
     await expect(
-      adminResetPage.getByText(/Authenticator MFA cannot be bypassed/i),
+      adminResetPage.getByText(/6-digit verification code to your registered administrator email/i),
     ).toBeVisible();
     await adminResetPage.getByLabel(/Administrator email/i).fill(adminEmail);
     await adminResetPage
@@ -2271,7 +2262,7 @@ test.describe("End-to-End Production Workflows", () => {
     expect(adminResetOverflow).toBe(false);
     await adminResetPage.getByRole("button", { name: /Reset Password/i }).click();
     await expect(
-      adminResetPage.getByText(/verify your authenticator MFA code on sign-in/i),
+      adminResetPage.getByText(/sign in with your email and new password/i),
     ).toBeVisible();
     await adminResetCtx.close();
 
@@ -2371,7 +2362,7 @@ test.describe("End-to-End Production Workflows", () => {
       .getByLabel(/Administrator password/i)
       .fill(adminPassword);
     await adminPage
-      .getByRole("button", { name: /Continue to verification/i })
+      .getByRole("button", { name: /^Sign In$/i })
       .click();
     await adminPage
       .getByLabel(/6-digit authenticator code/i)

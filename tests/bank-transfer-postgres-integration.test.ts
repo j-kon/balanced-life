@@ -8,9 +8,11 @@ import assert from "node:assert/strict";
 import postgres from "postgres";
 import { EdgeRouter, errorToResponse } from "../supabase/functions/_shared/http.ts";
 import { registerBankTransferRoutes } from "../supabase/functions/_shared/routes/bankTransfers.ts";
-import { registerAdminExtendedRoutes } from "../supabase/functions/_shared/routes/adminExtended.ts";
+import { registerAdminRoutes } from "../supabase/functions/_shared/routes/admin.ts";
+import { registerAdminAuthRoutes } from "../supabase/functions/_shared/routes/adminAuth.ts";
 import { registerReaderRoutes } from "../supabase/functions/_shared/routes/reader.ts";
 import { registerPublicRoutes } from "../supabase/functions/_shared/routes/public.ts";
+import { hashPassword } from "../supabase/functions/_shared/crypto.ts";
 import {
   manualVerifyAndActivateOnlineAccess,
   submitBankTransferProof,
@@ -47,7 +49,8 @@ if (!PG_URL) {
 
   const router = new EdgeRouter();
   registerBankTransferRoutes(router, sql);
-  registerAdminExtendedRoutes(router, sql);
+  registerAdminAuthRoutes(router, sql);
+  registerAdminRoutes(router, sql);
   registerReaderRoutes(router, sql);
   registerPublicRoutes(router, sql);
 
@@ -1848,6 +1851,175 @@ if (!PG_URL) {
       SELECT COUNT(*)::int AS c FROM public.bank_transfer_payments WHERE user_id = ${result.user.id}
     `;
     assert.equal(Number(paymentsAfterRetry[0].c), 1, "Idempotent retry must never create duplicate payments");
+  });
+
+  test("16. Guest Online Access payment requests (NG/US/GB), idempotency, status isolation, one-tap verify & duplicate/concurrent approval protection", async () => {
+    // Ensure US & GB domiciliary accounts & pricing are configured
+    await sql`
+      UPDATE public.settings
+      SET digital_edition_price_kobo = 350000,
+          digital_price_usd_cents = 500,
+          digital_price_gbp_pence = 400,
+          bank_transfer_enabled = true
+    `;
+    await sql`
+      UPDATE public.bank_accounts SET enabled = true WHERE id IN (${ngnAccountId}, ${usdAccountId})
+    `;
+
+    // 1. Guest submits NG payment request with idempotencyKey
+    const guestEmail = "pg-guest-phase1@example.com";
+    const req1 = await invoke("POST", "/api/v1/online-access/payment-requests", {
+      body: { email: guestEmail, country: "NG", idempotencyKey: "pg-idem-001" },
+    });
+    assert.equal(req1.status, 200, JSON.stringify(req1.json));
+    assert.equal(req1.json.status, "awaiting_verification");
+    assert.equal(req1.json.currency, "NGN");
+    assert.equal(req1.json.expectedAmountMinor, 350000);
+    assert.ok(String(req1.json.paymentReference).startsWith("BLT-"));
+    assert.ok(String(req1.json.whatsappUrl).startsWith("https://wa.me/"));
+    assert.ok(String(req1.json.whatsappMessage).includes(guestEmail));
+    assert.ok(String(req1.json.whatsappMessage).includes(String(req1.json.paymentReference)));
+
+    // Repeated submission with same idempotencyKey reuses existing request without creating duplicates
+    const reqDup = await invoke("POST", "/api/v1/online-access/payment-requests", {
+      body: { email: guestEmail, country: "NG", idempotencyKey: "pg-idem-001" },
+    });
+    assert.equal(reqDup.status, 200);
+    assert.equal(reqDup.json.reused, true);
+    assert.equal(reqDup.json.paymentReference, req1.json.paymentReference);
+
+    // 2. Status lookup enforces email/reference match (cannot inspect another customer's payment)
+    const statusValid = await invoke("POST", "/api/v1/online-access/payment-requests/status", {
+      body: { email: guestEmail, paymentReference: String(req1.json.paymentReference) },
+    });
+    assert.equal(statusValid.status, 200);
+    assert.equal(statusValid.json.status, "awaiting_verification");
+
+    const statusWrong = await invoke("POST", "/api/v1/online-access/payment-requests/status", {
+      body: { email: "other-person@example.com", paymentReference: String(req1.json.paymentReference) },
+    });
+    assert.equal(statusWrong.status, 404);
+
+    // 3. Admin verifies guest payment -> concurrently invoked twice; must NOT duplicate account, payment, or entitlement
+    const paymentId = Number(req1.json.paymentId);
+    const [v1, v2] = await Promise.all([
+      invoke("POST", `/api/v1/admin/bank-transfers/${paymentId}/verify`, {
+        admin: financeAdmin,
+        body: {
+          fundsReceivedConfirmed: true,
+          receivingBankAccountId: ngnAccountId,
+          confirmedBankTxRef: "PG-GUEST-TX-001",
+          verifiedAmountKobo: 350000,
+          verifiedCurrency: "NGN",
+        },
+      }),
+      invoke("POST", `/api/v1/admin/bank-transfers/${paymentId}/verify`, {
+        admin: ownerAdmin,
+        body: {
+          fundsReceivedConfirmed: true,
+          receivingBankAccountId: ngnAccountId,
+          confirmedBankTxRef: "PG-GUEST-TX-001",
+          verifiedAmountKobo: 350000,
+          verifiedCurrency: "NGN",
+        },
+      }),
+    ]);
+    assert.equal(v1.status, 200, JSON.stringify(v1.json));
+    assert.equal(v2.status, 200, JSON.stringify(v2.json));
+    assert.ok(
+      Boolean(v1.json.replayed) !== Boolean(v2.json.replayed),
+      "Exactly one concurrent verification should execute and the other replay idempotently",
+    );
+
+    const [createdUser] = await sql`SELECT id FROM public.users WHERE lower(email) = ${guestEmail}`;
+    assert.ok(createdUser, "Guest payment verification must provision a reader account");
+    const periods = await sql`
+      SELECT id FROM public.digital_entitlement_periods WHERE user_id = ${Number(createdUser.id)}
+    `;
+    assert.equal(periods.length, 1, "Concurrent verification must create exactly one 12-month entitlement period");
+
+    const statusVerified = await invoke("POST", "/api/v1/online-access/payment-requests/status", {
+      body: { email: guestEmail, paymentReference: String(req1.json.paymentReference) },
+    });
+    assert.equal(statusVerified.status, 200);
+    assert.equal(statusVerified.json.status, "verified");
+    assert.equal(statusVerified.json.statusLabel, "Payment Verified");
+  });
+
+  test("17. Optional MFA admin login, team invitation setup, RBAC enforcement & atomic ownership transfer", async () => {
+    // 1. Invite a new finance manager via Owner (no plaintext password)
+    const invRes = await invoke("POST", "/api/v1/admin/staff/invite", {
+      admin: ownerAdmin,
+      body: {
+        name: "PG Invited Manager",
+        email: "pg-invited-mgr@cossyteens.com",
+        role: "finance_manager",
+      },
+    });
+    assert.equal(invRes.status, 200, JSON.stringify(invRes.json));
+    const inviteUrl = String(invRes.json.inviteUrl || "");
+    const rawToken = new URL(inviteUrl).searchParams.get("token")!;
+    assert.ok(rawToken && rawToken.length >= 24);
+
+    const prevRes = await invoke(
+      "GET",
+      `/api/v1/admin/auth/invite-preview?token=${encodeURIComponent(rawToken)}`,
+    );
+    assert.equal(prevRes.status, 200);
+    assert.equal(prevRes.json.valid, true);
+    assert.equal(prevRes.json.email, "pg-invited-mgr@cossyteens.com");
+
+    const accRes = await invoke("POST", "/api/v1/admin/auth/accept-invite", {
+      body: { token: rawToken, password: "Pg-Invited-Pass-2027!" },
+    });
+    assert.equal(accRes.status, 200, JSON.stringify(accRes.json));
+    assert.equal(accRes.json.nextStep, "dashboard");
+    const invitedAdmin = accRes.json.admin as PublicAdmin;
+    assert.equal(invitedAdmin.mfaEnabled, false);
+
+    // Non-owner cannot invite staff or self-promote
+    const unauthInvite = await invoke("POST", "/api/v1/admin/staff/invite", {
+      admin: invitedAdmin,
+      body: { name: "Blocked", email: "blocked@cossyteens.com", role: "content_editor" },
+    });
+    assert.equal(unauthInvite.status, 403);
+
+    // 2. Owner initiates ownership transfer (requires explicit password) -> recipient accepts -> atomic swap
+    const ownerPwdHash = await hashPassword("Pg-Owner-Transfer-2027!");
+    await sql`UPDATE public.admin_users SET password_hash = ${ownerPwdHash} WHERE id = ${ownerAdmin.id}`;
+
+    const initTransfer = await invoke("POST", "/api/v1/admin/ownership-transfer/initiate", {
+      admin: ownerAdmin,
+      body: {
+        targetAdminId: invitedAdmin.id,
+        previousOwnerNewRole: "finance_manager",
+        currentPassword: "Pg-Owner-Transfer-2027!",
+      },
+    });
+    assert.equal(initTransfer.status, 200, JSON.stringify(initTransfer.json));
+    const transferId = Number((initTransfer.json.transfer as { id: number }).id);
+
+    const acceptTransfer = await invoke(
+      "POST",
+      `/api/v1/admin/ownership-transfer/${transferId}/accept`,
+      {
+        admin: invitedAdmin,
+        body: { currentPassword: "Pg-Invited-Pass-2027!" },
+      },
+    );
+    assert.equal(acceptTransfer.status, 200, JSON.stringify(acceptTransfer.json));
+
+    const [newOwnerRow] = await sql`SELECT role FROM public.admin_users WHERE id = ${invitedAdmin.id}`;
+    const [prevOwnerRow] = await sql`SELECT role FROM public.admin_users WHERE id = ${ownerAdmin.id}`;
+    assert.equal(String(newOwnerRow.role), "owner");
+    assert.equal(String(prevOwnerRow.role), "finance_manager");
+
+    // Last-owner guard: sole owner cannot remove or suspend themselves
+    const selfRemove = await invoke("DELETE", `/api/v1/admin/staff/${invitedAdmin.id}`, {
+      admin: { ...invitedAdmin, role: "owner", permissions: ownerAdmin.permissions },
+      body: { currentPassword: "Pg-Invited-Pass-2027!" },
+    });
+    assert.equal(selfRemove.status, 400);
   });
 
 }

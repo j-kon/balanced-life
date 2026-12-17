@@ -227,7 +227,7 @@ test.describe("Online Access WhatsApp Payment, Admin Payment Settings & Manual V
     const card = page.getByTestId("online-access-payment-card");
     await expect(card.getByText("1996043204")).toBeVisible();
     await card.getByLabel(/Your email address/i).fill("buyer@example.com");
-    await expect(card.getByRole("button", { name: /Send Payment Receipt on WhatsApp/i })).toBeEnabled();
+    await expect(card.getByRole("button", { name: /I've Made Payment/i })).toBeEnabled();
 
     // 2. Guest Bulk Order Approved Quotation bank transfer flow remains preserved on /bulk-quotation
     await page.goto("/bulk-quotation?bulkOrderId=77&token=BLK_VALID_E2E_TOKEN");
@@ -495,6 +495,10 @@ test.describe("Online Access WhatsApp Payment, Admin Payment Settings & Manual V
           storage: { receiptCount: 0, totalBytes: 0, limitBytes: 150 * 1024 * 1024 },
         }),
       });
+    });
+
+    await adminPage.route("**/api/v1/admin/ownership-transfer**", async (route) => {
+      await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ transfer: null }) });
     });
 
     await adminPage.route("**/api/v1/admin/bank-statements**", async (route) => {

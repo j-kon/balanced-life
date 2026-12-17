@@ -132,6 +132,68 @@ for (const width of [320, 390, 768, 1280]) {
         await route.fulfill({ json: { active: false, entitlement: null, purchases: [] } });
         return;
       }
+      if (path === "/online-access/payment-requests" && route.request().method() === "POST") {
+        const body = route.request().postDataJSON() as { email: string; country: "NG" | "US" | "GB" };
+        const chosen =
+          MOCK_ONLINE_ACCESS_PAYMENT.countries.find((c) => c.country === body.country) ||
+          MOCK_ONLINE_ACCESS_PAYMENT.countries[0];
+        const ref = `BLT-DIG-20261217-${body.country}99`;
+        const msg = [
+          "Hello, I have made payment for The Balanced Life Devotional Online Access.",
+          "",
+          `Customer Email: ${body.email}`,
+          `Payment Reference: ${ref}`,
+          `Payment Country: ${chosen.countryName}`,
+          `Currency: ${chosen.currency}`,
+          `Expected Amount: ${chosen.formattedPrice}`,
+          "",
+          "I have attached my payment receipt screenshot/PDF for verification.",
+        ].join("\n");
+        await route.fulfill({
+          json: {
+            reused: false,
+            paymentId: 501,
+            paymentReference: ref,
+            status: "awaiting_verification",
+            statusLabel: "Awaiting Verification",
+            rawStatus: "submitted",
+            statusToken: "mock-status-token-1234567890",
+            customerEmail: body.email,
+            country: chosen.country,
+            countryName: chosen.countryName,
+            currency: chosen.currency,
+            expectedAmountMinor: chosen.priceMinor,
+            formattedAmount: chosen.formattedPrice,
+            whatsappUrl: `https://wa.me/2349055002143?text=${encodeURIComponent(msg)}`,
+            whatsappMessage: msg,
+            whatsappDisplay: "0905 500 2143",
+            bankAccount: chosen.bankAccount,
+            createdAt: "2026-12-17T08:00:00.000Z",
+          },
+        });
+        return;
+      }
+      if (path === "/online-access/payment-requests/status" && route.request().method() === "POST") {
+        const body = route.request().postDataJSON() as { email: string; paymentReference: string };
+        await route.fulfill({
+          json: {
+            paymentReference: body.paymentReference,
+            status: "verified",
+            statusLabel: "Payment Verified",
+            rawStatus: "access_activated",
+            customerEmail: body.email,
+            country: "NG",
+            countryName: "Nigeria",
+            currency: "NGN",
+            expectedAmountMinor: 350000,
+            formattedAmount: "₦3,500",
+            receiptNumber: "BLR-20261217-000501",
+            verifiedAt: "2026-12-17T08:05:00.000Z",
+            createdAt: "2026-12-17T08:00:00.000Z",
+          },
+        });
+        return;
+      }
       if (path === "/me/subscription") {
         await route.fulfill({ json: { subscription: null, payments: [], printedOrders: [] } });
         return;
@@ -168,18 +230,11 @@ for (const width of [320, 390, 768, 1280]) {
     await expect(homeCard.getByText("₦3,500").first()).toBeVisible();
     await expect(homeCard.getByRole("link", { name: /Sign in/i })).toBeVisible();
 
-    // Email validation required before opening WhatsApp
-    const waBtn = homeCard.getByRole("button", { name: /Send Payment Receipt on WhatsApp/i });
-    await expect(waBtn).toBeDisabled();
+    // Email validation required before submitting payment request
+    const madePayBtn = homeCard.getByRole("button", { name: /I've Made Payment/i });
+    await expect(madePayBtn).toBeDisabled();
     await homeCard.getByLabel(/Your email address/i).fill("reader.intl@example.com");
-    await expect(waBtn).toBeEnabled();
-
-    // Verify Nigeria WhatsApp message
-    let decodedText = decodeURIComponent((await waBtn.getAttribute("data-whatsapp-url"))!.split("?text=")[1]);
-    expect(decodedText).toContain("reader.intl@example.com");
-    expect(decodedText).toContain("Nigeria");
-    expect(decodedText).toContain("NGN");
-    expect(decodedText).toContain("₦3,500");
+    await expect(madePayBtn).toBeEnabled();
 
     // Switch to United States -> $5.00, Access Bank 2002256283, Cossy Teens Consult, USD Domiciliary Account
     await usRadio.click();
@@ -188,10 +243,6 @@ for (const width of [320, 390, 768, 1280]) {
     await expect(homeCard.getByText("2002256283")).toBeVisible();
     await expect(homeCard.getByText("Cossy Teens Consult", { exact: true })).toBeVisible();
     await expect(homeCard.getByText("USD Domiciliary Account").first()).toBeVisible();
-    decodedText = decodeURIComponent((await waBtn.getAttribute("data-whatsapp-url"))!.split("?text=")[1]);
-    expect(decodedText).toContain("United States");
-    expect(decodedText).toContain("USD");
-    expect(decodedText).toContain("$5.00");
 
     // Switch to United Kingdom -> £4.00, Access Bank 2002391667, Cossy Teens Consult, GBP Domiciliary Account
     await gbRadio.click();
@@ -199,12 +250,29 @@ for (const width of [320, 390, 768, 1280]) {
     await expect(homeCard.getByText("£4.00").first()).toBeVisible();
     await expect(homeCard.getByText("2002391667")).toBeVisible();
     await expect(homeCard.getByText("GBP Domiciliary Account").first()).toBeVisible();
-    decodedText = decodeURIComponent((await waBtn.getAttribute("data-whatsapp-url"))!.split("?text=")[1]);
-    expect(decodedText).toContain("United Kingdom");
-    expect(decodedText).toContain("GBP");
-    expect(decodedText).toContain("£4.00");
 
-    await expect(homeCard.getByText(/attach your payment receipt/i)).toBeVisible();
+    // Submit payment request (saves persistent reference BEFORE opening WhatsApp)
+    await ngRadio.click();
+    await madePayBtn.click();
+    await expect(homeCard.getByTestId("oa-payment-reference")).toHaveText("BLT-DIG-20261217-NG99");
+    await expect(homeCard.getByText(/Awaiting Verification/i).first()).toBeVisible();
+
+    const waBtn = homeCard.getByRole("link", { name: /Open WhatsApp to Send Receipt/i });
+    await expect(waBtn).toBeVisible();
+    const decodedText = decodeURIComponent((await waBtn.getAttribute("href"))!.split("?text=")[1]);
+    expect(decodedText).toContain("reader.intl@example.com");
+    expect(decodedText).toContain("BLT-DIG-20261217-NG99");
+    expect(decodedText).toContain("Nigeria");
+    expect(decodedText).toContain("NGN");
+    expect(decodedText).toContain("₦3,500");
+
+    await expect(homeCard.getByText(/Attach your payment receipt manually/i).first()).toBeVisible();
+
+    // Refresh status -> transitions to Payment Verified
+    await homeCard.getByRole("button", { name: /Refresh status/i }).click();
+    await expect(homeCard.getByText(/Payment Verified/i).first()).toBeVisible();
+    await homeCard.getByRole("button", { name: /Start another payment/i }).click();
+
     const homeOverflow = await page.evaluate(
       () => document.documentElement.scrollWidth > window.innerWidth + 1,
     );

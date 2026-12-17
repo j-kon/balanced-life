@@ -272,13 +272,13 @@ before(async () => {
   });
   await app.ready();
 
-  // Password login -> mandatory initial MFA enrollment
+  // Simplified email+password login succeeds directly without mandatory MFA enrollment
   const adminLogin = await send("POST", "/admin/auth/login", {
     email: "owner-admin@cossyteens.com",
     password: "Admin-Strong-Pass-2027!",
   });
   assert.equal(adminLogin.statusCode, 200);
-  assert.equal(adminLogin.json().nextStep, "enroll_mfa");
+  assert.equal(adminLogin.json().nextStep, "dashboard");
   const rawSetCookie = String(adminLogin.headers["set-cookie"]);
   assert.match(rawSetCookie, /balanced_admin_session=/);
   assert.match(rawSetCookie, /HttpOnly/);
@@ -286,13 +286,13 @@ before(async () => {
   assert.equal(/Domain=/i.test(rawSetCookie), false);
   adminCookie = rawSetCookie.split(";")[0];
 
-  // Unverified MFA session cannot access protected admin endpoints yet
+  // Simplified session (MFA disabled) can access protected admin endpoints immediately
   assert.equal(
     (await send("GET", "/admin/overview", undefined, adminCookie)).statusCode,
-    403,
+    200,
   );
 
-  // Enroll & confirm TOTP MFA
+  // Enroll & confirm optional TOTP MFA (so MFA challenge/recovery tests below also remain covered)
   const enrollRes = await send("POST", "/admin/auth/mfa/enroll", {}, adminCookie);
   assert.equal(enrollRes.statusCode, 200);
   ownerMfaSecret = enrollRes.json().manualEntryKey;
@@ -3276,16 +3276,8 @@ test("Admin Notification Composer RBAC, broadcast consent opt-in, idempotency, s
       password: "Staff-Strong-Pass-2027!",
     });
     const cookie = String(login.headers["set-cookie"]).split(";")[0];
-    const enroll = await send("POST", "/admin/auth/mfa/enroll", {}, cookie);
-    const otp = generateTotpCode(enroll.json().manualEntryKey);
-    const confirm = await send(
-      "POST",
-      "/admin/auth/mfa/confirm",
-      { code: otp },
-      cookie,
-    );
-    assert.equal(confirm.statusCode, 200);
-    return { id, cookie };
+    assert.equal(login.json().nextStep, "dashboard");
+    return { id, cookie, email };
   };
 
   const editor = await makeStaff(
@@ -3416,6 +3408,17 @@ test("Admin Notification Composer RBAC, broadcast consent opt-in, idempotency, s
     "notifications.write",
     "notifications.broadcast",
   ]);
+  // Permission change invalidates existing staff sessions; staff re-authenticates cleanly
+  assert.equal(
+    (await send("GET", "/admin/overview", undefined, orders.cookie)).statusCode,
+    401,
+  );
+  const ordersRelogin = await send("POST", "/admin/auth/login", {
+    email: orders.email,
+    password: "Staff-Strong-Pass-2027!",
+  });
+  assert.equal(ordersRelogin.statusCode, 200);
+  orders.cookie = String(ordersRelogin.headers["set-cookie"]).split(";")[0];
   assert.equal(
     (
       await send(
@@ -4336,8 +4339,31 @@ test("Email & Password Recovery Priority 1/3/4: 6-digit security boundaries, loc
     password: "Admin-Reset-Mfa-2027!",
   });
   assert.equal(admLogin.statusCode, 200);
-  assert.equal(admLogin.json().nextStep, "enroll_mfa");
-  const pendingMfaCookie = String(admLogin.headers["set-cookie"]).split(";")[0];
+  // Optional 2FA: account without MFA enabled goes straight to dashboard
+  assert.equal(admLogin.json().nextStep, "dashboard");
+  const directCookie = String(admLogin.headers["set-cookie"]).split(";")[0];
+  assert.equal(
+    (await send("GET", "/admin/overview", undefined, directCookie)).statusCode,
+    200,
+  );
+  // When optional 2FA IS enabled, login requires verify_mfa until verified or disabled via recovery
+  const optEnroll = await send("POST", "/admin/auth/mfa/enroll", {}, directCookie);
+  assert.equal(optEnroll.statusCode, 200);
+  const optSecret = optEnroll.json().manualEntryKey;
+  const optConfirm = await send(
+    "POST",
+    "/admin/auth/mfa/confirm",
+    { code: generateTotpCode(optSecret) },
+    directCookie,
+  );
+  assert.equal(optConfirm.statusCode, 200);
+  const mfaLogin = await send("POST", "/admin/auth/login", {
+    email: adminResetTargetEmail,
+    password: "Admin-Reset-Mfa-2027!",
+  });
+  assert.equal(mfaLogin.statusCode, 200);
+  assert.equal(mfaLogin.json().nextStep, "verify_mfa");
+  const pendingMfaCookie = String(mfaLogin.headers["set-cookie"]).split(";")[0];
   assert.equal(
     (await send("GET", "/admin/overview", undefined, pendingMfaCookie))
       .statusCode,
@@ -5091,4 +5117,424 @@ test("Free-tier Resend prioritization, strict delivery failure handling, transac
   assert.equal(typeof emailSummary.quota.dailyLimit, "number");
   assert.equal(typeof emailSummary.quota.transactionalReserve, "number");
   assert.equal(typeof emailSummary.counts.pausedCampaigns, "number");
+});
+
+test("Phases 1-8 Upgrade: guest payment requests (NG/US/GB), duplicate protection, status isolation, admin verification + account creation/renewal, optional MFA, team invites & atomic ownership transfer", async () => {
+  // 0. Ensure payment settings & bank accounts for NG, US, GB are configured
+  const psRes = await send(
+    "PUT",
+    "/admin/payment-settings",
+    {
+      digitalEditionPriceKobo: 350000,
+      digitalPriceUsdCents: 500,
+      digitalPriceGbpPence: 400,
+      digitalAccessDurationMonths: 12,
+      whatsappSupportNumber: "+2349055002143",
+      whatsappSupportDisplay: "0905 500 2143",
+      bankTransferEnabled: true,
+    },
+    adminCookie,
+  );
+  assert.equal(psRes.statusCode, 200);
+
+  // Confirm recent password so bank account creation succeeds
+  const confirmPwdRes = await send(
+    "POST",
+    "/admin/auth/confirm-password",
+    { currentPassword: "Admin-Strong-Pass-2027!" },
+    adminCookie,
+  );
+  assert.equal(confirmPwdRes.statusCode, 200);
+
+  // Add US & GB domiciliary accounts if not already present
+  const existingAccounts = (
+    await send("GET", "/admin/payment-settings", undefined, adminCookie)
+  ).json().accounts as Array<{ country: string; enabled: boolean }>;
+  if (!existingAccounts.some((a) => a.country === "US" && a.enabled)) {
+    const usAcc = await send(
+      "POST",
+      "/admin/bank-accounts",
+      {
+        country: "US",
+        currency: "USD",
+        accountRail: "domiciliary",
+        bankName: "Access Bank",
+        accountName: "Cossy Teens Consult",
+        accountNumber: "2002256283",
+        enabled: true,
+        isDefault: true,
+        currentPassword: "Admin-Strong-Pass-2027!",
+      },
+      adminCookie,
+    );
+    assert.equal(usAcc.statusCode, 200);
+  }
+  if (!existingAccounts.some((a) => a.country === "GB" && a.enabled)) {
+    const gbAcc = await send(
+      "POST",
+      "/admin/bank-accounts",
+      {
+        country: "GB",
+        currency: "GBP",
+        accountRail: "domiciliary",
+        bankName: "Access Bank",
+        accountName: "Cossy Teens Consult",
+        accountNumber: "2002391667",
+        enabled: true,
+        isDefault: true,
+        currentPassword: "Admin-Strong-Pass-2027!",
+      },
+      adminCookie,
+    );
+    assert.equal(gbAcc.statusCode, 200);
+  }
+
+  // 1. Guest payment requests for NG, US, GB + idempotency + WhatsApp message
+  const ngEmail = "guest-ng-upgrade@example.org";
+  const idemKey = "idem-guest-ng-001";
+  const ngReq1 = await send("POST", "/online-access/payment-requests", {
+    email: ngEmail,
+    country: "NG",
+    idempotencyKey: idemKey,
+  });
+  assert.equal(ngReq1.statusCode, 200);
+  const ngBody1 = ngReq1.json();
+  assert.equal(ngBody1.status, "awaiting_verification");
+  assert.equal(ngBody1.currency, "NGN");
+  assert.equal(ngBody1.expectedAmountMinor, 350000);
+  assert.ok(ngBody1.paymentReference.startsWith("BLT-"));
+  assert.ok(ngBody1.statusToken.length >= 16);
+  assert.ok(ngBody1.whatsappUrl.startsWith("https://wa.me/2349055002143"));
+  assert.ok(ngBody1.whatsappMessage.includes(ngEmail));
+  assert.ok(ngBody1.whatsappMessage.includes(ngBody1.paymentReference));
+  assert.ok(ngBody1.whatsappMessage.includes("Nigeria"));
+
+  // Duplicate submission with same idempotencyKey returns existing request (no duplicate row)
+  const ngReqDup = await send("POST", "/online-access/payment-requests", {
+    email: ngEmail,
+    country: "NG",
+    idempotencyKey: idemKey,
+  });
+  assert.equal(ngReqDup.statusCode, 200);
+  assert.equal(ngReqDup.json().reused, true);
+  assert.equal(ngReqDup.json().paymentReference, ngBody1.paymentReference);
+
+  // US & GB guest requests
+  const usReq = await send("POST", "/online-access/payment-requests", {
+    email: "guest-us-upgrade@example.org",
+    country: "US",
+  });
+  assert.equal(usReq.statusCode, 200);
+  assert.equal(usReq.json().currency, "USD");
+  assert.equal(usReq.json().expectedAmountMinor, 500);
+
+  const gbReq = await send("POST", "/online-access/payment-requests", {
+    email: "guest-gb-upgrade@example.org",
+    country: "GB",
+  });
+  assert.equal(gbReq.statusCode, 200);
+  assert.equal(gbReq.json().currency, "GBP");
+  assert.equal(gbReq.json().expectedAmountMinor, 400);
+
+  // 2. Payment status isolation: right email/ref succeeds; wrong email is rejected
+  const statusOk = await send("POST", "/online-access/payment-requests/status", {
+    email: ngEmail,
+    paymentReference: ngBody1.paymentReference,
+  });
+  assert.equal(statusOk.statusCode, 200);
+  assert.equal(statusOk.json().status, "awaiting_verification");
+
+  const statusWrongEmail = await send(
+    "POST",
+    "/online-access/payment-requests/status",
+    {
+      email: "intruder@example.org",
+      paymentReference: ngBody1.paymentReference,
+    },
+  );
+  assert.equal(statusWrongEmail.statusCode, 404);
+
+  // 3. Admin overview exposes pendingPayments & currency-separated revenue
+  const overviewBefore = await send("GET", "/admin/overview", undefined, adminCookie);
+  assert.equal(overviewBefore.statusCode, 200);
+  const pendingList = overviewBefore.json().pendingPayments as Array<{
+    id: number;
+    paymentReference: string;
+    customerEmail: string;
+    bankAccountId: number;
+  }>;
+  const ngPending = pendingList.find(
+    (p) => p.paymentReference === ngBody1.paymentReference,
+  );
+  assert.ok(ngPending, "Pending NG guest request must appear on admin overview");
+
+  // 4. Admin verifies NG guest payment -> creates new reader account, activates 12-month access, prevents duplicate tx ref
+  const verifyNg = await send(
+    "POST",
+    `/admin/bank-transfers/${ngPending.id}/verify`,
+    {
+      fundsReceivedConfirmed: true,
+      receivingBankAccountId: ngPending.bankAccountId,
+      verifiedAmountKobo: 350000,
+      verifiedCurrency: "NGN",
+      confirmedBankTxRef: "ACCESS-NG-TX-998877",
+    },
+    adminCookie,
+  );
+  assert.equal(verifyNg.statusCode, 200);
+  assert.equal(verifyNg.json().accountCreated, true);
+  assert.equal(verifyNg.json().isRenewal, false);
+
+  // Customer status check now shows payment_verified
+  const statusAfterVerify = await send(
+    "POST",
+    "/online-access/payment-requests/status",
+    {
+      email: ngEmail,
+      paymentReference: ngBody1.paymentReference,
+    },
+  );
+  assert.equal(statusAfterVerify.statusCode, 200);
+  assert.equal(statusAfterVerify.json().status, "verified");
+  assert.equal(statusAfterVerify.json().statusLabel, "Payment Verified");
+
+  // Duplicate bank tx ref on the same receiving bank account MUST be blocked (409)
+  const ngReq2 = await send("POST", "/online-access/payment-requests", {
+    email: "guest-ng-dup-tx@example.org",
+    country: "NG",
+  });
+  assert.equal(ngReq2.statusCode, 200);
+  const dupTxAttempt = await send(
+    "POST",
+    `/admin/bank-transfers/${ngReq2.json().paymentId}/verify`,
+    {
+      fundsReceivedConfirmed: true,
+      receivingBankAccountId: ngPending.bankAccountId,
+      verifiedAmountKobo: 350000,
+      verifiedCurrency: "NGN",
+      confirmedBankTxRef: "ACCESS-NG-TX-998877",
+    },
+    adminCookie,
+  );
+  assert.equal(dupTxAttempt.statusCode, 409);
+
+  // Verify US USD payment with unique tx ref and confirm USD revenue updates separately
+  const usPending = pendingList.find(
+    (p) => p.paymentReference === usReq.json().paymentReference,
+  )!;
+  const verifyUs = await send(
+    "POST",
+    `/admin/bank-transfers/${usPending.id}/verify`,
+    {
+      fundsReceivedConfirmed: true,
+      receivingBankAccountId: usPending.bankAccountId,
+      verifiedAmountKobo: 500,
+      verifiedCurrency: "USD",
+      confirmedBankTxRef: "ACCESS-US-TX-112233",
+    },
+    adminCookie,
+  );
+  assert.equal(verifyUs.statusCode, 200);
+  const overviewAfterUsd = await send("GET", "/admin/overview", undefined, adminCookie);
+  assert.equal(overviewAfterUsd.statusCode, 200);
+  assert.ok(overviewAfterUsd.json().metrics.verifiedRevenueByCurrency.USD >= 500);
+
+  // Reject GB request and confirm customer sees rejected
+  const gbPending = pendingList.find(
+    (p) => p.paymentReference === gbReq.json().paymentReference,
+  )!;
+  const rejectGb = await send(
+    "POST",
+    `/admin/bank-transfers/${gbPending.id}/review`,
+    { action: "reject", message: "No GBP credit received in bank statement." },
+    adminCookie,
+  );
+  assert.equal(rejectGb.statusCode, 200);
+  const gbStatusAfter = await send("POST", "/online-access/payment-requests/status", {
+    email: "guest-gb-upgrade@example.org",
+    paymentReference: gbReq.json().paymentReference,
+  });
+  assert.equal(gbStatusAfter.statusCode, 200);
+  assert.equal(gbStatusAfter.json().status, "rejected");
+
+  // Existing reader renewal extends subscription by another 12 months
+  const ngRenewReq = await send("POST", "/online-access/payment-requests", {
+    email: ngEmail,
+    country: "NG",
+  });
+  assert.equal(ngRenewReq.statusCode, 200);
+  const renewId = ngRenewReq.json().paymentId;
+  const renewVerify = await send(
+    "POST",
+    `/admin/bank-transfers/${renewId}/verify`,
+    {
+      fundsReceivedConfirmed: true,
+      receivingBankAccountId: ngPending.bankAccountId,
+      verifiedAmountKobo: 350000,
+      verifiedCurrency: "NGN",
+      confirmedBankTxRef: "ACCESS-NG-RENEW-445566",
+    },
+    adminCookie,
+  );
+  assert.equal(renewVerify.statusCode, 200);
+  assert.equal(renewVerify.json().accountCreated, false);
+  assert.equal(renewVerify.json().isRenewal, true);
+
+  // 5. Phase 4 & 5: Admin Invitation -> Accept Invite -> Optional MFA Disable -> Atomic Ownership Transfer
+  const inviteRes = await send(
+    "POST",
+    "/admin/staff/invite",
+    {
+      name: "Invited Finance Lead",
+      email: "invited-finance@cossyteens.com",
+      role: "finance_manager",
+      currentPassword: "Admin-Strong-Pass-2027!",
+    },
+    adminCookie,
+  );
+  assert.equal(inviteRes.statusCode, 200);
+  const inviteUrl = String(inviteRes.json().inviteUrl || "");
+  const inviteToken = new URL(inviteUrl).searchParams.get("token");
+  assert.ok(inviteToken && inviteToken.length >= 20);
+
+  const previewInv = await send(
+    "GET",
+    `/admin/auth/invite-preview?token=${encodeURIComponent(inviteToken)}`,
+  );
+  assert.equal(previewInv.statusCode, 200);
+  assert.equal(previewInv.json().valid, true);
+  assert.equal(previewInv.json().email, "invited-finance@cossyteens.com");
+
+  const acceptInv = await send("POST", "/admin/auth/accept-invite", {
+    token: inviteToken,
+    password: "Invited-Admin-Pass-2027!",
+  });
+  assert.equal(acceptInv.statusCode, 200);
+  const invitedAdminId = acceptInv.json().admin.id as number;
+  const invitedCookie = String(acceptInv.headers["set-cookie"]).split(";")[0];
+
+  // Invited finance manager cannot promote themselves or invite other admins
+  assert.equal(
+    (
+      await send(
+        "PATCH",
+        `/admin/staff/${invitedAdminId}`,
+        { role: "owner", currentPassword: "Invited-Admin-Pass-2027!" },
+        invitedCookie,
+      )
+    ).statusCode,
+    403,
+  );
+  assert.equal(
+    (
+      await send(
+        "POST",
+        "/admin/staff/invite",
+        { name: "Bad", email: "bad@cossyteens.com", role: "content_editor" },
+        invitedCookie,
+      )
+    ).statusCode,
+    403,
+  );
+
+  // Optional 2FA enroll + disable on invited admin
+  const invEnroll = await send("POST", "/admin/auth/mfa/enroll", {}, invitedCookie);
+  assert.equal(invEnroll.statusCode, 200);
+  const invConfirm = await send(
+    "POST",
+    "/admin/auth/mfa/confirm",
+    { code: generateTotpCode(invEnroll.json().manualEntryKey) },
+    invitedCookie,
+  );
+  assert.equal(invConfirm.statusCode, 200);
+  const invDisable = await send(
+    "POST",
+    "/admin/auth/mfa/disable",
+    { currentPassword: "Invited-Admin-Pass-2027!" },
+    invitedCookie,
+  );
+  assert.equal(invDisable.statusCode, 200);
+  assert.equal(invDisable.json().admin.mfaEnabled, false);
+
+  // Owner initiates atomic ownership transfer -> recipient accepts -> roles swap & old owner session invalidated
+  const initTransfer = await send(
+    "POST",
+    "/admin/ownership-transfer/initiate",
+    {
+      targetAdminId: invitedAdminId,
+      previousOwnerNewRole: "finance_manager",
+      currentPassword: "Admin-Strong-Pass-2027!",
+    },
+    adminCookie,
+  );
+  assert.equal(initTransfer.statusCode, 200);
+  const transferId = initTransfer.json().transfer.id as number;
+
+  const acceptTransfer = await send(
+    "POST",
+    `/admin/ownership-transfer/${transferId}/accept`,
+    { currentPassword: "Invited-Admin-Pass-2027!" },
+    invitedCookie,
+  );
+  assert.equal(acceptTransfer.statusCode, 200);
+  assert.equal(acceptTransfer.json().admin.role, "owner");
+
+  // Previous owner session was invalidated on role change
+  assert.equal(
+    (await send("GET", "/admin/overview", undefined, adminCookie)).statusCode,
+    401,
+  );
+
+  // Transfer ownership back to original owner so any later state remains clean
+  const origRelogin = await send("POST", "/admin/auth/login", {
+    email: "owner-admin@cossyteens.com",
+    password: "Admin-Strong-Pass-2027!",
+  });
+  assert.equal(origRelogin.statusCode, 200);
+  assert.equal(origRelogin.json().admin.role, "finance_manager");
+  const origCookie = String(origRelogin.headers["set-cookie"]).split(";")[0];
+  if (origRelogin.json().nextStep === "verify_mfa") {
+    const mfaVer = await send(
+      "POST",
+      "/admin/auth/mfa/verify",
+      { code: generateTotpCode(ownerMfaSecret) },
+      origCookie,
+    );
+    assert.equal(mfaVer.statusCode, 200);
+  }
+  const origAdminId = origRelogin.json().admin.id as number;
+
+  // Last-owner protection: new owner cannot suspend or remove themselves
+  assert.equal(
+    (
+      await send(
+        "DELETE",
+        `/admin/staff/${invitedAdminId}`,
+        { currentPassword: "Invited-Admin-Pass-2027!" },
+        invitedCookie,
+      )
+    ).statusCode,
+    400,
+  );
+
+  const transferBack = await send(
+    "POST",
+    "/admin/ownership-transfer/initiate",
+    {
+      targetAdminId: origAdminId,
+      previousOwnerNewRole: "finance_manager",
+      currentPassword: "Invited-Admin-Pass-2027!",
+    },
+    invitedCookie,
+  );
+  assert.equal(transferBack.statusCode, 200);
+  const acceptBack = await send(
+    "POST",
+    `/admin/ownership-transfer/${transferBack.json().transfer.id}/accept`,
+    { currentPassword: "Admin-Strong-Pass-2027!" },
+    origCookie,
+  );
+  assert.equal(acceptBack.statusCode, 200);
+  assert.equal(acceptBack.json().admin.role, "owner");
+  adminCookie = origCookie;
 });
