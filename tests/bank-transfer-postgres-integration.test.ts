@@ -210,6 +210,7 @@ if (!PG_URL) {
       mfaEnabled: true,
       mfaVerified: true,
       permissions: [
+        "overview.read",
         "payments.read",
         "payments.write",
         "digital_orders.read",
