@@ -3721,6 +3721,14 @@ export function registerAdminRoutes(
   });
 
   // --- Phase 7 & 8: Admin PWA Push Subscriptions & Admin Notifications ---
+  app.get(prefix + "/admin/me/push-public-key", async (req) => {
+    requireAdmin(req);
+    return {
+      configured: Boolean(pushProvider?.configured),
+      publicKey: pushProvider?.publicKey || null,
+    };
+  });
+
   app.get(prefix + "/admin/me/push-devices", async (req) => {
     const admin = requireAdmin(req);
     const devices = db

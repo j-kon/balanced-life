@@ -1379,6 +1379,14 @@ export function registerAdminRoutes(router: EdgeRouter, sql: SqlClient) {
   });
 
   // --- Phase 7 & 8: Admin PWA Push Subscriptions & Admin Notifications ---
+  router.get("/api/v1/admin/me/push-public-key", async (ctx) => {
+    requireAdmin(ctx);
+    return {
+      configured: Boolean(ctx.config.webPush.configured && ctx.config.webPush.publicKey),
+      publicKey: ctx.config.webPush.publicKey || null,
+    };
+  });
+
   router.get("/api/v1/admin/me/push-devices", async (ctx) => {
     const admin = requireAdmin(ctx);
     const rows = await sql`
@@ -1389,8 +1397,8 @@ export function registerAdminRoutes(router: EdgeRouter, sql: SqlClient) {
     `;
     return {
       webPush: {
-        configured: Boolean(ctx.config.vapidPublicKey && ctx.config.vapidPrivateKey),
-        publicKey: ctx.config.vapidPublicKey || null,
+        configured: Boolean(ctx.config.webPush.configured && ctx.config.webPush.publicKey),
+        publicKey: ctx.config.webPush.publicKey || null,
       },
       devices: rows.map((r) => ({
         id: Number(r.id),

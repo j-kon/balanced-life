@@ -1855,13 +1855,19 @@ if (!PG_URL) {
 
   test("16. Guest Online Access payment requests (NG/US/GB), idempotency, status isolation, one-tap verify & duplicate/concurrent approval protection", async () => {
     // Ensure US & GB domiciliary accounts & pricing are configured
-    await sql`
-      UPDATE public.settings
-      SET digital_edition_price_kobo = 350000,
-          digital_price_usd_cents = 500,
-          digital_price_gbp_pence = 400,
-          bank_transfer_enabled = true
-    `;
+    const cfgRes = await invoke("PUT", "/api/v1/admin/payment-settings", {
+      admin: ownerAdmin,
+      body: {
+        digitalEditionPriceKobo: 350000,
+        digitalPriceUsdCents: 500,
+        digitalPriceGbpPence: 400,
+        digitalAccessDurationMonths: 12,
+        whatsappSupportNumber: "+2349055002143",
+        whatsappSupportDisplay: "0905 500 2143",
+        bankTransferEnabled: true,
+      },
+    });
+    assert.equal(cfgRes.status, 200, JSON.stringify(cfgRes.json));
     await sql`
       UPDATE public.bank_accounts SET enabled = true WHERE id IN (${ngnAccountId}, ${usdAccountId})
     `;

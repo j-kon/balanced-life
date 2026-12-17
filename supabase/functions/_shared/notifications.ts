@@ -1353,7 +1353,7 @@ export async function dispatchAdminPaymentRequestPush(
   sql: SqlClient,
   config: EdgeEnvConfig,
 ): Promise<{ sent: number; failed: number }> {
-  if (!config.vapidPublicKey || !config.vapidPrivateKey) {
+  if (!config.webPush.configured || !config.webPush.publicKey || !config.webPush.privateKey) {
     return { sent: 0, failed: 0 };
   }
   const nowIso = new Date().toISOString();
@@ -1371,9 +1371,9 @@ export async function dispatchAdminPaymentRequestPush(
   if (subs.length === 0) return { sent: 0, failed: 0 };
 
   webpush.setVapidDetails(
-    config.vapidSubject,
-    config.vapidPublicKey,
-    config.vapidPrivateKey,
+    config.webPush.subject,
+    config.webPush.publicKey,
+    config.webPush.privateKey,
   );
   const payload = JSON.stringify({
     title: "New Payment Awaiting Verification",
