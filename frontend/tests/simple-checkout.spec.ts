@@ -420,15 +420,14 @@ test("Mid-flight price/account change reconciliation (409) & verified 6-digit em
   page,
 }) => {
   await page.setViewportSize({ width: 390, height: 844 });
-  let configCalls = 0;
+  let priceUpdated = false;
   let capturedReconcilePayload: Record<string, unknown> | null = null;
 
   await page.route("**/api/v1/**", async (route) => {
     const path = new URL(route.request().url()).pathname.replace("/api/v1", "");
     if (path === "/config") {
-      configCalls += 1;
-      const ngPrice = configCalls > 1 ? 450000 : 350000;
-      const ngFormatted = configCalls > 1 ? "₦4,500" : "₦3,500";
+      const ngPrice = priceUpdated ? 450000 : 350000;
+      const ngFormatted = priceUpdated ? "₦4,500" : "₦3,500";
       await route.fulfill({
         json: {
           ...defaultConfig,
@@ -457,6 +456,7 @@ test("Mid-flight price/account change reconciliation (409) & verified 6-digit em
     if (path === "/online-access/payment-requests" && route.request().method() === "POST") {
       const body = route.request().postDataJSON() as Record<string, unknown>;
       if (!body.confirmAlreadyTransferred) {
+        priceUpdated = true;
         await route.fulfill({
           status: 409,
           json: {

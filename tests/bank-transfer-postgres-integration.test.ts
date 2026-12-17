@@ -2196,7 +2196,11 @@ if (!PG_URL) {
     `;
     const replacementNgId = Number(replacementNg.id);
     await sql`UPDATE public.bank_accounts SET is_default = false WHERE id = ${ngnAccountId}`;
-    await sql`UPDATE public.app_settings SET digital_edition_price_kobo = 480000 WHERE id = 1`;
+    await sql`
+      INSERT INTO public.settings (key, value)
+      VALUES ('digitalEditionPriceKobo', '480000')
+      ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
+    `;
 
     // Idempotent retry of victimReq MUST return ORIGINAL 350000 & ORIGINAL bank account number
     const idempReplay = await invoke("POST", "/api/v1/online-access/payment-requests", {
@@ -2261,7 +2265,11 @@ if (!PG_URL) {
     // Restore original NG bank account & price
     await sql`DELETE FROM public.bank_accounts WHERE id = ${replacementNgId}`;
     await sql`UPDATE public.bank_accounts SET is_default = true WHERE id = ${ngnAccountId}`;
-    await sql`UPDATE public.app_settings SET digital_edition_price_kobo = 350000 WHERE id = 1`;
+    await sql`
+      INSERT INTO public.settings (key, value)
+      VALUES ('digitalEditionPriceKobo', '350000')
+      ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
+    `;
 
     // 5. Consistent eligibility (pilot mode), availability restriction, and rate limits
     const pilotCfg = await invoke("GET", "/api/v1/config", {
@@ -2287,7 +2295,11 @@ if (!PG_URL) {
     assert.equal(pilotBlocked.status, 403);
 
     // Availability restriction
-    await sql`UPDATE public.app_settings SET digital_edition_availability = 'unavailable' WHERE id = 1`;
+    await sql`
+      INSERT INTO public.settings (key, value)
+      VALUES ('digitalEditionAvailability', 'unavailable')
+      ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
+    `;
     const unavailableBlocked = await invoke("POST", "/api/v1/online-access/payment-requests", {
       ip: "203.0.113.17",
       body: {
@@ -2297,7 +2309,11 @@ if (!PG_URL) {
       },
     });
     assert.equal(unavailableBlocked.status, 400);
-    await sql`UPDATE public.app_settings SET digital_edition_availability = 'available' WHERE id = 1`;
+    await sql`
+      INSERT INTO public.settings (key, value)
+      VALUES ('digitalEditionAvailability', 'available')
+      ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
+    `;
 
     // Abuse rate limits (8 requests/hr per email -> 9th returns 429)
     const spamEmail = "pg-rate-limit-spam@example.com";
