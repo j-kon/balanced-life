@@ -1174,10 +1174,11 @@ export function registerAdminRoutes(
       "partial_payment",
       "overpayment_review",
       "clarification_requested",
+      "manual_reconciliation",
     ]);
     const todayPrefix = new Date().toISOString().slice(0, 10);
     const formattedBts = btRowsLocal.map((r) =>
-      formatBankTransferForAdmin(r, btAccountMap.get(r.bankAccountId) ?? null),
+      formatBankTransferForAdmin(r, btAccountMap.get(r.bankAccountId) ?? null, settings),
     );
     const pendingPayments = formattedBts.filter((p) => PENDING_BT.has(p.status));
     const paymentsVerifiedToday = btRowsLocal.filter(

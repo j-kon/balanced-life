@@ -38,12 +38,14 @@ export type GuestPaymentRequestState = {
   status:
     | "awaiting_verification"
     | "clarification_requested"
+    | "manual_reconciliation"
     | "verified"
     | "rejected"
     | "refunded"
     | "cancelled";
   statusLabel: string;
   rawStatus?: string;
+  requiresManualReconciliation?: boolean;
   statusToken?: string;
   email: string;
   country: "NG" | "US" | "GB";
@@ -196,10 +198,12 @@ export function OnlineAccessPaymentCard({
   const [pendingMismatch, setPendingMismatch] = useState<{
     email: string;
     country: "NG" | "US" | "GB";
+    priorQuoteToken?: string;
     priorBankAccountId: number;
     priorBankLabel: string;
     priorAmountMinor: number;
     priorFormattedAmount: string;
+    quoteVerified: boolean;
     previousAccountValid: boolean;
     message: string;
   } | null>(null);
@@ -323,6 +327,10 @@ export function OnlineAccessPaymentCard({
 
     const targetEmail = confirmAlreadyTransferred && pendingMismatch ? pendingMismatch.email : cleanEmail;
     const targetCountry = confirmAlreadyTransferred && pendingMismatch ? pendingMismatch.country : activeOption.country;
+    const quoteToken =
+      confirmAlreadyTransferred && pendingMismatch
+        ? pendingMismatch.priorQuoteToken
+        : activeOption.quoteToken;
     const displayedBankAccountId =
       confirmAlreadyTransferred && pendingMismatch
         ? pendingMismatch.priorBankAccountId
@@ -341,6 +349,7 @@ export function OnlineAccessPaymentCard({
           email: targetEmail,
           country: targetCountry,
           idempotencyKey,
+          ...(quoteToken ? { quoteToken } : {}),
           displayedBankAccountId,
           displayedAmountMinor,
           ...(confirmAlreadyTransferred ? { confirmAlreadyTransferred: true } : {}),
@@ -364,10 +373,12 @@ export function OnlineAccessPaymentCard({
         setPendingMismatch({
           email: cleanEmail,
           country: activeOption.country,
+          priorQuoteToken: activeOption.quoteToken,
           priorBankAccountId: bank.id,
           priorBankLabel: `${bank.bankName} · ${bank.accountNumber}`,
           priorAmountMinor: activeOption.priceMinor,
           priorFormattedAmount: formattedAmount,
+          quoteVerified: apiErr.data?.quoteVerified === true,
           previousAccountValid: apiErr.data?.previousAccountValid !== false,
           message:
             apiErr.message ||
@@ -519,11 +530,12 @@ export function OnlineAccessPaymentCard({
     const isVerified = activeRequest.status === "verified";
     const isRejected = activeRequest.status === "rejected";
     const isClarification = activeRequest.status === "clarification_requested";
+    const isManualReconciliation = activeRequest.status === "manual_reconciliation";
     const statusBadgeClass = isVerified
       ? "oa-status-badge verified"
       : isRejected
         ? "oa-status-badge rejected"
-        : isClarification
+        : isClarification || isManualReconciliation
           ? "oa-status-badge warning"
           : "oa-status-badge pending";
 
@@ -538,7 +550,7 @@ export function OnlineAccessPaymentCard({
             <span className={statusBadgeClass} data-testid="oa-payment-status-badge">
               {isVerified ? (
                 <CheckCircle2 size={15} aria-hidden="true" />
-              ) : isRejected || isClarification ? (
+              ) : isRejected || isClarification || isManualReconciliation ? (
                 <AlertCircle size={15} aria-hidden="true" />
               ) : (
                 <Clock size={15} aria-hidden="true" />
@@ -562,9 +574,11 @@ export function OnlineAccessPaymentCard({
               ? "Payment Verified — Access Ready"
               : isRejected
                 ? "Payment Not Approved"
-                : isClarification
-                  ? "Clarification Needed"
-                  : "Payment Request Recorded"}
+                : isManualReconciliation
+                  ? "Manual Reconciliation Required"
+                  : isClarification
+                    ? "Clarification Needed"
+                    : "Payment Request Recorded"}
           </h3>
           <p className="oa-payment-sub">
             {isVerified
@@ -572,10 +586,12 @@ export function OnlineAccessPaymentCard({
               : isRejected
                 ? activeRequest.rejectionReason ||
                   "We could not confirm this transfer in our bank account. Contact support on WhatsApp if you need help."
-                : isClarification
-                  ? activeRequest.clarificationMessage ||
-                    "Our finance team needs a clearer receipt or transfer reference on WhatsApp to finish verifying your payment."
-                  : "Your payment request is saved. Open WhatsApp below and attach your bank transfer receipt so our team can verify and activate your access."}
+                : isManualReconciliation
+                  ? "Your payment details could not be matched to an active server quote and have been queued for manual finance reconciliation. Please attach your transfer receipt on WhatsApp so our team can review it."
+                  : isClarification
+                    ? activeRequest.clarificationMessage ||
+                      "Our finance team needs a clearer receipt or transfer reference on WhatsApp to finish verifying your payment."
+                    : "Your payment request is saved. Open WhatsApp below and attach your bank transfer receipt so our team can verify and activate your access."}
           </p>
         </div>
 
@@ -968,18 +984,18 @@ export function OnlineAccessPaymentCard({
                   <strong>Payment details were just updated</strong>
                   <p style={{ margin: 0 }}>{pendingMismatch.message}</p>
                   <div className="actions" style={{ marginTop: "2px" }}>
-                    {pendingMismatch.previousAccountValid && (
-                      <button
-                        type="button"
-                        className="button small"
-                        disabled={submitting}
-                        onClick={() => void handleSubmitPaymentRequest(true)}
-                      >
-                        {submitting
-                          ? "Saving..."
-                          : `I already transferred ${pendingMismatch.priorFormattedAmount} — Save for verification`}
-                      </button>
-                    )}
+                    <button
+                      type="button"
+                      className="button small"
+                      disabled={submitting}
+                      onClick={() => void handleSubmitPaymentRequest(true)}
+                    >
+                      {submitting
+                        ? "Saving..."
+                        : pendingMismatch.quoteVerified
+                          ? `I already transferred ${pendingMismatch.priorFormattedAmount} — Save for verification`
+                          : `I already transferred ${pendingMismatch.priorFormattedAmount} — Submit for manual reconciliation`}
+                    </button>
                     <button
                       type="button"
                       className="button outline small"

@@ -106,7 +106,11 @@ export function registerPublicRoutes(router: EdgeRouter, sql: SqlClient) {
     ]);
     const currentDate = new Date().toISOString().slice(0, 10);
     const allowedForUser = isBankTransferAllowedForUser(ctx.config, ctx.user);
-    const rawOnlineAccessPayment = buildOnlineAccessPaymentConfig(settings, allBankAccounts);
+    const rawOnlineAccessPayment = buildOnlineAccessPaymentConfig(
+      settings,
+      allBankAccounts,
+      ctx.config,
+    );
     const onlineAccessPayment = {
       ...rawOnlineAccessPayment,
       enabled: Boolean(rawOnlineAccessPayment.enabled && allowedForUser),

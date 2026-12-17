@@ -248,10 +248,15 @@ export function registerAdminRoutes(router: EdgeRouter, sql: SqlClient) {
       "partial_payment",
       "overpayment_review",
       "clarification_requested",
+      "manual_reconciliation",
     ]);
     const todayPrefix = nowIso.slice(0, 10);
     const formattedBankTransfers = bankTransferRows.map((row) =>
-      formatBankTransferPayment(row, bankAccountMap.get(Number(row.bank_account_id)) ?? null),
+      formatBankTransferPayment(
+        row,
+        bankAccountMap.get(Number(row.bank_account_id)) ?? null,
+        settings,
+      ),
     );
     const pendingPayments = formattedBankTransfers.filter((p) =>
       PENDING_BT_STATUSES.has(String(p.status)),

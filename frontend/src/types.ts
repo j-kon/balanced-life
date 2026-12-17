@@ -171,6 +171,8 @@ export type OnlineAccessPaymentCountryOption = {
   unavailableReason?: string;
   priceMinor: number | null;
   formattedPrice: string;
+  quoteToken?: string;
+  quoteExpiresAt?: string;
   bankAccount: {
     id: number;
     bankName: string;

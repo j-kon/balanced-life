@@ -19,6 +19,7 @@ const MOCK_ONLINE_ACCESS_PAYMENT = {
       unavailableReason: "",
       priceMinor: 350000,
       formattedPrice: "₦3,500",
+      quoteToken: "blq1.mock-ng-quote-token.0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
       bankAccount: {
         id: 1,
         bankName: "Access Bank",
@@ -137,6 +138,7 @@ for (const width of [320, 390, 768, 1280]) {
           email: string;
           country: "NG" | "US" | "GB";
           idempotencyKey?: string;
+          quoteToken?: string;
           displayedBankAccountId?: number;
           displayedAmountMinor?: number;
         };
@@ -146,6 +148,9 @@ for (const width of [320, 390, 768, 1280]) {
         expect(body.displayedBankAccountId).toBe(chosen.bankAccount.id);
         expect(body.displayedAmountMinor).toBe(chosen.priceMinor);
         expect((body.idempotencyKey || "").length).toBeGreaterThanOrEqual(16);
+        if (body.country === "NG") {
+          expect(body.quoteToken).toBe(MOCK_ONLINE_ACCESS_PAYMENT.countries[0].quoteToken);
+        }
         const ref = `BLT-DIG-20261217-${body.country}99`;
         const msg = [
           "Hello, I have made payment for The Balanced Life Devotional Online Access.",
@@ -463,6 +468,7 @@ test("Mid-flight price/account change reconciliation (409) & verified 6-digit em
             message:
               "Payment details were updated after you opened this page. Confirm below if you already transferred using the earlier details.",
             code: "PAYMENT_DETAILS_CHANGED",
+            quoteVerified: true,
             previousAccountValid: true,
           },
         });
@@ -546,6 +552,7 @@ test("Mid-flight price/account change reconciliation (409) & verified 6-digit em
   await expect(card.getByTestId("oa-payment-reference")).toHaveText("BLT-DIG-20261217-REC77");
   expect(capturedReconcilePayload).not.toBeNull();
   expect(capturedReconcilePayload!.confirmAlreadyTransferred).toBe(true);
+  expect(capturedReconcilePayload!.quoteToken).toBe(MOCK_ONLINE_ACCESS_PAYMENT.countries[0].quoteToken);
   expect(capturedReconcilePayload!.displayedAmountMinor).toBe(350000);
   expect(capturedReconcilePayload!.displayedBankAccountId).toBe(1);
 

@@ -63,6 +63,7 @@ export function registerBankTransferRoutes(router: EdgeRouter, sql: SqlClient) {
         country: z.enum(["NG", "US", "GB"]).default("NG"),
         customerName: z.string().trim().max(120).optional(),
         idempotencyKey: z.string().trim().max(160).optional(),
+        quoteToken: z.string().trim().max(1024).optional(),
         displayedBankAccountId: z.coerce.number().int().positive().optional(),
         displayedAmountMinor: z.coerce.number().int().positive().optional(),
         confirmAlreadyTransferred: z.boolean().optional(),
@@ -74,6 +75,7 @@ export function registerBankTransferRoutes(router: EdgeRouter, sql: SqlClient) {
       country: data.country,
       customerName: data.customerName,
       idempotencyKey: data.idempotencyKey,
+      quoteToken: data.quoteToken,
       displayedBankAccountId: data.displayedBankAccountId,
       displayedAmountMinor: data.displayedAmountMinor,
       confirmAlreadyTransferred: data.confirmAlreadyTransferred,
@@ -1037,28 +1039,31 @@ export function registerBankTransferRoutes(router: EdgeRouter, sql: SqlClient) {
     const emailFilter = (ctx.query.get("email") || "").trim().toLowerCase();
     const search = (ctx.query.get("search") || "").trim().toLowerCase();
 
-    const rows = status && status !== "all"
-      ? await sql`
-          SELECT p.*, ba.country AS ba_country, ba.account_rail AS ba_account_rail,
-                 ba.bank_name, ba.account_name, ba.account_number,
-                 ba.routing_number, ba.sort_code, ba.account_type, ba.iban, ba.swift_bic,
-                 ba.currency AS ba_currency, ba.is_default, ba.enabled AS ba_enabled, ba.instructions
-          FROM public.bank_transfer_payments p
-          INNER JOIN public.bank_accounts ba ON ba.id = p.bank_account_id
-          WHERE p.status = ${status}
-          ORDER BY p.id DESC
-          LIMIT 250
-        `
-      : await sql`
-          SELECT p.*, ba.country AS ba_country, ba.account_rail AS ba_account_rail,
-                 ba.bank_name, ba.account_name, ba.account_number,
-                 ba.routing_number, ba.sort_code, ba.account_type, ba.iban, ba.swift_bic,
-                 ba.currency AS ba_currency, ba.is_default, ba.enabled AS ba_enabled, ba.instructions
-          FROM public.bank_transfer_payments p
-          INNER JOIN public.bank_accounts ba ON ba.id = p.bank_account_id
-          ORDER BY p.id DESC
-          LIMIT 250
-        `;
+    const [settings, rows] = await Promise.all([
+      getAppSettings(sql),
+      status && status !== "all"
+        ? sql`
+            SELECT p.*, ba.country AS ba_country, ba.account_rail AS ba_account_rail,
+                   ba.bank_name, ba.account_name, ba.account_number,
+                   ba.routing_number, ba.sort_code, ba.account_type, ba.iban, ba.swift_bic,
+                   ba.currency AS ba_currency, ba.is_default, ba.enabled AS ba_enabled, ba.instructions
+            FROM public.bank_transfer_payments p
+            INNER JOIN public.bank_accounts ba ON ba.id = p.bank_account_id
+            WHERE p.status = ${status}
+            ORDER BY p.id DESC
+            LIMIT 250
+          `
+        : sql`
+            SELECT p.*, ba.country AS ba_country, ba.account_rail AS ba_account_rail,
+                   ba.bank_name, ba.account_name, ba.account_number,
+                   ba.routing_number, ba.sort_code, ba.account_type, ba.iban, ba.swift_bic,
+                   ba.currency AS ba_currency, ba.is_default, ba.enabled AS ba_enabled, ba.instructions
+            FROM public.bank_transfer_payments p
+            INNER JOIN public.bank_accounts ba ON ba.id = p.bank_account_id
+            ORDER BY p.id DESC
+            LIMIT 250
+          `,
+    ]);
 
     const txRefCounts = new Map<string, number>();
     const receiptHashCounts = new Map<string, number>();
@@ -1089,24 +1094,28 @@ export function registerBankTransferRoutes(router: EdgeRouter, sql: SqlClient) {
         return hay.includes(search);
       })
       .map((r) => ({
-        ...formatBankTransferPayment(r, {
-          id: r.bank_account_id,
-          country: r.ba_country,
-          account_rail: r.ba_account_rail,
-          bank_name: r.bank_name,
-          account_name: r.account_name,
-          account_number: r.account_number,
-          routing_number: r.routing_number,
-          sort_code: r.sort_code,
-          account_type: r.account_type,
-          iban: r.iban,
-          swift_bic: r.swift_bic,
-          currency: r.ba_currency,
-          is_default: r.is_default,
-          enabled: r.ba_enabled,
-          instructions: r.instructions,
-          updated_at: r.updated_at,
-        }),
+        ...formatBankTransferPayment(
+          r,
+          {
+            id: r.bank_account_id,
+            country: r.ba_country,
+            account_rail: r.ba_account_rail,
+            bank_name: r.bank_name,
+            account_name: r.account_name,
+            account_number: r.account_number,
+            routing_number: r.routing_number,
+            sort_code: r.sort_code,
+            account_type: r.account_type,
+            iban: r.iban,
+            swift_bic: r.swift_bic,
+            currency: r.ba_currency,
+            is_default: r.is_default,
+            enabled: r.ba_enabled,
+            instructions: r.instructions,
+            updated_at: r.updated_at,
+          },
+          settings,
+        ),
         duplicateTxRef: Boolean(
           r.normalized_tx_ref && (txRefCounts.get(String(r.normalized_tx_ref)) || 0) > 1,
         ),
@@ -1118,7 +1127,8 @@ export function registerBankTransferRoutes(router: EdgeRouter, sql: SqlClient) {
     const [counts, storage] = await Promise.all([
       sql`
         SELECT
-          COUNT(*) FILTER (WHERE status IN ('submitted', 'under_verification', 'partial_payment', 'overpayment_review'))::int AS pending_review,
+          COUNT(*) FILTER (WHERE status IN ('submitted', 'under_verification', 'partial_payment', 'overpayment_review', 'manual_reconciliation'))::int AS pending_review,
+          COUNT(*) FILTER (WHERE status = 'manual_reconciliation')::int AS manual_reconciliation,
           COUNT(*) FILTER (WHERE status = 'clarification_requested')::int AS awaiting_clarification,
           COUNT(*) FILTER (WHERE status IN ('verified', 'access_activated'))::int AS verified_total,
           COUNT(*) FILTER (WHERE status = 'rejected')::int AS rejected_total,
@@ -1136,6 +1146,7 @@ export function registerBankTransferRoutes(router: EdgeRouter, sql: SqlClient) {
       items: filtered,
       counts: {
         pendingReview: Number(counts[0]?.pending_review || 0),
+        manualReconciliation: Number(counts[0]?.manual_reconciliation || 0),
         awaitingClarification: Number(counts[0]?.awaiting_clarification || 0),
         verifiedTotal: Number(counts[0]?.verified_total || 0),
         rejectedTotal: Number(counts[0]?.rejected_total || 0),

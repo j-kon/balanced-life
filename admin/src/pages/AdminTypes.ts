@@ -29,6 +29,19 @@ export type AdminSectionId =
   | "Activity & Security"
   | "Settings";
 
+export type AdminPaymentAmountDiscrepancy = {
+  hasDiscrepancy: boolean;
+  kind:
+    | "none"
+    | "verified_prior_quote"
+    | "unverified_manual_reconciliation"
+    | "underpayment_claim";
+  summary: string;
+  expectedAmountKobo: number;
+  claimedAmountKobo: number | null;
+  currentConfiguredPriceKobo: number | null;
+};
+
 export type AdminPendingPaymentItem = {
   id: number;
   paymentReference: string;
@@ -39,8 +52,12 @@ export type AdminPendingPaymentItem = {
   customerName: string;
   customerEmail: string;
   expectedAmountKobo: number;
+  submittedAmountKobo?: number | null;
   currency: string;
   verifiedAmountKobo?: number | null;
+  currentConfiguredPriceKobo?: number | null;
+  amountDiscrepancy?: AdminPaymentAmountDiscrepancy | null;
+  customerNote?: string;
   status: string;
   transactionReference?: string;
   confirmedBankTxRef?: string;

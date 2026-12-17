@@ -5552,19 +5552,23 @@ test("Phases 1-8 Upgrade: guest payment requests (NG/US/GB), duplicate protectio
 });
 
 test("Post-deployment audit: displayed terms reconciliation, idempotent original snapshot, status privacy & recovery, eligibility & rate limits", async () => {
-  // Fetch initial config & NG bank account snapshot
+  // Fetch initial config & NG/US server-signed quotes
   const cfg1 = (await send("GET", "/config")).json();
-  const ngOpt1 = (
-    cfg1.onlineAccessPayment.countries as Array<{
-      country: string;
-      priceMinor: number;
-      bankAccount: { id: number; accountNumber: string };
-    }>
-  ).find((c) => c.country === "NG")!;
+  const countries1 = cfg1.onlineAccessPayment.countries as Array<{
+    country: string;
+    priceMinor: number;
+    quoteToken?: string;
+    bankAccount: { id: number; accountNumber: string };
+  }>;
+  const ngOpt1 = countries1.find((c) => c.country === "NG")!;
+  const usOpt1 = countries1.find((c) => c.country === "US")!;
   assert.ok(ngOpt1 && ngOpt1.bankAccount?.id);
+  assert.ok(ngOpt1.quoteToken && ngOpt1.quoteToken.startsWith("blq1."), "Server must issue signed quoteToken");
   const originalNgAccountId = ngOpt1.bankAccount.id;
   const originalNgAccountNumber = ngOpt1.bankAccount.accountNumber;
   const originalNgPrice = ngOpt1.priceMinor;
+  const originalNgQuoteToken = ngOpt1.quoteToken;
+  const originalUsQuoteToken = usOpt1?.quoteToken || "";
 
   // 1. Privacy: Two callers with same email + country and DIFFERENT idempotency keys must NEVER disclose each other's reference
   const victimEmail = "privacy-victim@example.org";
@@ -5694,28 +5698,185 @@ test("Post-deployment audit: displayed terms reconciliation, idempotent original
     email: staleCustomerEmail,
     country: "NG",
     idempotencyKey: "stale-terms-attempt-key-0001",
+    quoteToken: originalNgQuoteToken,
     displayedBankAccountId: originalNgAccountId,
     displayedAmountMinor: originalNgPrice,
   });
   assert.equal(mismatchRes.statusCode, 409);
   assert.equal(mismatchRes.json().code, "PAYMENT_DETAILS_CHANGED");
+  assert.equal(mismatchRes.json().quoteVerified, true);
   assert.equal(mismatchRes.json().previousAccountValid, true);
   assert.equal(mismatchRes.json().latest.priceMinor, 450000);
   assert.equal(mismatchRes.json().latest.bankAccount.id, replacementNgAccountId);
+  assert.ok(String(mismatchRes.json().latest.quoteToken || "").startsWith("blq1."));
 
-  // Safe reconciliation path: customer confirms they already transferred under prior displayed details
+  // Safe reconciliation path WITH authentic server-signed quote saves original bank account & amount
   const reconciledRes = await send("POST", "/online-access/payment-requests", {
     email: staleCustomerEmail,
     country: "NG",
     idempotencyKey: "stale-terms-attempt-key-0001",
+    quoteToken: originalNgQuoteToken,
     displayedBankAccountId: originalNgAccountId,
     displayedAmountMinor: originalNgPrice,
     confirmAlreadyTransferred: true,
   });
   assert.equal(reconciledRes.statusCode, 200);
+  assert.equal(reconciledRes.json().status, "awaiting_verification");
   assert.equal(reconciledRes.json().expectedAmountMinor, originalNgPrice);
   assert.equal(reconciledRes.json().bankAccount.id, originalNgAccountId);
   assert.equal(reconciledRes.json().bankAccount.accountNumber, originalNgAccountNumber);
+
+  // Admin overview explicitly surfaces verified prior-quote price discrepancy (350000 vs current 450000)
+  const overviewWithPriorQuote = (await send("GET", "/admin/overview", undefined, adminCookie)).json();
+  const priorQuotePending = (
+    overviewWithPriorQuote.pendingPayments as Array<{
+      id: number;
+      paymentReference: string;
+      status: string;
+      amountDiscrepancy?: { hasDiscrepancy: boolean; kind: string; summary: string } | null;
+    }>
+  ).find((p) => p.paymentReference === reconciledRes.json().paymentReference);
+  assert.ok(priorQuotePending, "Verified prior-quote payment must appear in pending queue");
+  assert.equal(priorQuotePending.amountDiscrepancy?.hasDiscrepancy, true);
+  assert.equal(priorQuotePending.amountDiscrepancy?.kind, "verified_prior_quote");
+
+  // SECURITY REGRESSION: Arbitrary underpayment without server-signed quote (e.g. ₦1 = 100 kobo)
+  // MUST NOT become expectedAmountMinor, MUST enter manual_reconciliation, and MUST block normal /verify
+  const underpayNoQuote = await send("POST", "/online-access/payment-requests", {
+    email: "attacker-underpay-noquote@example.org",
+    country: "NG",
+    idempotencyKey: "attacker-underpay-noquote-001",
+    displayedBankAccountId: originalNgAccountId,
+    displayedAmountMinor: 100,
+    confirmAlreadyTransferred: true,
+  });
+  assert.equal(underpayNoQuote.statusCode, 200);
+  assert.equal(underpayNoQuote.json().status, "manual_reconciliation");
+  assert.equal(underpayNoQuote.json().requiresManualReconciliation, true);
+  assert.equal(
+    underpayNoQuote.json().expectedAmountMinor,
+    450000,
+    "Authoritative current price (450000) MUST be stored, NEVER untrusted client 100 kobo",
+  );
+  assert.equal(
+    underpayNoQuote.json().bankAccount.id,
+    replacementNgAccountId,
+    "Authoritative active bank account MUST be stored, NEVER untrusted client bankAccountId",
+  );
+  const underpayId = Number(underpayNoQuote.json().paymentId);
+
+  // Admin overview MUST surface unverified manual_reconciliation discrepancy explicitly
+  const overviewManualRec = (await send("GET", "/admin/overview", undefined, adminCookie)).json();
+  const manualRecItem = (
+    overviewManualRec.pendingPayments as Array<{
+      id: number;
+      status: string;
+      expectedAmountKobo: number;
+      submittedAmountKobo: number | null;
+      amountDiscrepancy?: { hasDiscrepancy: boolean; kind: string; summary: string } | null;
+    }>
+  ).find((p) => p.id === underpayId);
+  assert.ok(manualRecItem, "Unverifiable payment must be visible to admins for manual reconciliation");
+  assert.equal(manualRecItem.status, "manual_reconciliation");
+  assert.equal(manualRecItem.expectedAmountKobo, 450000);
+  assert.equal(manualRecItem.submittedAmountKobo, 100);
+  assert.equal(manualRecItem.amountDiscrepancy?.hasDiscrepancy, true);
+  assert.equal(manualRecItem.amountDiscrepancy?.kind, "unverified_manual_reconciliation");
+
+  // Normal access activation MUST be strictly blocked (409) even if admin attempts to verify
+  const verifyBlocked1 = await send(
+    "POST",
+    `/admin/bank-transfers/${underpayId}/verify`,
+    {
+      fundsReceivedConfirmed: true,
+      receivingBankAccountId: replacementNgAccountId,
+      verifiedAmountKobo: 450000,
+      verifiedCurrency: "NGN",
+      confirmedBankTxRef: "ATK-BLOCKED-TX-001",
+    },
+    adminCookie,
+  );
+  assert.equal(verifyBlocked1.statusCode, 409);
+  assert.equal(verifyBlocked1.json().code, "MANUAL_RECONCILIATION_REQUIRED");
+
+  // State-laundering guard: under_verification is rejected (409) and request_clarification keeps manual_reconciliation
+  const moveUnderVer = await send(
+    "POST",
+    `/admin/bank-transfers/${underpayId}/review`,
+    { action: "under_verification", message: "Try move" },
+    adminCookie,
+  );
+  assert.equal(moveUnderVer.statusCode, 409);
+
+  const clarifyManual = await send(
+    "POST",
+    `/admin/bank-transfers/${underpayId}/review`,
+    { action: "request_clarification", message: "Please provide proof of full ₦4,500 transfer." },
+    adminCookie,
+  );
+  assert.equal(clarifyManual.statusCode, 200);
+  assert.equal(clarifyManual.json().payment.status, "manual_reconciliation");
+
+  const verifyBlockedAfterClarify = await send(
+    "POST",
+    `/admin/bank-transfers/${underpayId}/verify`,
+    {
+      fundsReceivedConfirmed: true,
+      receivingBankAccountId: replacementNgAccountId,
+      verifiedAmountKobo: 450000,
+      verifiedCurrency: "NGN",
+      confirmedBankTxRef: "ATK-BLOCKED-TX-002",
+    },
+    adminCookie,
+  );
+  assert.equal(verifyBlockedAfterClarify.statusCode, 409);
+
+  // Tampered quote token (modified payload) MUST be routed to manual_reconciliation
+  const [qPrefix, qPayload, qSig] = originalNgQuoteToken.split(".");
+  const parsedQuote = JSON.parse(Buffer.from(qPayload, "base64url").toString("utf8")) as Record<string, unknown>;
+  parsedQuote.amountMinor = 100;
+  const tamperedQuote = `${qPrefix}.${Buffer.from(JSON.stringify(parsedQuote), "utf8").toString("base64url")}.${qSig}`;
+  const tamperedRes = await send("POST", "/online-access/payment-requests", {
+    email: "attacker-tampered-quote@example.org",
+    country: "NG",
+    idempotencyKey: "attacker-tampered-quote-0001",
+    quoteToken: tamperedQuote,
+    displayedBankAccountId: originalNgAccountId,
+    displayedAmountMinor: 100,
+    confirmAlreadyTransferred: true,
+  });
+  assert.equal(tamperedRes.statusCode, 200);
+  assert.equal(tamperedRes.json().status, "manual_reconciliation");
+  assert.equal(tamperedRes.json().expectedAmountMinor, 450000);
+
+  // Client contradicting authentic quote (valid ₦3,500 quote + client claims ₦1) MUST be routed to manual_reconciliation
+  const contradictedRes = await send("POST", "/online-access/payment-requests", {
+    email: "attacker-contradict-quote@example.org",
+    country: "NG",
+    idempotencyKey: "attacker-contradict-quote-001",
+    quoteToken: originalNgQuoteToken,
+    displayedBankAccountId: originalNgAccountId,
+    displayedAmountMinor: 100,
+    confirmAlreadyTransferred: true,
+  });
+  assert.equal(contradictedRes.statusCode, 200);
+  assert.equal(contradictedRes.json().status, "manual_reconciliation");
+  assert.equal(contradictedRes.json().expectedAmountMinor, 450000);
+
+  // Cross-country quote replay (US $5 quote replayed on NG request) MUST be routed to manual_reconciliation
+  if (originalUsQuoteToken) {
+    const crossCountryRes = await send("POST", "/online-access/payment-requests", {
+      email: "attacker-cross-country@example.org",
+      country: "NG",
+      idempotencyKey: "attacker-cross-country-0001",
+      quoteToken: originalUsQuoteToken,
+      displayedAmountMinor: 500,
+      confirmAlreadyTransferred: true,
+    });
+    assert.equal(crossCountryRes.statusCode, 200);
+    assert.equal(crossCountryRes.json().status, "manual_reconciliation");
+    assert.equal(crossCountryRes.json().expectedAmountMinor, 450000);
+  }
 
   // Restore original NG bank account & price so later tests stay clean
   await send(

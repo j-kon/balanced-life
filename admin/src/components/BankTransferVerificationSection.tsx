@@ -53,6 +53,16 @@ type AdminBankTransferItem = {
   receiptNumber: string | null;
   duplicateTxRef?: boolean;
   duplicateReceipt?: boolean;
+  currentConfiguredPriceKobo?: number | null;
+  amountDiscrepancy?: {
+    hasDiscrepancy: boolean;
+    kind: string;
+    summary: string;
+    expectedAmountKobo: number;
+    claimedAmountKobo: number | null;
+    currentConfiguredPriceKobo: number | null;
+  } | null;
+  customerNote?: string;
   adminNotes: string;
   createdAt: string;
 };
@@ -97,6 +107,8 @@ function statusDescription(status: string): string {
       return "Payment is actively under finance review. Verify the bank transaction reference and credited amount before activation.";
     case "clarification_requested":
       return "Additional clarification has been requested from the customer.";
+    case "manual_reconciliation":
+      return "Unverifiable historical payment terms were submitted without an authentic server-signed quote. Normal access activation is strictly blocked — verify actual cleared funds against current pricing, request clarification, or reject.";
     case "partial_payment":
       return "Partial payment recorded. Full expected amount must be confirmed before activating access.";
     case "overpayment_review":
@@ -634,6 +646,7 @@ export function BankTransferVerificationSection({
               <option value="partial_payment">Partial Payment</option>
               <option value="overpayment_review">Overpayment Review</option>
               <option value="clarification_requested">Clarification Requested</option>
+              <option value="manual_reconciliation">Manual Reconciliation Required</option>
               <option value="access_activated">Verified &amp; Activated</option>
               <option value="rejected">Rejected</option>
               <option value="refunded">Refunded</option>
@@ -696,6 +709,18 @@ export function BankTransferVerificationSection({
                         {item.submittedAmountKobo !== null && (
                           <div className="muted">
                             Submitted: {formatCurrency(item.submittedAmountKobo, item.currency)}
+                          </div>
+                        )}
+                        {item.amountDiscrepancy?.hasDiscrepancy && (
+                          <div
+                            className="pill"
+                            title={item.amountDiscrepancy.summary}
+                            style={{ background: "#fef3c7", color: "#92400e", marginTop: "4px" }}
+                          >
+                            <AlertTriangle size={12} aria-hidden="true" />{" "}
+                            {item.status === "manual_reconciliation"
+                              ? "Unverified terms (blocked)"
+                              : "Amount discrepancy"}
                           </div>
                         )}
                       </td>

@@ -378,4 +378,65 @@ test.describe("Admin Mobile-First Redesign, Pending Queue, Team Management & PWA
 
     await ctx.close();
   });
+
+  test("Manual reconciliation payment displays discrepancy warning and blocks normal Verify & Activate", async ({
+    browser,
+  }) => {
+    const ctx = await browser.newContext({
+      viewport: { width: 390, height: 844 },
+      serviceWorkers: "block",
+    });
+    const page = await ctx.newPage();
+    const pendingState = [
+      {
+        id: 299,
+        paymentReference: "BLT-DIG-20261217-MREC",
+        orderKind: "digital_edition",
+        paymentCountry: "NG",
+        paymentChannel: "online_access_guest",
+        bankAccountId: 4,
+        customerName: "Manual Rec Tester",
+        customerEmail: "manual.rec@example.com",
+        expectedAmountKobo: 450000,
+        submittedAmountKobo: 100,
+        currency: "NGN",
+        status: "manual_reconciliation",
+        currentConfiguredPriceKobo: 450000,
+        amountDiscrepancy: {
+          hasDiscrepancy: true,
+          kind: "unverified_manual_reconciliation",
+          summary:
+            "Unverifiable historical payment terms — customer claimed ₦1 vs authoritative price ₦4,500. Normal access activation is blocked; manual reconciliation required.",
+          expectedAmountKobo: 450000,
+          claimedAmountKobo: 100,
+          currentConfiguredPriceKobo: 450000,
+        },
+        submittedAt: "2026-12-17T10:00:00.000Z",
+        createdAt: "2026-12-17T10:00:00.000Z",
+        bankAccount: {
+          id: 4,
+          bankName: "Access Bank",
+          accountName: "Cossy Teens Consult Enterprises",
+          accountNumber: "1996043204",
+        },
+      },
+    ];
+    await mockAdminApis(page, pendingState);
+
+    await page.goto(`${ADMIN_URL}/dashboard`);
+    const queue = page.getByTestId("admin-pending-payments");
+    const recCard = queue.getByTestId("pending-payment-card-BLT-DIG-20261217-MREC");
+    await expect(recCard).toBeVisible();
+    await expect(recCard.getByTestId("payment-discrepancy-BLT-DIG-20261217-MREC")).toBeVisible();
+    await expect(recCard.getByText(/Normal Activation Blocked/i)).toBeVisible();
+    await expect(recCard.getByRole("button", { name: /Verify & Activate/i })).toHaveCount(0);
+    await expect(recCard.getByRole("button", { name: /Clarify/i })).toBeVisible();
+    await expect(recCard.getByRole("button", { name: /Reject/i })).toBeVisible();
+
+    const overflow = await page.evaluate(
+      () => document.documentElement.scrollWidth > window.innerWidth + 1,
+    );
+    expect(overflow).toBe(false);
+    await ctx.close();
+  });
 });

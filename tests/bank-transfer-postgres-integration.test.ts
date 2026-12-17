@@ -15,6 +15,7 @@ import { registerPublicRoutes } from "../supabase/functions/_shared/routes/publi
 import { hashPassword } from "../supabase/functions/_shared/crypto.ts";
 import {
   manualVerifyAndActivateOnlineAccess,
+  signOnlineAccessPaymentQuote,
   submitBankTransferProof,
 } from "../supabase/functions/_shared/bankTransfers.ts";
 import { getReaderAccessSummary } from "../supabase/functions/_shared/access.ts";
@@ -2180,8 +2181,20 @@ if (!PG_URL) {
       globalThis.fetch = origFetch;
     }
 
+    // Capture authentic server-signed quotes BEFORE admin changes NG price/account
+    const preChangeCfg = await invoke("GET", "/api/v1/config");
+    assert.equal(preChangeCfg.status, 200);
+    const preChangeCountries = (
+      preChangeCfg.json.onlineAccessPayment as {
+        countries: Array<{ country: string; quoteToken?: string; priceMinor: number }>;
+      }
+    ).countries;
+    const originalNgQuote = preChangeCountries.find((c) => c.country === "NG")?.quoteToken || "";
+    const originalUsQuote = preChangeCountries.find((c) => c.country === "US")?.quoteToken || "";
+    assert.ok(originalNgQuote.startsWith("blq1."), "Server /config must issue signed quoteToken for NG");
+
     // 4. Admin replaces NG bank account AND changes price -> idempotent retry returns ORIGINAL saved snapshot,
-    //    while a new customer with stale displayed details gets 409 and can safely reconcile!
+    //    while a new customer with stale displayed details gets 409 and can safely reconcile ONLY with valid server quote!
     const [replacementNg] = await sql`
       INSERT INTO public.bank_accounts (
         bank_name, account_name, account_number, currency, country, account_rail,
@@ -2223,7 +2236,7 @@ if (!PG_URL) {
     );
     assert.ok(String(idempReplay.json.whatsappMessage).includes("3,500"));
 
-    // New customer who opened page before update gets 409 PAYMENT_DETAILS_CHANGED
+    // New customer who opened page before update gets 409 PAYMENT_DETAILS_CHANGED with quoteVerified=true
     const staleEmail = "pg-stale-terms@example.com";
     const mismatch = await invoke("POST", "/api/v1/online-access/payment-requests", {
       ip: "203.0.113.15",
@@ -2231,27 +2244,31 @@ if (!PG_URL) {
         email: staleEmail,
         country: "NG",
         idempotencyKey: "pg-stale-attempt-key-0001",
+        quoteToken: originalNgQuote,
         displayedBankAccountId: ngnAccountId,
         displayedAmountMinor: 350000,
       },
     });
     assert.equal(mismatch.status, 409);
     assert.equal(mismatch.json.code, "PAYMENT_DETAILS_CHANGED");
+    assert.equal(mismatch.json.quoteVerified, true);
     assert.equal(mismatch.json.previousAccountValid, true);
 
-    // Safe reconciliation path saves original bank account & amount with audit note
+    // Legitimate historical reconciliation WITH authentic server-signed quote saves original bank account & amount
     const reconciled = await invoke("POST", "/api/v1/online-access/payment-requests", {
       ip: "203.0.113.15",
       body: {
         email: staleEmail,
         country: "NG",
         idempotencyKey: "pg-stale-attempt-key-0001",
+        quoteToken: originalNgQuote,
         displayedBankAccountId: ngnAccountId,
         displayedAmountMinor: 350000,
         confirmAlreadyTransferred: true,
       },
     });
     assert.equal(reconciled.status, 200, JSON.stringify(reconciled.json));
+    assert.equal(reconciled.json.status, "awaiting_verification");
     assert.equal(reconciled.json.expectedAmountMinor, 350000);
     assert.equal(
       (reconciled.json.bankAccount as { id: number }).id,
@@ -2260,7 +2277,187 @@ if (!PG_URL) {
     const [savedReconciled] = await sql`
       SELECT customer_note FROM public.bank_transfer_payments WHERE id = ${Number(reconciled.json.paymentId)}
     `;
-    assert.ok(String(savedReconciled.customer_note).includes("[PRIOR_TERMS_RECONCILIATION]"));
+    assert.ok(String(savedReconciled.customer_note).includes("[VERIFIED_QUOTE_PRIOR_TERMS]"));
+
+    // Admin overview explicitly surfaces the verified prior-quote discrepancy (350000 vs current 480000)
+    const adminOverviewPrior = await invoke("GET", "/api/v1/admin/overview", { admin: financeAdmin });
+    assert.equal(adminOverviewPrior.status, 200);
+    const priorPending = (
+      adminOverviewPrior.json.pendingPayments as Array<{
+        id: number;
+        amountDiscrepancy?: { hasDiscrepancy: boolean; kind: string } | null;
+      }>
+    ).find((p) => p.id === Number(reconciled.json.paymentId));
+    assert.ok(priorPending);
+    assert.equal(priorPending.amountDiscrepancy?.hasDiscrepancy, true);
+    assert.equal(priorPending.amountDiscrepancy?.kind, "verified_prior_quote");
+
+    // SECURITY REGRESSION 1: Arbitrary underpayment without server-signed quote (e.g., 100 kobo = ₦1)
+    // MUST route to 'manual_reconciliation', store authoritative current price (480000), and BLOCK normal activation
+    const underpayNoQuote = await invoke("POST", "/api/v1/online-access/payment-requests", {
+      ip: "203.0.113.21",
+      body: {
+        email: "pg-attacker-underpay@example.com",
+        country: "NG",
+        idempotencyKey: "pg-attacker-underpay-key-001",
+        displayedBankAccountId: ngnAccountId,
+        displayedAmountMinor: 100,
+        confirmAlreadyTransferred: true,
+      },
+    });
+    assert.equal(underpayNoQuote.status, 200, JSON.stringify(underpayNoQuote.json));
+    assert.equal(underpayNoQuote.json.status, "manual_reconciliation");
+    assert.equal(underpayNoQuote.json.requiresManualReconciliation, true);
+    assert.equal(
+      underpayNoQuote.json.expectedAmountMinor,
+      480000,
+      "Untrusted client amount (100) MUST NEVER become expected_amount_kobo",
+    );
+    assert.equal(
+      (underpayNoQuote.json.bankAccount as { id: number }).id,
+      replacementNgId,
+      "Untrusted client bankAccountId MUST NEVER override authoritative active bank account",
+    );
+    const manualRecId = Number(underpayNoQuote.json.paymentId);
+
+    // Admin overview & queue explicitly flag unverified discrepancy
+    const adminOverviewManual = await invoke("GET", "/api/v1/admin/overview", { admin: financeAdmin });
+    const manualRecRow = (
+      adminOverviewManual.json.pendingPayments as Array<{
+        id: number;
+        status: string;
+        expectedAmountKobo: number;
+        submittedAmountKobo: number | null;
+        amountDiscrepancy?: { hasDiscrepancy: boolean; kind: string } | null;
+      }>
+    ).find((p) => p.id === manualRecId);
+    assert.ok(manualRecRow);
+    assert.equal(manualRecRow.status, "manual_reconciliation");
+    assert.equal(manualRecRow.expectedAmountKobo, 480000);
+    assert.equal(manualRecRow.submittedAmountKobo, 100);
+    assert.equal(manualRecRow.amountDiscrepancy?.hasDiscrepancy, true);
+    assert.equal(manualRecRow.amountDiscrepancy?.kind, "unverified_manual_reconciliation");
+
+    // Normal access activation MUST be strictly blocked (409 MANUAL_RECONCILIATION_REQUIRED)
+    const blockedVerify = await invoke("POST", `/api/v1/admin/bank-transfers/${manualRecId}/verify`, {
+      admin: financeAdmin,
+      body: {
+        fundsReceivedConfirmed: true,
+        receivingBankAccountId: replacementNgId,
+        verifiedAmountKobo: 480000,
+        verifiedCurrency: "NGN",
+        confirmedBankTxRef: "PG-ATK-BLOCKED-001",
+      },
+    });
+    assert.equal(blockedVerify.status, 409);
+    assert.equal(blockedVerify.json.code, "MANUAL_RECONCILIATION_REQUIRED");
+
+    // State-laundering guard: under_verification rejected (409); request_clarification keeps manual_reconciliation
+    const moveUnderVer = await invoke("POST", `/api/v1/admin/bank-transfers/${manualRecId}/review`, {
+      admin: financeAdmin,
+      body: { action: "under_verification", message: "Attempt state bypass" },
+    });
+    assert.equal(moveUnderVer.status, 409);
+
+    const clarifyManual = await invoke("POST", `/api/v1/admin/bank-transfers/${manualRecId}/review`, {
+      admin: financeAdmin,
+      body: { action: "request_clarification", message: "Send full proof on WhatsApp" },
+    });
+    assert.equal(clarifyManual.status, 200);
+    assert.equal((clarifyManual.json.payment as { status: string }).status, "manual_reconciliation");
+
+    const blockedVerify2 = await invoke("POST", `/api/v1/admin/bank-transfers/${manualRecId}/verify`, {
+      admin: financeAdmin,
+      body: {
+        fundsReceivedConfirmed: true,
+        receivingBankAccountId: replacementNgId,
+        verifiedAmountKobo: 480000,
+        verifiedCurrency: "NGN",
+        confirmedBankTxRef: "PG-ATK-BLOCKED-002",
+      },
+    });
+    assert.equal(blockedVerify2.status, 409);
+
+    // SECURITY REGRESSION 2: Tampered quote token -> manual_reconciliation
+    const [pgPfx, pgPay, pgSig] = originalNgQuote.split(".");
+    const tamperedObj = JSON.parse(Buffer.from(pgPay, "base64url").toString("utf8")) as Record<string, unknown>;
+    tamperedObj.amountMinor = 100;
+    const tamperedPgQuote = `${pgPfx}.${Buffer.from(JSON.stringify(tamperedObj), "utf8").toString("base64url")}.${pgSig}`;
+    const tamperedPgRes = await invoke("POST", "/api/v1/online-access/payment-requests", {
+      ip: "203.0.113.22",
+      body: {
+        email: "pg-attacker-tampered@example.com",
+        country: "NG",
+        idempotencyKey: "pg-attacker-tampered-key-001",
+        quoteToken: tamperedPgQuote,
+        displayedBankAccountId: ngnAccountId,
+        displayedAmountMinor: 100,
+        confirmAlreadyTransferred: true,
+      },
+    });
+    assert.equal(tamperedPgRes.status, 200);
+    assert.equal(tamperedPgRes.json.status, "manual_reconciliation");
+    assert.equal(tamperedPgRes.json.expectedAmountMinor, 480000);
+
+    // SECURITY REGRESSION 3: Expired server-signed quote -> manual_reconciliation
+    const expiredQuote = signOnlineAccessPaymentQuote(testConfig, {
+      country: "NG",
+      currency: "NGN",
+      bankAccountId: ngnAccountId,
+      amountMinor: 350000,
+      nowMs: Date.now() - 48 * 3600 * 1000,
+      ttlSeconds: 3600,
+    }).quoteToken;
+    const expiredRes = await invoke("POST", "/api/v1/online-access/payment-requests", {
+      ip: "203.0.113.23",
+      body: {
+        email: "pg-attacker-expired@example.com",
+        country: "NG",
+        idempotencyKey: "pg-attacker-expired-key-001",
+        quoteToken: expiredQuote,
+        displayedBankAccountId: ngnAccountId,
+        displayedAmountMinor: 350000,
+        confirmAlreadyTransferred: true,
+      },
+    });
+    assert.equal(expiredRes.status, 200);
+    assert.equal(expiredRes.json.status, "manual_reconciliation");
+    assert.equal(expiredRes.json.expectedAmountMinor, 480000);
+
+    // SECURITY REGRESSION 4: Client-manipulated displayedAmountMinor contradicting authentic quote -> manual_reconciliation
+    const contradictRes = await invoke("POST", "/api/v1/online-access/payment-requests", {
+      ip: "203.0.113.24",
+      body: {
+        email: "pg-attacker-contradict@example.com",
+        country: "NG",
+        idempotencyKey: "pg-attacker-contradict-key-001",
+        quoteToken: originalNgQuote,
+        displayedBankAccountId: ngnAccountId,
+        displayedAmountMinor: 100,
+        confirmAlreadyTransferred: true,
+      },
+    });
+    assert.equal(contradictRes.status, 200);
+    assert.equal(contradictRes.json.status, "manual_reconciliation");
+    assert.equal(contradictRes.json.expectedAmountMinor, 480000);
+
+    // SECURITY REGRESSION 5: Cross-country quote replay (US $5 quote replayed on NG) -> manual_reconciliation
+    if (originalUsQuote) {
+      const crossRes = await invoke("POST", "/api/v1/online-access/payment-requests", {
+        ip: "203.0.113.25",
+        body: {
+          email: "pg-attacker-crosscountry@example.com",
+          country: "NG",
+          idempotencyKey: "pg-attacker-crosscountry-001",
+          quoteToken: originalUsQuote,
+          displayedAmountMinor: 500,
+          confirmAlreadyTransferred: true,
+        },
+      });
+      assert.equal(crossRes.status, 200);
+      assert.equal(crossRes.json.status, "manual_reconciliation");
+      assert.equal(crossRes.json.expectedAmountMinor, 480000);
+    }
 
     // Restore original NG bank account & price
     await sql`DELETE FROM public.bank_accounts WHERE id = ${replacementNgId}`;

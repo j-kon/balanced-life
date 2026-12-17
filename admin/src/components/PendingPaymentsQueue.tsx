@@ -25,6 +25,9 @@ function statusLabel(status: string): { text: string; tone: "pending" | "warning
   if (status === "verified" || status === "access_activated") {
     return { text: "Verified", tone: "verified" };
   }
+  if (status === "manual_reconciliation") {
+    return { text: "Manual Reconciliation", tone: "warning" };
+  }
   if (status === "clarification_requested") {
     return { text: "Clarification Requested", tone: "warning" };
   }
@@ -295,7 +298,27 @@ export function PendingPaymentsQueue({
                   </div>
                 </div>
 
-                {p.clarificationMessage && p.status === "clarification_requested" && (
+                {p.amountDiscrepancy?.hasDiscrepancy && (
+                  <div
+                    className="notice"
+                    role="alert"
+                    data-testid={`payment-discrepancy-${p.paymentReference}`}
+                    style={{ marginTop: "8px", padding: "10px 12px" }}
+                  >
+                    <AlertCircle size={16} aria-hidden="true" />
+                    <div style={{ fontSize: "0.86rem", lineHeight: 1.45 }}>
+                      <strong>
+                        {p.status === "manual_reconciliation"
+                          ? "Amount / Terms Discrepancy — Normal Activation Blocked"
+                          : "Payment Amount Discrepancy"}
+                      </strong>
+                      <div>{p.amountDiscrepancy.summary}</div>
+                    </div>
+                  </div>
+                )}
+
+                {p.clarificationMessage &&
+                  (p.status === "clarification_requested" || p.status === "manual_reconciliation") && (
                   <p className="admin-payment-note-inline">
                     Clarification sent: {p.clarificationMessage}
                   </p>
@@ -303,15 +326,17 @@ export function PendingPaymentsQueue({
 
                 {canVerify && (
                   <div className="admin-payment-actions">
-                    <button
-                      type="button"
-                      className="button small admin-payment-primary-btn"
-                      onClick={() => openPanel(p, "verify")}
-                      disabled={!isOnline}
-                    >
-                      <CheckCircle2 size={15} aria-hidden="true" />
-                      {isOpen && mode === "verify" ? "Hide Confirmation" : "Verify & Activate"}
-                    </button>
+                    {p.status !== "manual_reconciliation" && (
+                      <button
+                        type="button"
+                        className="button small admin-payment-primary-btn"
+                        onClick={() => openPanel(p, "verify")}
+                        disabled={!isOnline}
+                      >
+                        <CheckCircle2 size={15} aria-hidden="true" />
+                        {isOpen && mode === "verify" ? "Hide Confirmation" : "Verify & Activate"}
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="button outline small"
@@ -335,6 +360,14 @@ export function PendingPaymentsQueue({
                   <div className="admin-payment-drawer">
                     {mode === "verify" ? (
                       <div className="stack">
+                        {p.amountDiscrepancy?.hasDiscrepancy && (
+                          <div className="notice" role="alert" style={{ padding: "8px 10px" }}>
+                            <AlertCircle size={15} aria-hidden="true" />
+                            <span style={{ fontSize: "0.84rem" }}>
+                              <strong>Discrepancy Notice:</strong> {p.amountDiscrepancy.summary}
+                            </span>
+                          </div>
+                        )}
                         <div className="admin-autopop-summary">
                           Auto-filled: <strong>{p.customerEmail}</strong> ·{" "}
                           <strong>{amountLabel}</strong> ({countryLabel}) →{" "}

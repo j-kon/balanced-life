@@ -202,9 +202,123 @@ export function buildGuestWhatsAppMessage(params: {
   ].join("\n");
 }
 
+const PAYMENT_QUOTE_TTL_SECONDS = 24 * 60 * 60;
+
+export type VerifiedOnlineAccessQuoteLocal = {
+  v: 1;
+  country: PaymentCountry;
+  currency: PaymentCurrency;
+  bankAccountId: number;
+  amountMinor: number;
+  iat: number;
+  exp: number;
+};
+
+export type PaymentAmountDiscrepancyLocal = {
+  hasDiscrepancy: boolean;
+  kind:
+    | "none"
+    | "verified_prior_quote"
+    | "unverified_manual_reconciliation"
+    | "underpayment_claim";
+  summary: string;
+  expectedAmountKobo: number;
+  claimedAmountKobo: number | null;
+  currentConfiguredPriceKobo: number | null;
+};
+
+function resolvePaymentQuoteSecretLocal(): string {
+  const env = getEnvConfig();
+  const base =
+    env.security.passwordResetHmacKey?.trim() ||
+    env.adminMfaEncryptionKey?.trim() ||
+    "";
+  if (!base && env.isProduction) {
+    throw new HttpError(500, "Payment quote signing key is not configured.");
+  }
+  return sha256Hex(`bl:payment-quote-v1:${base || "dev-payment-quote-secret"}`);
+}
+
+export function signOnlineAccessPaymentQuoteLocal(params: {
+  country: PaymentCountry;
+  currency: PaymentCurrency;
+  bankAccountId: number;
+  amountMinor: number;
+  nowMs?: number;
+  ttlSeconds?: number;
+}): { quoteToken: string; quoteExpiresAt: string } {
+  const nowSec = Math.floor((params.nowMs ?? Date.now()) / 1000);
+  const ttl = Math.max(60, Math.min(7 * 24 * 3600, params.ttlSeconds ?? PAYMENT_QUOTE_TTL_SECONDS));
+  const payload: VerifiedOnlineAccessQuoteLocal = {
+    v: 1,
+    country: params.country,
+    currency: params.currency,
+    bankAccountId: params.bankAccountId,
+    amountMinor: params.amountMinor,
+    iat: nowSec,
+    exp: nowSec + ttl,
+  };
+  const encoded = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
+  const sig = createHmac("sha256", resolvePaymentQuoteSecretLocal()).update(encoded).digest("hex");
+  return {
+    quoteToken: `blq1.${encoded}.${sig}`,
+    quoteExpiresAt: new Date(payload.exp * 1000).toISOString(),
+  };
+}
+
+export function verifyOnlineAccessPaymentQuoteLocal(
+  rawToken: string | undefined,
+  expectedCountry: PaymentCountry,
+  expectedCurrency: PaymentCurrency,
+  nowMs = Date.now(),
+): VerifiedOnlineAccessQuoteLocal | null {
+  const clean = String(rawToken || "").trim();
+  if (!clean || clean.length > 1024) return null;
+  const parts = clean.split(".");
+  if (parts.length !== 3 || parts[0] !== "blq1") return null;
+  const [, encoded, providedSig] = parts;
+  if (!encoded || !/^[0-9a-f]{64}$/i.test(providedSig)) return null;
+  const expectedSig = createHmac("sha256", resolvePaymentQuoteSecretLocal()).update(encoded).digest("hex");
+  if (!safeEqualStrings(providedSig.toLowerCase(), expectedSig.toLowerCase())) {
+    return null;
+  }
+  try {
+    const decoded = Buffer.from(encoded, "base64url").toString("utf8");
+    const parsed = JSON.parse(decoded) as Partial<VerifiedOnlineAccessQuoteLocal>;
+    if (parsed.v !== 1) return null;
+    if (parsed.country !== expectedCountry || parsed.currency !== expectedCurrency) return null;
+    if (
+      typeof parsed.bankAccountId !== "number" ||
+      !Number.isInteger(parsed.bankAccountId) ||
+      parsed.bankAccountId <= 0
+    ) {
+      return null;
+    }
+    if (
+      typeof parsed.amountMinor !== "number" ||
+      !Number.isInteger(parsed.amountMinor) ||
+      parsed.amountMinor <= 0
+    ) {
+      return null;
+    }
+    if (typeof parsed.iat !== "number" || typeof parsed.exp !== "number") return null;
+    const nowSec = Math.floor(nowMs / 1000);
+    if (parsed.exp <= nowSec || parsed.iat > nowSec + 300) return null;
+    return parsed as VerifiedOnlineAccessQuoteLocal;
+  } catch {
+    return null;
+  }
+}
+
 export function mapCustomerStatus(rawStatus: string) {
   if (rawStatus === "verified" || rawStatus === "access_activated") {
     return { displayStatus: "verified" as const, statusLabel: "Payment Verified" };
+  }
+  if (rawStatus === "manual_reconciliation") {
+    return {
+      displayStatus: "manual_reconciliation" as const,
+      statusLabel: "Manual Reconciliation Required",
+    };
   }
   if (rawStatus === "clarification_requested") {
     return {
@@ -273,6 +387,15 @@ export function buildOnlineAccessPaymentConfigLocal(
       (a) => a.country === country && a.currency === currency && isBankAccountComplete(a, priceMinor),
     );
     const available = Boolean(eligible && matching && priceMinor && priceMinor > 0);
+    const signed =
+      available && matching && priceMinor
+        ? signOnlineAccessPaymentQuoteLocal({
+            country,
+            currency,
+            bankAccountId: matching.id,
+            amountMinor: priceMinor,
+          })
+        : null;
     return {
       country,
       countryName: COUNTRY_NAME_MAP[country],
@@ -283,6 +406,7 @@ export function buildOnlineAccessPaymentConfigLocal(
         : `${COUNTRY_NAME_MAP[country]} (${currency}) bank transfer account is temporarily unavailable.`,
       priceMinor: priceMinor ?? null,
       formattedPrice: priceMinor && priceMinor > 0 ? formatCurrencyAmount(priceMinor, currency) : "",
+      ...(signed ? { quoteToken: signed.quoteToken, quoteExpiresAt: signed.quoteExpiresAt } : {}),
       bankAccount:
         available && matching
           ? {
@@ -350,6 +474,7 @@ function formatGuestPaymentResponseLocal(params: {
     status: statusInfo.displayStatus,
     statusLabel: statusInfo.statusLabel,
     rawStatus: payment.status,
+    requiresManualReconciliation: statusInfo.displayStatus === "manual_reconciliation",
     ...(params.statusToken ? { statusToken: params.statusToken } : {}),
     email,
     country,
@@ -368,7 +493,8 @@ function formatGuestPaymentResponseLocal(params: {
     verifiedAt: payment.verifiedAt ?? null,
     receiptNumber: payment.receiptNumber ?? null,
     clarificationMessage:
-      statusInfo.displayStatus === "clarification_requested"
+      statusInfo.displayStatus === "clarification_requested" ||
+      statusInfo.displayStatus === "manual_reconciliation"
         ? payment.clarificationMessage || ""
         : "",
     rejectionReason:
@@ -386,6 +512,7 @@ export function createGuestPaymentRequestLocal(
     country: PaymentCountry;
     customerName?: string;
     idempotencyKey?: string;
+    quoteToken?: string;
     displayedBankAccountId?: number;
     displayedAmountMinor?: number;
     confirmAlreadyTransferred?: boolean;
@@ -525,7 +652,8 @@ export function createGuestPaymentRequestLocal(
 
   const currentFormattedAmount = formatCurrencyAmount(priceMinor, currency);
 
-  // 4. Consistency check against originally displayed bank account & amount
+  // 4. Server-authoritative consistency check against signed quote & active pricing/account.
+  //    NEVER trust client-supplied displayedAmountMinor or displayedBankAccountId as authoritative.
   const hasDisplayedAccount =
     typeof params.displayedBankAccountId === "number" &&
     Number.isInteger(params.displayedBankAccountId) &&
@@ -535,43 +663,81 @@ export function createGuestPaymentRequestLocal(
     Number.isInteger(params.displayedAmountMinor) &&
     params.displayedAmountMinor > 0;
 
-  const accountMismatch =
-    hasDisplayedAccount && params.displayedBankAccountId !== matching.id;
-  const amountMismatch =
-    hasDisplayedAmount && params.displayedAmountMinor !== priceMinor;
+  const rawQuoteToken = (params.quoteToken || "").trim();
+  const verifiedQuote = rawQuoteToken
+    ? verifyOnlineAccessPaymentQuoteLocal(rawQuoteToken, country, currency)
+    : null;
+
+  const quoteDiffersFromCurrent = Boolean(
+    verifiedQuote &&
+      (verifiedQuote.bankAccountId !== matching.id ||
+        verifiedQuote.amountMinor !== priceMinor),
+  );
+  const clientDiffersFromCurrent =
+    (hasDisplayedAccount && params.displayedBankAccountId !== matching.id) ||
+    (hasDisplayedAmount && params.displayedAmountMinor !== priceMinor);
+  const clientContradictsQuote = Boolean(
+    verifiedQuote &&
+      ((hasDisplayedAccount && params.displayedBankAccountId !== verifiedQuote.bankAccountId) ||
+        (hasDisplayedAmount && params.displayedAmountMinor !== verifiedQuote.amountMinor)),
+  );
+  const hasInvalidQuoteToken = Boolean(rawQuoteToken && !verifiedQuote);
+  const needsPriorTermsCheck =
+    quoteDiffersFromCurrent ||
+    clientDiffersFromCurrent ||
+    clientContradictsQuote ||
+    (Boolean(params.confirmAlreadyTransferred) && hasInvalidQuoteToken);
 
   let resolvedAccount = matching;
   let resolvedAmountMinor = priceMinor;
+  let submittedAmountMinor = priceMinor;
+  let initialStatus = "submitted";
   let reconciliationNote = "";
-  let isPriorTermsReconciliation = false;
+  let auditEventType = "guest_payment_requested";
+  let isVerifiedPriorQuote = false;
+  let isManualReconciliation = false;
 
-  if (accountMismatch || amountMismatch) {
-    const displayedAccountRow = hasDisplayedAccount
-      ? store.db
-          .select()
-          .from(schema.bankAccounts)
-          .where(
-            and(
-              eq(schema.bankAccounts.id, params.displayedBankAccountId!),
-              eq(schema.bankAccounts.country, country),
-              eq(schema.bankAccounts.currency, currency),
-            ),
-          )
-          .get() ?? null
-      : null;
+  if (needsPriorTermsCheck) {
+    const verifiedQuoteAccountRow =
+      verifiedQuote && !clientContradictsQuote
+        ? store.db
+            .select()
+            .from(schema.bankAccounts)
+            .where(
+              and(
+                eq(schema.bankAccounts.id, verifiedQuote.bankAccountId),
+                eq(schema.bankAccounts.country, country),
+                eq(schema.bankAccounts.currency, currency),
+              ),
+            )
+            .get() ?? null
+        : null;
+
+    const quoteAuthoritative = Boolean(
+      verifiedQuote && !clientContradictsQuote && verifiedQuoteAccountRow,
+    );
 
     if (!params.confirmAlreadyTransferred) {
+      const latestQuote = signOnlineAccessPaymentQuoteLocal({
+        country,
+        currency,
+        bankAccountId: matching.id,
+        amountMinor: priceMinor,
+      });
       throw new HttpError(
         409,
         "Payment details were updated after you opened this page. If you have not transferred yet, use the updated details shown. If you already transferred using the earlier details, confirm below so our team can reconcile your payment.",
         {
           code: "PAYMENT_DETAILS_CHANGED",
-          previousAccountValid: hasDisplayedAccount ? Boolean(displayedAccountRow) : true,
+          quoteVerified: quoteAuthoritative,
+          previousAccountValid: quoteAuthoritative,
           latest: {
             country,
             currency,
             priceMinor,
             formattedAmount: currentFormattedAmount,
+            quoteToken: latestQuote.quoteToken,
+            quoteExpiresAt: latestQuote.quoteExpiresAt,
             bankAccount: {
               id: matching.id,
               bankName: matching.bankName,
@@ -584,24 +750,37 @@ export function createGuestPaymentRequestLocal(
       );
     }
 
-    if (hasDisplayedAccount) {
-      if (!displayedAccountRow) {
-        throw new HttpError(
-          400,
-          "The previously displayed bank account could not be verified for this country and currency. Please refresh and contact support on WhatsApp with your receipt.",
-        );
-      }
-      resolvedAccount = formatBankAccountRow(displayedAccountRow);
+    if (quoteAuthoritative && verifiedQuote && verifiedQuoteAccountRow) {
+      // Legitimate historical payment verified against an authentic, unexpired server-signed quote.
+      resolvedAccount = formatBankAccountRow(verifiedQuoteAccountRow);
+      resolvedAmountMinor = verifiedQuote.amountMinor;
+      submittedAmountMinor = verifiedQuote.amountMinor;
+      initialStatus = "submitted";
+      isVerifiedPriorQuote = true;
+      auditEventType = "guest_payment_requested_prior_terms_verified_quote";
+      const quotedFormattedAmount = formatCurrencyAmount(resolvedAmountMinor, currency);
+      reconciliationNote = `[VERIFIED_QUOTE_PRIOR_TERMS] Customer confirmed transfer using authentic server-signed quote (${quotedFormattedAmount} to ${resolvedAccount.bankName} ${resolvedAccount.accountNumber} [#${resolvedAccount.id}], issued ${new Date(verifiedQuote.iat * 1000).toISOString()}; current active config is ${currentFormattedAmount} / acct #${matching.id}).`;
+    } else {
+      // Unverifiable historical payment: NEVER accept untrusted client amount/account as authoritative.
+      // Route to separate 'manual_reconciliation' state where normal access activation is blocked.
+      resolvedAccount = matching;
+      resolvedAmountMinor = priceMinor;
+      const claimedAmount =
+        hasDisplayedAmount &&
+        params.displayedAmountMinor! > 0 &&
+        params.displayedAmountMinor! <= 100_000_000_00
+          ? params.displayedAmountMinor!
+          : priceMinor;
+      submittedAmountMinor = claimedAmount;
+      initialStatus = "manual_reconciliation";
+      isManualReconciliation = true;
+      auditEventType = "guest_payment_manual_reconciliation_required";
+      const claimedFormatted = formatCurrencyAmount(claimedAmount, currency);
+      const claimedAcctText = hasDisplayedAccount
+        ? ` to claimed bank account #${params.displayedBankAccountId}`
+        : "";
+      reconciliationNote = `[UNVERIFIED_PRIOR_TERMS] Unverifiable historical payment claim (claimed ${claimedFormatted}${claimedAcctText}; authoritative current price is ${currentFormattedAmount} to ${matching.bankName} ${matching.accountNumber} [#${matching.id}]; server quote missing, expired, or invalid). Normal access activation is blocked — manual finance reconciliation required.`;
     }
-    if (hasDisplayedAmount) {
-      if (params.displayedAmountMinor! < 100 || params.displayedAmountMinor! > 100_000_000_00) {
-        throw new HttpError(400, "Invalid previously displayed transfer amount.");
-      }
-      resolvedAmountMinor = params.displayedAmountMinor!;
-    }
-    isPriorTermsReconciliation = true;
-    const resolvedFormattedAmount = formatCurrencyAmount(resolvedAmountMinor, currency);
-    reconciliationNote = `[PRIOR_TERMS_RECONCILIATION] Customer confirmed transfer already sent using prior displayed details (${resolvedFormattedAmount} to ${resolvedAccount.bankName} ${resolvedAccount.accountNumber} [#${resolvedAccount.id}]; current config is ${currentFormattedAmount} / acct #${matching.id}).`;
   }
 
   const resolvedFormattedAmount = formatCurrencyAmount(resolvedAmountMinor, currency);
@@ -658,8 +837,8 @@ export function createGuestPaymentRequestLocal(
         customerEmail: email,
         expectedAmountKobo: resolvedAmountMinor,
         currency,
-        submittedAmountKobo: resolvedAmountMinor,
-        status: "submitted",
+        submittedAmountKobo: submittedAmountMinor,
+        status: initialStatus,
         customerNote: reconciliationNote,
         submittedAt: nowIso,
         submissionCount: 1,
@@ -686,25 +865,32 @@ export function createGuestPaymentRequestLocal(
         paymentId: created.id,
         actorType: "reader",
         actorLabel: email,
-        eventType: isPriorTermsReconciliation
-          ? "guest_payment_requested_prior_terms"
-          : "guest_payment_requested",
+        eventType: auditEventType,
         fromStatus: "",
-        toStatus: "submitted",
-        detail: isPriorTermsReconciliation
+        toStatus: initialStatus,
+        detail: reconciliationNote
           ? `${reconciliationNote} Ref ${paymentReference}`
           : `Guest Online Access payment request created (${country}/${currency}, ${resolvedFormattedAmount}, ${paymentReference})`,
         createdAt: nowIso,
       })
       .run();
 
+    const notifTitle = isManualReconciliation
+      ? "Manual reconciliation required — unverified payment terms"
+      : isVerifiedPriorQuote
+        ? "New payment awaiting verification (prior quote)"
+        : "New payment awaiting verification";
+    const notifBody = isManualReconciliation
+      ? `Online Access (${COUNTRY_NAME_MAP[country]} · authoritative ${resolvedFormattedAmount}) request ${paymentReference} claimed unverifiable historical terms. Normal activation is blocked.`
+      : `Online Access (${COUNTRY_NAME_MAP[country]} · ${resolvedFormattedAmount}) request ${paymentReference} is awaiting bank verification.${isVerifiedPriorQuote ? ` [Verified prior quote; current price ${currentFormattedAmount}]` : ""}`;
+
     store.db
       .insert(schema.adminNotifications)
       .values({
         requiredPermission: "payments.read",
         category: "payment_request",
-        title: "New payment awaiting verification",
-        body: `Online Access (${COUNTRY_NAME_MAP[country]} · ${resolvedFormattedAmount}) request ${paymentReference} is awaiting bank verification.${isPriorTermsReconciliation ? " [Prior terms reconciliation]" : ""}`,
+        title: notifTitle,
+        body: notifBody,
         actionUrl: "/payments",
         entityType: "bank_transfer_payment",
         entityId: String(created.id),
@@ -1147,10 +1333,111 @@ export function verifyGuestPaymentStatusRecoveryLocal(
   });
 }
 
+export function computePaymentAmountDiscrepancyLocal(params: {
+  orderKind: string;
+  status: string;
+  currency: PaymentCurrency;
+  expectedAmountKobo: number;
+  submittedAmountKobo: number | null;
+  customerNote: string;
+  currentConfiguredPriceKobo: number | null;
+}): PaymentAmountDiscrepancyLocal | null {
+  const {
+    orderKind,
+    status,
+    currency,
+    expectedAmountKobo,
+    submittedAmountKobo,
+    customerNote,
+    currentConfiguredPriceKobo,
+  } = params;
+  const activeReview = [
+    "submitted",
+    "under_verification",
+    "clarification_requested",
+    "manual_reconciliation",
+    "partial_payment",
+    "overpayment_review",
+  ].includes(status);
+
+  if (status === "manual_reconciliation" || customerNote.includes("[UNVERIFIED_PRIOR_TERMS]")) {
+    const claimedStr =
+      submittedAmountKobo && submittedAmountKobo > 0
+        ? formatCurrencyAmount(submittedAmountKobo, currency)
+        : "unspecified amount";
+    const expectedStr = formatCurrencyAmount(expectedAmountKobo, currency);
+    return {
+      hasDiscrepancy: true,
+      kind: "unverified_manual_reconciliation",
+      summary: `Unverifiable historical payment terms — customer claimed ${claimedStr} vs authoritative price ${expectedStr}. Normal access activation is blocked; manual reconciliation required.`,
+      expectedAmountKobo,
+      claimedAmountKobo: submittedAmountKobo,
+      currentConfiguredPriceKobo,
+    };
+  }
+
+  if (
+    orderKind === "digital_edition" &&
+    (customerNote.includes("[VERIFIED_QUOTE_PRIOR_TERMS]") ||
+      (activeReview &&
+        currentConfiguredPriceKobo !== null &&
+        currentConfiguredPriceKobo > 0 &&
+        expectedAmountKobo !== currentConfiguredPriceKobo))
+  ) {
+    const expectedStr = formatCurrencyAmount(expectedAmountKobo, currency);
+    const currentStr =
+      currentConfiguredPriceKobo && currentConfiguredPriceKobo > 0
+        ? formatCurrencyAmount(currentConfiguredPriceKobo, currency)
+        : expectedStr;
+    return {
+      hasDiscrepancy: true,
+      kind: "verified_prior_quote",
+      summary: `Verified prior server quote (${expectedStr}) differs from current configured price (${currentStr}). Confirm cleared funds match ${expectedStr} before activating.`,
+      expectedAmountKobo,
+      claimedAmountKobo: submittedAmountKobo,
+      currentConfiguredPriceKobo,
+    };
+  }
+
+  if (
+    activeReview &&
+    submittedAmountKobo !== null &&
+    submittedAmountKobo > 0 &&
+    submittedAmountKobo < expectedAmountKobo
+  ) {
+    return {
+      hasDiscrepancy: true,
+      kind: "underpayment_claim",
+      summary: `Customer-submitted amount (${formatCurrencyAmount(submittedAmountKobo, currency)}) is less than expected payable amount (${formatCurrencyAmount(expectedAmountKobo, currency)}).`,
+      expectedAmountKobo,
+      claimedAmountKobo: submittedAmountKobo,
+      currentConfiguredPriceKobo,
+    };
+  }
+
+  return null;
+}
+
 export function formatBankTransferForAdmin(
   row: typeof schema.bankTransferPayments.$inferSelect,
   account?: typeof schema.bankAccounts.$inferSelect | null,
+  settings?: ReturnType<typeof getAppSettings> | null,
 ) {
+  const currency = (row.currency || "NGN") as PaymentCurrency;
+  const currentConfiguredPriceKobo =
+    settings && row.orderKind === "digital_edition"
+      ? getDigitalPriceForCurrency(settings, currency)
+      : null;
+  const amountDiscrepancy = computePaymentAmountDiscrepancyLocal({
+    orderKind: row.orderKind,
+    status: row.status,
+    currency,
+    expectedAmountKobo: row.expectedAmountKobo,
+    submittedAmountKobo: row.submittedAmountKobo ?? null,
+    customerNote: row.customerNote || "",
+    currentConfiguredPriceKobo,
+  });
+
   return {
     id: row.id,
     paymentReference: row.paymentReference,
@@ -1169,6 +1456,8 @@ export function formatBankTransferForAdmin(
     submittedAmountKobo: row.submittedAmountKobo,
     verifiedAmountKobo: row.verifiedAmountKobo,
     status: row.status,
+    currentConfiguredPriceKobo,
+    amountDiscrepancy,
     senderName: row.senderName,
     senderBank: row.senderBank,
     transactionReference: row.transactionReference,
@@ -1212,6 +1501,7 @@ export function listAdminBankTransfersLocal(
     email?: string;
   } = {},
 ) {
+  const settings = getAppSettings(store);
   const accounts = store.db.select().from(schema.bankAccounts).all();
   const accountMap = new Map(accounts.map((a) => [a.id, a]));
   const allRows = store.db
@@ -1222,8 +1512,16 @@ export function listAdminBankTransfersLocal(
 
   const counts = {
     pendingReview: allRows.filter((r) =>
-      ["submitted", "under_verification", "partial_payment", "overpayment_review", "clarification_requested"].includes(r.status),
+      [
+        "submitted",
+        "under_verification",
+        "partial_payment",
+        "overpayment_review",
+        "clarification_requested",
+        "manual_reconciliation",
+      ].includes(r.status),
     ).length,
+    manualReconciliation: allRows.filter((r) => r.status === "manual_reconciliation").length,
     awaitingClarification: allRows.filter((r) => r.status === "clarification_requested").length,
     verifiedTotal: allRows.filter((r) => ["verified", "access_activated"].includes(r.status)).length,
     rejectedTotal: allRows.filter((r) => r.status === "rejected").length,
@@ -1234,7 +1532,14 @@ export function listAdminBankTransfersLocal(
   if (filters.status && filters.status !== "all") {
     if (filters.status === "pending_review") {
       filtered = filtered.filter((r) =>
-        ["submitted", "under_verification", "partial_payment", "overpayment_review", "clarification_requested"].includes(r.status),
+        [
+          "submitted",
+          "under_verification",
+          "partial_payment",
+          "overpayment_review",
+          "clarification_requested",
+          "manual_reconciliation",
+        ].includes(r.status),
       );
     } else {
       filtered = filtered.filter((r) => r.status === filters.status);
@@ -1264,7 +1569,7 @@ export function listAdminBankTransfersLocal(
 
   return {
     items: filtered.slice(0, 200).map((r) => ({
-      ...formatBankTransferForAdmin(r, accountMap.get(r.bankAccountId) ?? null),
+      ...formatBankTransferForAdmin(r, accountMap.get(r.bankAccountId) ?? null, settings),
       flags: { duplicateTxRef: false, duplicateReceipt: false },
     })),
     counts,
@@ -1310,6 +1615,14 @@ export async function verifyAndActivateBankTransferLocal(
 
     if (payment.status === "verified" || payment.status === "access_activated") {
       return { replayed: true, payment, entitlement: null, isRenewal: false, accountCreated: false, setupCode: null as string | null };
+    }
+
+    if (payment.status === "manual_reconciliation") {
+      throw new HttpError(
+        409,
+        "This payment requires manual reconciliation because its claimed historical amount or bank account could not be verified against a server-issued quote. Normal access activation is blocked.",
+        { code: "MANUAL_RECONCILIATION_REQUIRED" },
+      );
     }
 
     if (
@@ -1743,6 +2056,13 @@ export function reviewBankTransferActionLocal(
 
     let nextStatus: string;
     if (params.action === "under_verification") {
+      if (payment.status === "manual_reconciliation") {
+        throw new HttpError(
+          409,
+          "Payments in manual_reconciliation cannot be moved to normal verification. Review the discrepancy, request clarification, or reject.",
+          { code: "MANUAL_RECONCILIATION_REQUIRED" },
+        );
+      }
       if (["verified", "access_activated", "refunded", "cancelled"].includes(payment.status)) {
         throw new HttpError(409, "Cannot move a finalized payment back to under_verification.");
       }
@@ -1751,7 +2071,10 @@ export function reviewBankTransferActionLocal(
       if (["verified", "access_activated", "refunded", "cancelled"].includes(payment.status)) {
         throw new HttpError(409, "Cannot request clarification on a finalized payment.");
       }
-      nextStatus = "clarification_requested";
+      nextStatus =
+        payment.status === "manual_reconciliation"
+          ? "manual_reconciliation"
+          : "clarification_requested";
     } else if (params.action === "reject") {
       if (["verified", "access_activated", "refunded"].includes(payment.status)) {
         throw new HttpError(409, "Use refund instead of reject for a verified payment.");

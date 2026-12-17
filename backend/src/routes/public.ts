@@ -135,6 +135,7 @@ export function registerPublicRoutes(
         country: z.enum(["NG", "US", "GB"]).default("NG"),
         customerName: z.string().trim().max(120).optional(),
         idempotencyKey: z.string().trim().max(160).optional(),
+        quoteToken: z.string().trim().max(1024).optional(),
         displayedBankAccountId: z.number().int().positive().optional(),
         displayedAmountMinor: z.number().int().positive().optional(),
         confirmAlreadyTransferred: z.boolean().optional(),
