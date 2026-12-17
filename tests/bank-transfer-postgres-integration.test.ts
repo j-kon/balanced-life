@@ -2465,8 +2465,8 @@ if (!PG_URL) {
       assert.equal(crossRes.json.expectedAmountMinor, 480000);
     }
 
-    // Restore original NG bank account & price
-    await sql`DELETE FROM public.bank_accounts WHERE id = ${replacementNgId}`;
+    // Restore original NG bank account & price (disable replacement instead of deleting while referenced by audit rows)
+    await sql`UPDATE public.bank_accounts SET enabled = false, is_default = false WHERE id = ${replacementNgId}`;
     await sql`UPDATE public.bank_accounts SET is_default = true WHERE id = ${ngnAccountId}`;
     await sql`
       INSERT INTO public.settings (key, value)
