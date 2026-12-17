@@ -1,18 +1,27 @@
 import { useCallback, useEffect, useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
 import {
   AlertTriangle,
+  Bell,
   Copy,
+  Download,
   KeyRound,
   LogOut,
   Search,
   Shield,
+  Smartphone,
+  UserCog,
   UserPlus,
   Users,
 } from "lucide-react";
 import { api } from "../api";
 import { Empty, ErrorBox, Loading } from "../components/Common";
+import { useAdminPwa } from "../components/AdminPwaManager";
 import { useAdminAuth } from "../context/AdminAuthContext";
+import {
+  subscribeAdminPushNotifications,
+  unsubscribeCurrentAdminBrowserPush,
+} from "../utils/adminPwa";
 import { generateQrSvgMarkup } from "../utils/qr";
 import type {
   AdminAuditItem,
@@ -49,6 +58,7 @@ type StaffResponse = {
 export function ActivitySecurityPage() {
   const { admin, unusedRecoveryCodesCount, refresh, toast, hasPermission } =
     useAdminAuth();
+  const { isStandalone, promptInstall, openInstallGuide } = useAdminPwa();
   const navigate = useNavigate();
   const canAudit = hasPermission("audit.read");
   const isOwner = admin?.role === "owner";
@@ -59,6 +69,7 @@ export function ActivitySecurityPage() {
   const [pwdError, setPwdError] = useState("");
   const [currentPassword, setCurrentPassword] = useState("");
   const [newPassword, setNewPassword] = useState("");
+  const [disableMfaPassword, setDisableMfaPassword] = useState("");
   const [regenPassword, setRegenPassword] = useState("");
   const [newRecoveryCodes, setNewRecoveryCodes] = useState<string[] | null>(
     null,
@@ -69,6 +80,16 @@ export function ActivitySecurityPage() {
     manualEntryKey: string;
   } | null>(null);
   const [rotateOtp, setRotateOtp] = useState("");
+
+  // Admin Push Notifications state
+  const [pushDevicesCount, setPushDevicesCount] = useState(0);
+  const [pushBusy, setPushBusy] = useState(false);
+  const [pushError, setPushError] = useState("");
+  const pushSupported =
+    typeof window !== "undefined" &&
+    "serviceWorker" in navigator &&
+    "PushManager" in window &&
+    typeof Notification !== "undefined";
 
   // Audit Activity state
   const [auditData, setAuditData] = useState<ActivityResponse | null>(null);
@@ -129,9 +150,19 @@ export function ActivitySecurityPage() {
     }
   }, [isOwner]);
 
+  const loadPushDevices = useCallback(async () => {
+    try {
+      const res = await api<{ devices: Array<{ id: number }> }>("/admin/me/push-devices");
+      setPushDevicesCount((res.devices || []).length);
+    } catch {
+      // ignore if unavailable
+    }
+  }, []);
+
   useEffect(() => {
     void loadSessions();
-  }, [loadSessions]);
+    void loadPushDevices();
+  }, [loadSessions, loadPushDevices]);
 
   useEffect(() => {
     void loadAudit();
@@ -159,6 +190,66 @@ export function ActivitySecurityPage() {
       setPwdError((err as Error).message);
     } finally {
       setPwdBusy(false);
+    }
+  }
+
+  async function disableOptionalMfa(e: React.FormEvent) {
+    e.preventDefault();
+    setPwdBusy(true);
+    setPwdError("");
+    try {
+      await api("/admin/auth/mfa/disable", {
+        currentPassword: disableMfaPassword,
+      });
+      setDisableMfaPassword("");
+      setRotateSetup(null);
+      setNewRecoveryCodes(null);
+      await refresh();
+      toast("Optional two-factor authentication disabled.");
+      await loadAudit();
+    } catch (err) {
+      setPwdError((err as Error).message);
+    } finally {
+      setPwdBusy(false);
+    }
+  }
+
+  async function enablePushAlerts() {
+    setPushBusy(true);
+    setPushError("");
+    try {
+      const keyRes = await api<{ configured: boolean; publicKey: string }>(
+        "/admin/me/push-public-key",
+      );
+      if (!keyRes.configured || !keyRes.publicKey) {
+        throw new Error(
+          "Web Push VAPID keys are not configured on the server yet. Email alerts remain active.",
+        );
+      }
+      await subscribeAdminPushNotifications(keyRes.publicKey);
+      await loadPushDevices();
+      toast("Payment push alerts enabled for this device.");
+    } catch (err) {
+      setPushError((err as Error).message || "Could not enable push alerts.");
+    } finally {
+      setPushBusy(false);
+    }
+  }
+
+  async function disablePushAlerts() {
+    setPushBusy(true);
+    setPushError("");
+    try {
+      const endpoint = await unsubscribeCurrentAdminBrowserPush();
+      if (endpoint) {
+        await api("/admin/me/push-unsubscribe", { endpoint });
+      }
+      await loadPushDevices();
+      toast("Payment push alerts disabled on this device.");
+    } catch (err) {
+      setPushError((err as Error).message || "Could not disable push alerts.");
+    } finally {
+      setPushBusy(false);
     }
   }
 
@@ -246,7 +337,7 @@ export function ActivitySecurityPage() {
         role: "content_editor",
         password: "",
       });
-      toast("Staff administrator created (MFA required on first sign-in).");
+      toast("Staff administrator created.");
       await loadStaff();
       await loadAudit();
     } catch (err) {
@@ -345,101 +436,209 @@ export function ActivitySecurityPage() {
         <div className="panel stack">
           <div className="section-title" style={{ margin: 0 }}>
             <h2>
-              <Shield size={20} /> Authenticator &amp; Recovery Codes
+              <Shield size={20} /> Optional Two-Factor Authentication
             </h2>
             <span className="pill">
-              {unusedRecoveryCodesCount} recovery codes left
+              {admin?.mfaEnabled
+                ? `2FA Active · ${unusedRecoveryCodesCount} codes left`
+                : "2FA Optional (Off)"}
             </span>
           </div>
 
-          {newRecoveryCodes && (
+          {!admin?.mfaEnabled ? (
             <div className="stack">
-              <div className="recovery-codes-grid">
-                {newRecoveryCodes.map((c) => (
-                  <div className="recovery-code-item" key={c}>
-                    {c}
-                  </div>
-                ))}
-              </div>
+              <p className="muted" style={{ margin: 0 }}>
+                Two-factor authentication is optional. Sign in with email and
+                password by default, or enable an authenticator app for extra
+                protection.
+              </p>
               <button
                 type="button"
                 className="button outline small"
-                onClick={async () => {
-                  await navigator.clipboard?.writeText(
-                    newRecoveryCodes.join("\n"),
-                  );
-                  toast("Recovery codes copied.");
-                }}
+                onClick={() => navigate("/mfa-setup")}
               >
-                <Copy size={14} /> Copy backup codes
+                <Shield size={15} /> Enable Optional 2FA
               </button>
             </div>
-          )}
-
-          <form className="stack" onSubmit={regenerateCodes}>
-            <label>
-              Confirm password to regenerate 8 backup codes
-              <input
-                type="password"
-                value={regenPassword}
-                onChange={(e) => setRegenPassword(e.target.value)}
-                required
-              />
-            </label>
-            <button className="button outline small" disabled={pwdBusy}>
-              Regenerate recovery codes
-            </button>
-          </form>
-
-          {!rotateSetup ? (
-            <form className="stack" onSubmit={startRotateAuthenticator}>
-              <label>
-                Confirm password to rotate authenticator app key
-                <input
-                  type="password"
-                  value={rotatePassword}
-                  onChange={(e) => setRotatePassword(e.target.value)}
-                  required
-                />
-              </label>
-              <button className="button outline small" disabled={pwdBusy}>
-                Rotate authenticator QR
-              </button>
-            </form>
           ) : (
-            <form className="stack" onSubmit={confirmRotateAuthenticator}>
-              {rotateQrSvg && (
-                <div className="mfa-qr-frame">
-                  <img
-                    src={`data:image/svg+xml;utf8,${encodeURIComponent(rotateQrSvg)}`}
-                    alt="New authenticator QR"
-                    width={150}
-                    height={150}
-                  />
+            <>
+              {newRecoveryCodes && (
+                <div className="stack">
+                  <div className="recovery-codes-grid">
+                    {newRecoveryCodes.map((c) => (
+                      <div className="recovery-code-item" key={c}>
+                        {c}
+                      </div>
+                    ))}
+                  </div>
+                  <button
+                    type="button"
+                    className="button outline small"
+                    onClick={async () => {
+                      await navigator.clipboard?.writeText(
+                        newRecoveryCodes.join("\n"),
+                      );
+                      toast("Recovery codes copied.");
+                    }}
+                  >
+                    <Copy size={14} /> Copy backup codes
+                  </button>
                 </div>
               )}
-              <div className="mfa-manual-key">{rotateSetup.manualEntryKey}</div>
-              <label>
-                Enter 6-digit code from new authenticator
-                <input
-                  value={rotateOtp}
-                  onChange={(e) => setRotateOtp(e.target.value)}
-                  required
-                />
-              </label>
-              <div className="actions">
-                <button className="button small" disabled={pwdBusy}>
-                  Confirm new authenticator
+
+              <form className="stack" onSubmit={disableOptionalMfa}>
+                <label>
+                  Confirm password to disable optional 2FA
+                  <input
+                    type="password"
+                    value={disableMfaPassword}
+                    onChange={(e) => setDisableMfaPassword(e.target.value)}
+                    placeholder="Enter your administrator password"
+                    required
+                  />
+                </label>
+                <button
+                  type="submit"
+                  className="button outline small danger-outline"
+                  disabled={pwdBusy}
+                >
+                  Disable 2FA (switch to email &amp; password)
                 </button>
+              </form>
+
+              <form className="stack" onSubmit={regenerateCodes}>
+                <label>
+                  Confirm password to regenerate 8 backup codes
+                  <input
+                    type="password"
+                    value={regenPassword}
+                    onChange={(e) => setRegenPassword(e.target.value)}
+                    required
+                  />
+                </label>
+                <button className="button outline small" disabled={pwdBusy}>
+                  Regenerate recovery codes
+                </button>
+              </form>
+
+              {!rotateSetup ? (
+                <form className="stack" onSubmit={startRotateAuthenticator}>
+                  <label>
+                    Confirm password to rotate authenticator app key
+                    <input
+                      type="password"
+                      value={rotatePassword}
+                      onChange={(e) => setRotatePassword(e.target.value)}
+                      required
+                    />
+                  </label>
+                  <button className="button outline small" disabled={pwdBusy}>
+                    Rotate authenticator QR
+                  </button>
+                </form>
+              ) : (
+                <form className="stack" onSubmit={confirmRotateAuthenticator}>
+                  {rotateQrSvg && (
+                    <div className="mfa-qr-frame">
+                      <img
+                        src={`data:image/svg+xml;utf8,${encodeURIComponent(rotateQrSvg)}`}
+                        alt="New authenticator QR"
+                        width={150}
+                        height={150}
+                      />
+                    </div>
+                  )}
+                  <div className="mfa-manual-key">{rotateSetup.manualEntryKey}</div>
+                  <label>
+                    Enter 6-digit code from new authenticator
+                    <input
+                      value={rotateOtp}
+                      onChange={(e) => setRotateOtp(e.target.value)}
+                      required
+                    />
+                  </label>
+                  <div className="actions">
+                    <button className="button small" disabled={pwdBusy}>
+                      Confirm new authenticator
+                    </button>
+                    <button
+                      type="button"
+                      className="button outline small"
+                      onClick={() => setRotateSetup(null)}
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </form>
+              )}
+            </>
+          )}
+        </div>
+      </div>
+
+      {/* Phase 7: Admin PWA & Optional Payment Push Alerts */}
+      <div className="panel stack" data-testid="admin-pwa-settings-card">
+        <div className="section-title" style={{ margin: 0 }}>
+          <div>
+            <h2>
+              <Smartphone size={20} /> Admin Mobile App (PWA) &amp; Payment Alerts
+            </h2>
+            <p className="muted" style={{ margin: 0 }}>
+              Install Balanced Life Admin separately from the reader app. Push
+              alerts notify you when a new payment awaits verification without
+              showing customer emails or financial details on the lock screen.
+            </p>
+          </div>
+          <span className="pill">
+            {isStandalone ? "Installed App" : "Browser Mode"}
+          </span>
+        </div>
+        <ErrorBox message={pushError} />
+        <div className="actions">
+          {!isStandalone && (
+            <button
+              type="button"
+              className="button small"
+              onClick={() => void promptInstall()}
+            >
+              <Download size={15} /> Install Admin App
+            </button>
+          )}
+          <button
+            type="button"
+            className="button outline small"
+            onClick={openInstallGuide}
+          >
+            Install Instructions
+          </button>
+          {pushSupported ? (
+            <>
+              <button
+                type="button"
+                className="button outline small"
+                disabled={pushBusy}
+                onClick={() => void enablePushAlerts()}
+              >
+                <Bell size={15} />{" "}
+                {pushDevicesCount > 0
+                  ? `Payment Alerts Active (${pushDevicesCount})`
+                  : "Enable Payment Push Alerts"}
+              </button>
+              {pushDevicesCount > 0 && (
                 <button
                   type="button"
                   className="button outline small"
-                  onClick={() => setRotateSetup(null)}
+                  disabled={pushBusy}
+                  onClick={() => void disablePushAlerts()}
                 >
-                  Cancel
+                  Disable Alerts on This Device
                 </button>
-              </div>
-            </form>
+              )}
+            </>
+          ) : (
+            <span className="muted" style={{ fontSize: "0.84rem" }}>
+              Push alerts are unavailable in this browser; email alerts remain active.
+            </span>
           )}
         </div>
       </div>
@@ -496,11 +695,13 @@ export function ActivitySecurityPage() {
                 <Users size={20} /> Staff &amp; Role Administration
               </h2>
               <p className="muted" style={{ margin: 0 }}>
-                Create dedicated staff accounts cleanly isolated from reader
-                accounts. Every staff account must enroll authenticator MFA on
-                first login.
+                Use the dedicated Team Management page for email invitations,
+                mobile-friendly role controls, and ownership transfer.
               </p>
             </div>
+            <Link to="/team" className="button small">
+              <UserCog size={15} /> Open Team Management
+            </Link>
           </div>
 
           <ErrorBox message={staffError} />
@@ -689,8 +890,8 @@ export function ActivitySecurityPage() {
                         <td>
                           <span className="pill">
                             {member.mfaEnabled
-                              ? "MFA Active"
-                              : "Setup Required"}
+                              ? "2FA Active"
+                              : "2FA Off"}
                           </span>
                         </td>
                         <td>

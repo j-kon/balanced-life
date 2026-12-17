@@ -8,13 +8,15 @@ module.exports = tseslint.config(
       "**/.wrangler/**",
       "eslint.config.js",
       "frontend/public/sw.js",
+      "admin/public/sw.js",
+      "private/**",
       "supabase/functions/**",
     ],
   },
   js.configs.recommended,
   ...tseslint.configs.recommended,
   {
-    files: ["frontend/public/**/*.js"],
+    files: ["frontend/public/**/*.js", "admin/public/**/*.js"],
     languageOptions: {
       sourceType: "script",
       globals: {

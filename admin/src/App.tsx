@@ -7,10 +7,14 @@ import {
   useAdminAuth,
   type AdminAuthMeResponse,
 } from "./context/AdminAuthContext";
+import { ThemeProvider } from "./context/ThemeContext";
+import { AdminPwaProvider } from "./components/AdminPwaManager";
+import { unsubscribeCurrentAdminBrowserPush } from "./utils/adminPwa";
 import { Empty, ErrorBox, Loading } from "./components/Common";
 import { useData } from "./hooks/useData";
 import { AdminShell, SECTION_TO_PATH } from "./layouts/AdminShell";
 import {
+  AdminAcceptInvitePage,
   AdminForgotPasswordPage,
   AdminLoginPage,
   AdminMfaChallengePage,
@@ -27,6 +31,7 @@ import { DevotionalsPage } from "./pages/DevotionalsPage";
 import { BulkOrdersPage } from "./pages/BulkOrdersPage";
 import { PaymentsPage } from "./pages/PaymentsPage";
 import { PaymentSettingsPage } from "./pages/PaymentSettingsPage";
+import { TeamManagementPage } from "./pages/TeamManagementPage";
 import { NotificationsPage } from "./pages/NotificationsPage";
 import { EmailManagementPage } from "./pages/EmailManagementPage";
 import { SettingsPage } from "./pages/SettingsPage";
@@ -70,13 +75,21 @@ function AdminWorkspace({ section }: { section: AdminSectionId }) {
     data?.metrics?.activeAlertsCount ??
     0;
 
+  const pendingPaymentsCount =
+    data?.metrics?.paymentsAwaitingVerification ??
+    data?.pendingPayments?.length ??
+    0;
+
   return (
     <AdminShell
       organizationName={data?.settings?.organizationName}
       alertCount={alertCount}
+      pendingPaymentsCount={pendingPaymentsCount}
     >
       {section === "Activity & Security" ? (
         <ActivitySecurityPage />
+      ) : section === "Team Management" ? (
+        <TeamManagementPage />
       ) : (
         <>
           <ErrorBox message={error || formError} />
@@ -86,7 +99,11 @@ function AdminWorkspace({ section }: { section: AdminSectionId }) {
             data && (
               <>
                 {section === "Overview" && (
-                  <DashboardOverview data={data} onNavigate={onNavigate} />
+                  <DashboardOverview
+                    data={data}
+                    onNavigate={onNavigate}
+                    onRefresh={reload}
+                  />
                 )}
                 {section === "Online Access" &&
                   (hasPermission("digital_orders.read") ? (
@@ -209,18 +226,18 @@ function PermissionDenied() {
   );
 }
 
+function isAdminSessionReady(admin: AdminAuthMeResponse["admin"]): boolean {
+  return Boolean(admin && (!admin.mfaEnabled || admin.mfaVerified));
+}
+
 function RequireVerifiedAdmin({
   children,
 }: {
   children: ReactNode;
 }) {
-  const { admin, mfaEnrollmentRequired, mfaChallengeRequired } =
-    useAdminAuth();
+  const { admin, mfaChallengeRequired } = useAdminAuth();
   if (!admin) return <Navigate to="/login" replace />;
-  if (mfaEnrollmentRequired || !admin.mfaEnabled) {
-    return <Navigate to="/mfa-setup" replace />;
-  }
-  if (mfaChallengeRequired || !admin.mfaVerified) {
+  if (mfaChallengeRequired || (admin.mfaEnabled && !admin.mfaVerified)) {
     return <Navigate to="/mfa-verify" replace />;
   }
   return <>{children}</>;
@@ -233,32 +250,25 @@ function RequirePendingAdmin({
   mode: "enroll" | "verify";
   children: ReactNode;
 }) {
-  const { admin, mfaEnrollmentRequired, mfaChallengeRequired } =
-    useAdminAuth();
+  const { admin, mfaChallengeRequired } = useAdminAuth();
   if (!admin) return <Navigate to="/login" replace />;
-  if (admin.mfaEnabled && admin.mfaVerified) {
-    return <Navigate to="/dashboard" replace />;
+  if (mode === "verify") {
+    if (!admin.mfaEnabled || (!mfaChallengeRequired && admin.mfaVerified)) {
+      return <Navigate to="/dashboard" replace />;
+    }
+    return <>{children}</>;
   }
-  if (mode === "enroll" && admin.mfaEnabled) {
+  // mode === "enroll": optional 2FA setup for signed-in admins (block if awaiting existing MFA challenge)
+  if (admin.mfaEnabled && !admin.mfaVerified) {
     return <Navigate to="/mfa-verify" replace />;
-  }
-  if (mode === "verify" && (mfaEnrollmentRequired || !admin.mfaEnabled)) {
-    return <Navigate to="/mfa-setup" replace />;
-  }
-  if (mode === "verify" && !mfaChallengeRequired && admin.mfaVerified) {
-    return <Navigate to="/dashboard" replace />;
   }
   return <>{children}</>;
 }
 
 function RootRedirect() {
-  const { admin, mfaEnrollmentRequired, mfaChallengeRequired } =
-    useAdminAuth();
+  const { admin, mfaChallengeRequired } = useAdminAuth();
   if (!admin) return <Navigate to="/login" replace />;
-  if (mfaEnrollmentRequired || !admin.mfaEnabled) {
-    return <Navigate to="/mfa-setup" replace />;
-  }
-  if (mfaChallengeRequired || !admin.mfaVerified) {
+  if (mfaChallengeRequired || (admin.mfaEnabled && !admin.mfaVerified)) {
     return <Navigate to="/mfa-verify" replace />;
   }
   return <Navigate to="/dashboard" replace />;
@@ -293,6 +303,10 @@ export default function App() {
   const logout = useCallback(async () => {
     invalidatePendingApiRequests("guest");
     try {
+      const pushEndpoint = await unsubscribeCurrentAdminBrowserPush();
+      if (pushEndpoint) {
+        await api("/admin/me/push-unsubscribe", { endpoint: pushEndpoint }).catch(() => {});
+      }
       await api("/admin/auth/logout", {});
     } catch {
       // Clear local state regardless
@@ -313,184 +327,201 @@ export default function App() {
   }, [refresh]);
 
   const admin = authState?.admin ?? null;
+  const sessionReady = isAdminSessionReady(admin);
   const hasPermission = (permission: AdminPermission) =>
-    Boolean(admin?.mfaVerified && admin.permissions.includes(permission));
+    Boolean(sessionReady && admin?.permissions.includes(permission));
 
   if (bootError) {
     return (
-      <div className="container section">
-        <ErrorBox message={bootError} />
-      </div>
+      <ThemeProvider>
+        <div className="container section">
+          <ErrorBox message={bootError} />
+        </div>
+      </ThemeProvider>
     );
   }
 
   if (!authState) {
     return (
-      <div className="container section">
-        <Loading />
-      </div>
+      <ThemeProvider>
+        <div className="container section">
+          <Loading />
+        </div>
+      </ThemeProvider>
     );
   }
 
   return (
-    <AdminAuthContext.Provider
-      value={{
-        admin,
-        mfaEnrollmentRequired: authState.mfaEnrollmentRequired,
-        mfaChallengeRequired: authState.mfaChallengeRequired,
-        unusedRecoveryCodesCount: authState.unusedRecoveryCodesCount,
-        idleTimeoutMinutes: authState.idleTimeoutMinutes,
-        refresh,
-        logout,
-        toast,
-        hasPermission,
-      }}
-    >
-      {notice && (
-        <div className="toast" role="status">
-          <CheckCircle2 size={18} />
-          <span>{notice}</span>
-          <button
-            type="button"
-            aria-label="Dismiss notification"
-            onClick={() => setNotice("")}
-          >
-            <X size={16} />
-          </button>
-        </div>
-      )}
+    <ThemeProvider>
+      <AdminPwaProvider>
+        <AdminAuthContext.Provider
+          value={{
+            admin,
+            mfaEnrollmentRequired: false,
+            mfaChallengeRequired: authState.mfaChallengeRequired,
+            unusedRecoveryCodesCount: authState.unusedRecoveryCodesCount,
+            idleTimeoutMinutes: authState.idleTimeoutMinutes,
+            refresh,
+            logout,
+            toast,
+            hasPermission,
+          }}
+        >
+          {notice && (
+            <div className="toast" role="status">
+              <CheckCircle2 size={18} aria-hidden="true" />
+              <span>{notice}</span>
+              <button
+                type="button"
+                aria-label="Dismiss notification"
+                onClick={() => setNotice("")}
+              >
+                <X size={16} aria-hidden="true" />
+              </button>
+            </div>
+          )}
 
-      <Routes>
-        <Route path="/" element={<RootRedirect />} />
-        <Route
-          path="/login"
-          element={
-            admin?.mfaVerified ? (
-              <Navigate to="/dashboard" replace />
-            ) : (
-              <AdminLoginPage />
-            )
-          }
-        />
-        <Route path="/forgot-password" element={<AdminForgotPasswordPage />} />
-        <Route path="/reset-password" element={<AdminResetPasswordPage />} />
-        <Route
-          path="/mfa-setup"
-          element={
-            <RequirePendingAdmin mode="enroll">
-              <AdminMfaEnrollPage />
-            </RequirePendingAdmin>
-          }
-        />
-        <Route
-          path="/mfa-verify"
-          element={
-            <RequirePendingAdmin mode="verify">
-              <AdminMfaChallengePage />
-            </RequirePendingAdmin>
-          }
-        />
+          <Routes>
+            <Route path="/" element={<RootRedirect />} />
+            <Route
+              path="/login"
+              element={
+                sessionReady ? (
+                  <Navigate to="/dashboard" replace />
+                ) : (
+                  <AdminLoginPage />
+                )
+              }
+            />
+            <Route path="/accept-invite" element={<AdminAcceptInvitePage />} />
+            <Route path="/forgot-password" element={<AdminForgotPasswordPage />} />
+            <Route path="/reset-password" element={<AdminResetPasswordPage />} />
+            <Route
+              path="/mfa-setup"
+              element={
+                <RequirePendingAdmin mode="enroll">
+                  <AdminMfaEnrollPage />
+                </RequirePendingAdmin>
+              }
+            />
+            <Route
+              path="/mfa-verify"
+              element={
+                <RequirePendingAdmin mode="verify">
+                  <AdminMfaChallengePage />
+                </RequirePendingAdmin>
+              }
+            />
 
-        <Route
-          path="/dashboard"
-          element={
-            <RequireVerifiedAdmin>
-              <AdminWorkspace section="Overview" />
-            </RequireVerifiedAdmin>
-          }
-        />
-        <Route
-          path="/online-access"
-          element={
-            <RequireVerifiedAdmin>
-              <AdminWorkspace section="Online Access" />
-            </RequireVerifiedAdmin>
-          }
-        />
-        <Route
-          path="/printed-orders"
-          element={
-            <RequireVerifiedAdmin>
-              <AdminWorkspace section="Printed Orders" />
-            </RequireVerifiedAdmin>
-          }
-        />
-        <Route
-          path="/readers"
-          element={
-            <RequireVerifiedAdmin>
-              <AdminWorkspace section="Readers" />
-            </RequireVerifiedAdmin>
-          }
-        />
-        <Route
-          path="/devotionals"
-          element={
-            <RequireVerifiedAdmin>
-              <AdminWorkspace section="Devotionals" />
-            </RequireVerifiedAdmin>
-          }
-        />
-        <Route
-          path="/bulk-orders"
-          element={
-            <RequireVerifiedAdmin>
-              <AdminWorkspace section="Bulk Orders" />
-            </RequireVerifiedAdmin>
-          }
-        />
-        <Route
-          path="/payments"
-          element={
-            <RequireVerifiedAdmin>
-              <AdminWorkspace section="Payments" />
-            </RequireVerifiedAdmin>
-          }
-        />
-        <Route
-          path="/payment-settings"
-          element={
-            <RequireVerifiedAdmin>
-              <AdminWorkspace section="Payment Settings" />
-            </RequireVerifiedAdmin>
-          }
-        />
-        <Route
-          path="/notifications"
-          element={
-            <RequireVerifiedAdmin>
-              <AdminWorkspace section="Notifications" />
-            </RequireVerifiedAdmin>
-          }
-        />
-        <Route
-          path="/email"
-          element={
-            <RequireVerifiedAdmin>
-              <AdminWorkspace section="Email Management" />
-            </RequireVerifiedAdmin>
-          }
-        />
-        <Route
-          path="/activity"
-          element={
-            <RequireVerifiedAdmin>
-              <AdminWorkspace section="Activity & Security" />
-            </RequireVerifiedAdmin>
-          }
-        />
-        <Route
-          path="/settings"
-          element={
-            <RequireVerifiedAdmin>
-              <AdminWorkspace section="Settings" />
-            </RequireVerifiedAdmin>
-          }
-        />
+            <Route
+              path="/dashboard"
+              element={
+                <RequireVerifiedAdmin>
+                  <AdminWorkspace section="Overview" />
+                </RequireVerifiedAdmin>
+              }
+            />
+            <Route
+              path="/online-access"
+              element={
+                <RequireVerifiedAdmin>
+                  <AdminWorkspace section="Online Access" />
+                </RequireVerifiedAdmin>
+              }
+            />
+            <Route
+              path="/printed-orders"
+              element={
+                <RequireVerifiedAdmin>
+                  <AdminWorkspace section="Printed Orders" />
+                </RequireVerifiedAdmin>
+              }
+            />
+            <Route
+              path="/readers"
+              element={
+                <RequireVerifiedAdmin>
+                  <AdminWorkspace section="Readers" />
+                </RequireVerifiedAdmin>
+              }
+            />
+            <Route
+              path="/devotionals"
+              element={
+                <RequireVerifiedAdmin>
+                  <AdminWorkspace section="Devotionals" />
+                </RequireVerifiedAdmin>
+              }
+            />
+            <Route
+              path="/bulk-orders"
+              element={
+                <RequireVerifiedAdmin>
+                  <AdminWorkspace section="Bulk Orders" />
+                </RequireVerifiedAdmin>
+              }
+            />
+            <Route
+              path="/payments"
+              element={
+                <RequireVerifiedAdmin>
+                  <AdminWorkspace section="Payments" />
+                </RequireVerifiedAdmin>
+              }
+            />
+            <Route
+              path="/payment-settings"
+              element={
+                <RequireVerifiedAdmin>
+                  <AdminWorkspace section="Payment Settings" />
+                </RequireVerifiedAdmin>
+              }
+            />
+            <Route
+              path="/team"
+              element={
+                <RequireVerifiedAdmin>
+                  <AdminWorkspace section="Team Management" />
+                </RequireVerifiedAdmin>
+              }
+            />
+            <Route
+              path="/notifications"
+              element={
+                <RequireVerifiedAdmin>
+                  <AdminWorkspace section="Notifications" />
+                </RequireVerifiedAdmin>
+              }
+            />
+            <Route
+              path="/email"
+              element={
+                <RequireVerifiedAdmin>
+                  <AdminWorkspace section="Email Management" />
+                </RequireVerifiedAdmin>
+              }
+            />
+            <Route
+              path="/activity"
+              element={
+                <RequireVerifiedAdmin>
+                  <AdminWorkspace section="Activity & Security" />
+                </RequireVerifiedAdmin>
+              }
+            />
+            <Route
+              path="/settings"
+              element={
+                <RequireVerifiedAdmin>
+                  <AdminWorkspace section="Settings" />
+                </RequireVerifiedAdmin>
+              }
+            />
 
-        <Route path="*" element={<RootRedirect />} />
-      </Routes>
-    </AdminAuthContext.Provider>
+            <Route path="*" element={<RootRedirect />} />
+          </Routes>
+        </AdminAuthContext.Provider>
+      </AdminPwaProvider>
+    </ThemeProvider>
   );
 }
-

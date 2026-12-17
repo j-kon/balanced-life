@@ -5,6 +5,7 @@ import { useAdminAuth } from "../context/AdminAuthContext";
 import { ConfirmDialog, Empty, ErrorBox, PaginationBar } from "../components/Common";
 import { BankTransferVerificationSection } from "../components/BankTransferVerificationSection";
 import { ManualPaymentActivationCard } from "../components/ManualPaymentActivationCard";
+import { PendingPaymentsQueue } from "../components/PendingPaymentsQueue";
 import { formatCurrency, money } from "../api";
 import type { AdminOverviewData, AdminSaveFn } from "./AdminTypes";
 
@@ -237,6 +238,15 @@ export function PaymentsPage({
         </div>
       </div>
 
+      <PendingPaymentsQueue
+        items={data.pendingPayments || []}
+        title="Pending Online Access Payments"
+        onUpdated={() => {
+          setTransferQueueRefreshNonce((n) => n + 1);
+          onRefresh?.();
+        }}
+      />
+
       <ManualPaymentActivationCard
         onActivated={() => {
           setTransferQueueRefreshNonce((n) => n + 1);
@@ -250,37 +260,44 @@ export function PaymentsPage({
         refreshNonce={transferQueueRefreshNonce}
       />
 
-      {/* Financial Summary Cards */}
+      {/* Financial Summary Cards (Separated by Currency) */}
       <div className="metric-grid">
         <div className="metric">
           <CreditCard size={22} />
           <strong>
-            {money(
-              data.metrics.totalSalesKobo ?? data.metrics.verifiedRevenueKobo,
+            {formatCurrency(
+              data.metrics.verifiedRevenueByCurrency?.NGN ??
+                data.metrics.totalSalesKobo ??
+                data.metrics.verifiedRevenueKobo,
+              "NGN",
             )}
           </strong>
-          <span>Total Verified Revenue (All Time)</span>
+          <span>Verified NGN Revenue</span>
         </div>
         <div className="metric">
           <CheckCircle2 size={22} />
           <strong>
-            {money(
-              data.metrics.digitalAccessRevenueKobo ??
-                data.metrics.digitalRevenueKobo +
-                  data.metrics.subscriptionRevenueKobo,
+            {formatCurrency(
+              data.metrics.verifiedRevenueByCurrency?.USD ?? 0,
+              "USD",
             )}
           </strong>
-          <span>Verified Digital Access Revenue</span>
+          <span>Verified USD Revenue</span>
         </div>
         <div className="metric">
           <Landmark size={22} />
-          <strong>{money(data.metrics.printedBookRevenueKobo ?? 0)}</strong>
-          <span>Verified Printed Book Revenue</span>
+          <strong>
+            {formatCurrency(
+              data.metrics.verifiedRevenueByCurrency?.GBP ?? 0,
+              "GBP",
+            )}
+          </strong>
+          <span>Verified GBP Revenue</span>
         </div>
         <div className="metric">
           <CreditCard size={22} />
           <strong>{money(filteredVerifiedTotalKobo)}</strong>
-          <span>Verified Total in Current Filter ({filtered.length} rows)</span>
+          <span>NGN Total in Current Filter ({filtered.length} rows)</span>
         </div>
       </div>
 

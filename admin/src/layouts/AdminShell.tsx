@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import { NavLink, useLocation, useNavigate } from "react-router-dom";
 import {
   Activity,
@@ -7,17 +7,27 @@ import {
   Building2,
   ChevronRight,
   CreditCard,
+  Download,
+  Home,
   Landmark,
   Layers,
   LogOut,
   Mail,
+  Monitor,
+  Moon,
+  MoreHorizontal,
   Package,
   Settings,
   Shield,
+  Sun,
+  UserCog,
   Users,
+  X,
 } from "lucide-react";
 import { AdminBrand } from "../components/Common";
 import { useAdminAuth } from "../context/AdminAuthContext";
+import { useTheme } from "../context/ThemeContext";
+import { useAdminPwa } from "../components/AdminPwaManager";
 import type { AdminPermission } from "../types";
 import type { AdminSectionId } from "../pages/AdminTypes";
 
@@ -25,6 +35,7 @@ export type AdminNavRoute = {
   id: AdminSectionId;
   path: string;
   label: string;
+  shortLabel?: string;
   icon: typeof Layers;
   requiredPermission?: AdminPermission;
 };
@@ -34,8 +45,33 @@ export const ADMIN_NAV_ROUTES: AdminNavRoute[] = [
     id: "Overview",
     path: "/dashboard",
     label: "Executive Overview",
+    shortLabel: "Home",
     icon: Layers,
     requiredPermission: "overview.read",
+  },
+  {
+    id: "Payments",
+    path: "/payments",
+    label: "Payments",
+    shortLabel: "Payments",
+    icon: CreditCard,
+    requiredPermission: "payments.read",
+  },
+  {
+    id: "Readers",
+    path: "/readers",
+    label: "Readers",
+    shortLabel: "Readers",
+    icon: Users,
+    requiredPermission: "readers.read",
+  },
+  {
+    id: "Printed Orders",
+    path: "/printed-orders",
+    label: "Printed Orders",
+    shortLabel: "Orders",
+    icon: Package,
+    requiredPermission: "printed_orders.read",
   },
   {
     id: "Online Access",
@@ -43,20 +79,6 @@ export const ADMIN_NAV_ROUTES: AdminNavRoute[] = [
     label: "Online Access",
     icon: BookOpen,
     requiredPermission: "digital_orders.read",
-  },
-  {
-    id: "Printed Orders",
-    path: "/printed-orders",
-    label: "Printed Orders",
-    icon: Package,
-    requiredPermission: "printed_orders.read",
-  },
-  {
-    id: "Readers",
-    path: "/readers",
-    label: "Readers",
-    icon: Users,
-    requiredPermission: "readers.read",
   },
   {
     id: "Devotionals",
@@ -73,18 +95,17 @@ export const ADMIN_NAV_ROUTES: AdminNavRoute[] = [
     requiredPermission: "bulk_orders.read",
   },
   {
-    id: "Payments",
-    path: "/payments",
-    label: "Payments",
-    icon: CreditCard,
-    requiredPermission: "payments.read",
-  },
-  {
     id: "Payment Settings",
     path: "/payment-settings",
     label: "Payment Settings",
     icon: Landmark,
     requiredPermission: "payments.read",
+  },
+  {
+    id: "Team Management",
+    path: "/team",
+    label: "Team Management",
+    icon: UserCog,
   },
   {
     id: "Notifications",
@@ -124,62 +145,94 @@ export const SECTION_TO_PATH: Record<AdminSectionId, string> = {
   "Bulk Orders": "/bulk-orders",
   Payments: "/payments",
   "Payment Settings": "/payment-settings",
+  "Team Management": "/team",
   Notifications: "/notifications",
   "Email Management": "/email",
   "Activity & Security": "/activity",
   Settings: "/settings",
 };
 
+const PRIMARY_BOTTOM_PATHS = new Set([
+  "/dashboard",
+  "/payments",
+  "/readers",
+  "/printed-orders",
+]);
+
 export function AdminShell({
   organizationName,
   alertCount,
+  pendingPaymentsCount = 0,
   children,
 }: {
   organizationName?: string;
   alertCount: number;
+  pendingPaymentsCount?: number;
   children: ReactNode;
 }) {
   const { admin, hasPermission, logout } = useAdminAuth();
+  const { preference, resolvedTheme, cyclePreference } = useTheme();
+  const { isStandalone, promptInstall, openInstallGuide } = useAdminPwa();
   const location = useLocation();
   const navigate = useNavigate();
+  const [moreOpen, setMoreOpen] = useState(false);
 
   const visibleRoutes = ADMIN_NAV_ROUTES.filter(
     (r) => !r.requiredPermission || hasPermission(r.requiredPermission),
   );
 
+  const moreRoutes = visibleRoutes.filter((r) => !PRIMARY_BOTTOM_PATHS.has(r.path));
+
   const activeRoute =
     ADMIN_NAV_ROUTES.find((r) => location.pathname === r.path) ||
     visibleRoutes[0];
 
+  const ThemeIcon =
+    preference === "system" ? Monitor : preference === "dark" ? Moon : Sun;
+
+  const isInMore = moreRoutes.some((r) => location.pathname === r.path);
+
+  const handleSignOut = async () => {
+    setMoreOpen(false);
+    await logout();
+    navigate("/login", { replace: true });
+  };
+
   return (
-    <div>
+    <div className="admin-app-shell">
       <header className="admin-header-bar">
         <div className="admin-header-inner">
           <AdminBrand to="/dashboard" />
-          <div className="actions">
-            <span className="role-pill">
-              <Shield size={13} />
+          <div className="actions admin-header-actions">
+            <span className="role-pill admin-desktop-role">
+              <Shield size={13} aria-hidden="true" />
               {admin?.role.replace(/_/g, " ")}
             </span>
-            {alertCount > 0 && hasPermission("notifications.read") && (
+            <button
+              type="button"
+              className="icon-button"
+              aria-label={`Theme: ${preference} (${resolvedTheme}). Switch theme.`}
+              onClick={cyclePreference}
+            >
+              <ThemeIcon size={17} aria-hidden="true" />
+            </button>
+            {!isStandalone && (
               <button
                 type="button"
-                className="pill alert-pill-button"
-                onClick={() => navigate("/notifications")}
+                className="icon-button admin-install-header-btn"
+                aria-label="Install Admin App"
+                title="Install Admin App"
+                onClick={() => void promptInstall()}
               >
-                <Bell size={14} /> {alertCount} action
-                {alertCount === 1 ? "" : "s"} required
+                <Download size={17} aria-hidden="true" />
               </button>
             )}
             <button
               type="button"
-              className="button outline small"
-              onClick={async () => {
-                await logout();
-                navigate("/login", { replace: true });
-              }}
+              className="button outline small admin-desktop-signout"
+              onClick={() => void handleSignOut()}
             >
-              <LogOut size={15} /> Sign out
+              <LogOut size={15} aria-hidden="true" /> Sign out
             </button>
           </div>
         </div>
@@ -188,7 +241,7 @@ export function AdminShell({
       <div className="admin-layout admin-standalone">
         <aside className="admin-sidebar" aria-label="Administration navigation">
           <div className="admin-sidebar-header">
-            <Shield size={24} strokeWidth={1.6} />
+            <Shield size={24} strokeWidth={1.6} aria-hidden="true" />
             <div>
               <strong>Operations Desk</strong>
               <small>
@@ -201,6 +254,7 @@ export function AdminShell({
             {visibleRoutes.map((item) => {
               const Icon = item.icon;
               const isAlertTab = item.id === "Notifications";
+              const isPaymentsTab = item.id === "Payments";
               return (
                 <NavLink
                   key={item.path}
@@ -209,8 +263,11 @@ export function AdminShell({
                     "admin-sidebar-item " + (isActive ? "active" : "")
                   }
                 >
-                  <Icon size={18} />
+                  <Icon size={18} aria-hidden="true" />
                   <span>{item.label}</span>
+                  {isPaymentsTab && pendingPaymentsCount > 0 && (
+                    <span className="pill alert-pill">{pendingPaymentsCount}</span>
+                  )}
                   {isAlertTab && alertCount > 0 && (
                     <span className="pill alert-pill">{alertCount}</span>
                   )}
@@ -222,7 +279,7 @@ export function AdminShell({
           <div className="admin-sidebar-footer">
             <div className="admin-user-badge">
               <span className="avatar-dot" />
-              <div>
+              <div style={{ minWidth: 0 }}>
                 <strong>{admin?.name || "Administrator"}</strong>
                 <small>{admin?.email}</small>
               </div>
@@ -234,15 +291,15 @@ export function AdminShell({
           <div className="admin-topbar">
             <div className="admin-breadcrumbs">
               <span>Administration</span>
-              <ChevronRight size={14} />
+              <ChevronRight size={14} aria-hidden="true" />
               <strong>{activeRoute?.label || "Dashboard"}</strong>
             </div>
-            <span className="muted" style={{ fontSize: "0.82rem" }}>
-              MFA verified · Isolated admin session
+            <span className="muted" style={{ fontSize: "0.8rem" }}>
+              {admin?.mfaEnabled ? "2FA enabled · " : ""}Isolated admin session
             </span>
           </div>
 
-          <div className="page-heading" style={{ marginTop: "8px" }}>
+          <div className="page-heading admin-page-heading">
             <div>
               <span className="eyebrow">
                 {organizationName || "Cossy Teens Consult Enterprises"}
@@ -251,31 +308,166 @@ export function AdminShell({
             </div>
           </div>
 
-          {/* Mobile Horizontal Navigation */}
-          <div
-            className="admin-tabs mobile-only"
-            role="navigation"
-            aria-label="Mobile administration sections"
-          >
-            {visibleRoutes.map((item) => (
-              <button
-                key={item.path}
-                type="button"
-                className={location.pathname === item.path ? "active" : ""}
-                onClick={() => navigate(item.path)}
-              >
-                {item.label}
-                {item.id === "Notifications" && alertCount > 0
-                  ? ` (${alertCount})`
-                  : ""}
-              </button>
-            ))}
-          </div>
-
           {children}
         </main>
       </div>
+
+      {/* Phase 6: Mobile Bottom Navigation (Home, Payments, Readers, Orders, More) */}
+      <nav
+        className="admin-mobile-bottom"
+        aria-label="Mobile admin navigation"
+        data-testid="admin-mobile-bottom-nav"
+      >
+        <button
+          type="button"
+          className={`admin-bottom-item${location.pathname === "/dashboard" ? " active" : ""}`}
+          onClick={() => {
+            setMoreOpen(false);
+            navigate("/dashboard");
+          }}
+        >
+          <Home size={20} aria-hidden="true" />
+          <span>Home</span>
+        </button>
+
+        {hasPermission("payments.read") && (
+          <button
+            type="button"
+            className={`admin-bottom-item${location.pathname === "/payments" ? " active" : ""}`}
+            onClick={() => {
+              setMoreOpen(false);
+              navigate("/payments");
+            }}
+          >
+            <span className="admin-bottom-icon-wrap">
+              <CreditCard size={20} aria-hidden="true" />
+              {pendingPaymentsCount > 0 && (
+                <span className="admin-bottom-badge" aria-label={`${pendingPaymentsCount} pending`}>
+                  {pendingPaymentsCount > 99 ? "99+" : pendingPaymentsCount}
+                </span>
+              )}
+            </span>
+            <span>Payments</span>
+          </button>
+        )}
+
+        {hasPermission("readers.read") && (
+          <button
+            type="button"
+            className={`admin-bottom-item${location.pathname === "/readers" ? " active" : ""}`}
+            onClick={() => {
+              setMoreOpen(false);
+              navigate("/readers");
+            }}
+          >
+            <Users size={20} aria-hidden="true" />
+            <span>Readers</span>
+          </button>
+        )}
+
+        {hasPermission("printed_orders.read") && (
+          <button
+            type="button"
+            className={`admin-bottom-item${location.pathname === "/printed-orders" ? " active" : ""}`}
+            onClick={() => {
+              setMoreOpen(false);
+              navigate("/printed-orders");
+            }}
+          >
+            <Package size={20} aria-hidden="true" />
+            <span>Orders</span>
+          </button>
+        )}
+
+        <button
+          type="button"
+          className={`admin-bottom-item${moreOpen || isInMore ? " active" : ""}`}
+          aria-expanded={moreOpen}
+          onClick={() => setMoreOpen((v) => !v)}
+        >
+          <MoreHorizontal size={20} aria-hidden="true" />
+          <span>More</span>
+        </button>
+      </nav>
+
+      {/* Mobile "More" Drawer Sheet */}
+      {moreOpen && (
+        <div
+          className="admin-sheet-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="More administration sections"
+          onClick={() => setMoreOpen(false)}
+        >
+          <div className="admin-more-sheet" onClick={(e) => e.stopPropagation()}>
+            <div className="admin-modal-head">
+              <div>
+                <strong>{admin?.name || "Administrator"}</strong>
+                <small className="muted" style={{ display: "block" }}>
+                  {admin?.email} · {admin?.role.replace(/_/g, " ")}
+                </small>
+              </div>
+              <button
+                type="button"
+                className="icon-button"
+                aria-label="Close more menu"
+                onClick={() => setMoreOpen(false)}
+              >
+                <X size={18} aria-hidden="true" />
+              </button>
+            </div>
+
+            <div className="admin-more-grid">
+              {moreRoutes.map((item) => {
+                const Icon = item.icon;
+                return (
+                  <button
+                    key={item.path}
+                    type="button"
+                    className={`admin-more-link${location.pathname === item.path ? " active" : ""}`}
+                    onClick={() => {
+                      setMoreOpen(false);
+                      navigate(item.path);
+                    }}
+                  >
+                    <Icon size={18} aria-hidden="true" />
+                    <span>{item.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="admin-more-footer">
+              {!isStandalone && (
+                <button
+                  type="button"
+                  className="button outline small"
+                  onClick={() => {
+                    setMoreOpen(false);
+                    openInstallGuide();
+                  }}
+                >
+                  <Download size={15} aria-hidden="true" /> Install Admin App
+                </button>
+              )}
+              <button
+                type="button"
+                className="button outline small"
+                onClick={cyclePreference}
+              >
+                <ThemeIcon size={15} aria-hidden="true" /> Theme: {preference}
+              </button>
+              <button
+                type="button"
+                className="button outline small danger-outline"
+                onClick={() => void handleSignOut()}
+              >
+                <LogOut size={15} aria-hidden="true" /> Sign Out
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
-

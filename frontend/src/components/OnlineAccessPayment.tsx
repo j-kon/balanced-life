@@ -1,8 +1,10 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
 import { Link } from "react-router-dom";
 import {
   AlertCircle,
   Check,
+  CheckCircle2,
+  Clock,
   Copy,
   Globe,
   Info,
@@ -10,13 +12,16 @@ import {
   LogIn,
   MessageCircle,
   Paperclip,
+  RefreshCw,
+  Search,
   ShieldCheck,
 } from "lucide-react";
 import { useApp } from "../context/AppContext";
-import { formatCurrency } from "../api";
+import { api, formatCurrency } from "../api";
 import type { OnlineAccessPaymentCountryOption } from "../types";
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const ACTIVE_PAYMENT_STORAGE_KEY = "bl_oa_active_payment_v1";
 
 const CANONICAL_COUNTRIES: Array<{
   country: "NG" | "US" | "GB";
@@ -28,21 +33,110 @@ const CANONICAL_COUNTRIES: Array<{
   { country: "GB", countryName: "United Kingdom", currency: "GBP" },
 ];
 
+export type GuestPaymentRequestState = {
+  paymentReference: string;
+  status:
+    | "awaiting_verification"
+    | "clarification_requested"
+    | "verified"
+    | "rejected"
+    | "refunded"
+    | "cancelled";
+  statusLabel: string;
+  rawStatus?: string;
+  statusToken?: string;
+  email: string;
+  country: "NG" | "US" | "GB";
+  countryName: string;
+  currency: "NGN" | "USD" | "GBP";
+  expectedAmountMinor: number;
+  formattedAmount: string;
+  bankAccount?: {
+    bankName: string;
+    accountName: string;
+    accountNumber: string;
+    accountType?: string;
+  };
+  createdAt: string;
+  verifiedAt?: string | null;
+  receiptNumber?: string | null;
+  clarificationMessage?: string;
+  rejectionReason?: string;
+  whatsappMessage: string;
+  whatsappUrl: string;
+  whatsappDisplay: string;
+};
+
 export function buildOnlineAccessWhatsAppMessage(params: {
   email: string;
+  paymentReference?: string;
   countryName: string;
   currency: string;
   formattedAmount: string;
 }): string {
-  return [
+  const lines = [
     "Hello, I have made a bank transfer for The Balanced Life Devotional (2027 Online Access).",
     `Email: ${params.email}`,
-    `Payment Country: ${params.countryName}`,
+  ];
+  if (params.paymentReference) {
+    lines.push(`Payment Reference: ${params.paymentReference}`);
+  }
+  lines.push(
+    `Country: ${params.countryName}`,
     `Currency: ${params.currency}`,
     `Expected Amount: ${params.formattedAmount}`,
     "",
     "I am attaching my payment receipt below for verification and activation.",
-  ].join("\n");
+  );
+  return lines.join("\n");
+}
+
+function readStoredPayment(): GuestPaymentRequestState | null {
+  try {
+    const raw = window.localStorage.getItem(ACTIVE_PAYMENT_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as GuestPaymentRequestState;
+    if (!parsed?.paymentReference || !parsed?.email) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredPayment(val: GuestPaymentRequestState | null) {
+  try {
+    if (!val) {
+      window.localStorage.removeItem(ACTIVE_PAYMENT_STORAGE_KEY);
+    } else {
+      window.localStorage.setItem(ACTIVE_PAYMENT_STORAGE_KEY, JSON.stringify(val));
+    }
+  } catch {
+    // ignore private browsing storage errors
+  }
+}
+
+function getOrCreateAttemptKey(email: string, country: string): string {
+  const key = `bl_oa_idem_${country}_${email}`;
+  try {
+    const existing = window.sessionStorage.getItem(key);
+    if (existing) return existing;
+    const generated =
+      typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+        ? crypto.randomUUID()
+        : `${Date.now()}-${Math.random().toString(36).slice(2, 12)}`;
+    window.sessionStorage.setItem(key, generated);
+    return generated;
+  } catch {
+    return `${email}-${country}-${new Date().toISOString().slice(0, 13)}`;
+  }
+}
+
+function clearAttemptKey(email: string, country: string) {
+  try {
+    window.sessionStorage.removeItem(`bl_oa_idem_${country}_${email}`);
+  } catch {
+    // ignore
+  }
 }
 
 export function OnlineAccessPaymentCard({
@@ -97,13 +191,84 @@ export function OnlineAccessPaymentCard({
   const [email, setEmail] = useState(user?.email || "");
   const [emailTouched, setEmailTouched] = useState(false);
   const [copiedKey, setCopiedKey] = useState("");
-  const [handoffNotice, setHandoffNotice] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [submitError, setSubmitError] = useState("");
+  const [activeRequest, setActiveRequest] = useState<GuestPaymentRequestState | null>(() =>
+    readStoredPayment(),
+  );
+  const [refreshingStatus, setRefreshingStatus] = useState(false);
+  const [whatsappOpened, setWhatsappOpened] = useState(false);
+
+  // Manual status check form (for returning customers on any device)
+  const [showStatusLookup, setShowStatusLookup] = useState(false);
+  const [lookupRef, setLookupRef] = useState("");
+  const [lookupEmail, setLookupEmail] = useState(user?.email || "");
+  const [lookupBusy, setLookupBusy] = useState(false);
+  const [lookupError, setLookupError] = useState("");
 
   useEffect(() => {
     if (user?.email && !email) {
       setEmail(user.email);
     }
-  }, [user?.email, email]);
+    if (user?.email && !lookupEmail) {
+      setLookupEmail(user.email);
+    }
+  }, [user?.email, email, lookupEmail]);
+
+  const refreshActiveStatus = useCallback(
+    async (silent = false) => {
+      if (!activeRequest?.paymentReference) return;
+      if (!silent) setRefreshingStatus(true);
+      try {
+        const res = await api<GuestPaymentRequestState>(
+          "/online-access/payment-requests/status",
+          {
+            paymentReference: activeRequest.paymentReference,
+            email: activeRequest.email,
+            statusToken: activeRequest.statusToken || undefined,
+          },
+          "POST",
+        );
+        const merged: GuestPaymentRequestState = {
+          ...res,
+          statusToken: activeRequest.statusToken,
+        };
+        setActiveRequest(merged);
+        writeStoredPayment(merged);
+        if (!silent) {
+          toast(
+            merged.status === "verified"
+              ? "Your payment has been verified!"
+              : `Current status: ${merged.statusLabel}.`,
+          );
+        }
+      } catch {
+        // Keep current displayed state if offline/transient error during silent poll
+      } finally {
+        if (!silent) setRefreshingStatus(false);
+      }
+    },
+    [activeRequest, toast],
+  );
+
+  // Periodically check status when viewing an awaiting_verification request
+  useEffect(() => {
+    if (
+      !activeRequest ||
+      activeRequest.status === "verified" ||
+      activeRequest.status === "rejected" ||
+      activeRequest.status === "cancelled"
+    ) {
+      return;
+    }
+    const onFocus = () => void refreshActiveStatus(true);
+    window.addEventListener("focus", onFocus);
+    const interval = window.setInterval(() => void refreshActiveStatus(true), 25_000);
+    return () => {
+      window.removeEventListener("focus", onFocus);
+      window.clearInterval(interval);
+    };
+  }, [activeRequest, refreshActiveStatus]);
 
   const activeOption =
     countries.find((c) => c.country === selectedCountry) || countries[0];
@@ -131,6 +296,75 @@ export function OnlineAccessPaymentCard({
     }
   };
 
+  const handleSubmitPaymentRequest = async () => {
+    setEmailTouched(true);
+    setSubmitError("");
+    if (!emailValid || !isSelectedAvailable || submitting) return;
+
+    setSubmitting(true);
+    try {
+      const idempotencyKey = getOrCreateAttemptKey(cleanEmail, activeOption.country);
+      const created = await api<GuestPaymentRequestState>(
+        "/online-access/payment-requests",
+        {
+          email: cleanEmail,
+          country: activeOption.country,
+          idempotencyKey,
+        },
+        "POST",
+      );
+      setActiveRequest(created);
+      writeStoredPayment(created);
+      setWhatsappOpened(false);
+      toast(`Payment request ${created.paymentReference} saved.`);
+    } catch (err) {
+      setSubmitError((err as Error).message || "Could not save your payment request. Please try again.");
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleLookupStatus = async (e: FormEvent) => {
+    e.preventDefault();
+    setLookupError("");
+    const ref = lookupRef.trim().toUpperCase();
+    const em = lookupEmail.trim().toLowerCase();
+    if (ref.length < 6) {
+      setLookupError("Enter your payment reference (e.g. BLT-DIG-...).");
+      return;
+    }
+    if (!EMAIL_RE.test(em)) {
+      setLookupError("Enter the email address used for your payment.");
+      return;
+    }
+    setLookupBusy(true);
+    try {
+      const found = await api<GuestPaymentRequestState>(
+        "/online-access/payment-requests/status",
+        { paymentReference: ref, email: em },
+        "POST",
+      );
+      setActiveRequest(found);
+      writeStoredPayment(found);
+      setShowStatusLookup(false);
+      toast(`Loaded payment ${found.paymentReference}.`);
+    } catch (err) {
+      setLookupError((err as Error).message || "No matching payment request found.");
+    } finally {
+      setLookupBusy(false);
+    }
+  };
+
+  const handleStartAnotherPayment = () => {
+    if (activeRequest) {
+      clearAttemptKey(activeRequest.email, activeRequest.country);
+    }
+    setActiveRequest(null);
+    writeStoredPayment(null);
+    setWhatsappOpened(false);
+    setSubmitError("");
+  };
+
   if (!paymentCfg?.enabled || !anyCountryAvailable) {
     return (
       <div
@@ -140,7 +374,7 @@ export function OnlineAccessPaymentCard({
       >
         <div className="oa-payment-head">
           <span className="pill">
-            <Landmark size={13} aria-hidden="true" /> Online Access · WhatsApp Bank Transfer
+            <Landmark size={13} aria-hidden="true" /> Online Access · Bank Transfer
           </span>
           <h3>Online Access Payment Details</h3>
         </div>
@@ -157,7 +391,7 @@ export function OnlineAccessPaymentCard({
           <div className="oa-payment-signin">
             Already have Online Access?{" "}
             <Link to="/login">
-              <LogIn size={14} aria-hidden="true" /> Sign in to your account
+              <LogIn size={14} aria-hidden="true" /> Sign in
             </Link>
           </div>
         )}
@@ -166,7 +400,10 @@ export function OnlineAccessPaymentCard({
   }
 
   const isSelectedAvailable = Boolean(
-    activeOption.available && activeOption.bankAccount && activeOption.priceMinor && activeOption.priceMinor > 0,
+    activeOption.available &&
+      activeOption.bankAccount &&
+      activeOption.priceMinor &&
+      activeOption.priceMinor > 0,
   );
   const bank = isSelectedAvailable ? activeOption.bankAccount : null;
 
@@ -179,29 +416,207 @@ export function OnlineAccessPaymentCard({
       : (activeOption.priceMinor / 100).toFixed(2)
     : "";
 
-  const whatsappMessage = isSelectedAvailable
-    ? buildOnlineAccessWhatsAppMessage({
-        email: cleanEmail || "[your-email@example.com]",
-        countryName: activeOption.countryName,
-        currency: activeOption.currency,
-        formattedAmount,
-      })
-    : "";
-  const whatsappUrl = isSelectedAvailable
-    ? `https://wa.me/${whatsappDigits}?text=${encodeURIComponent(whatsappMessage)}`
-    : "";
-
-  const handleOpenWhatsApp = () => {
-    setEmailTouched(true);
-    if (!emailValid || !isSelectedAvailable) return;
-    setHandoffNotice(true);
-    window.open(whatsappUrl, "_blank", "noopener,noreferrer");
-  };
-
   const supportWhatsappUrl = `https://wa.me/${whatsappDigits}?text=${encodeURIComponent(
     `Hello, I would like to inquire about paying in ${activeOption.currency} (${activeOption.countryName}) for The Balanced Life Devotional 2027 Online Access.`,
   )}`;
 
+  // --- Active Persisted Payment Status View (Awaiting Verification / Verified / Clarification / Rejected) ---
+  if (activeRequest) {
+    const isVerified = activeRequest.status === "verified";
+    const isRejected = activeRequest.status === "rejected";
+    const isClarification = activeRequest.status === "clarification_requested";
+    const statusBadgeClass = isVerified
+      ? "oa-status-badge verified"
+      : isRejected
+        ? "oa-status-badge rejected"
+        : isClarification
+          ? "oa-status-badge warning"
+          : "oa-status-badge pending";
+
+    return (
+      <div
+        className={`panel oa-payment-card${compact ? " oa-payment-compact" : ""}`}
+        id={id}
+        data-testid="online-access-payment-card"
+      >
+        <div className="oa-payment-head">
+          <div className="oa-status-top-row">
+            <span className={statusBadgeClass} data-testid="oa-payment-status-badge">
+              {isVerified ? (
+                <CheckCircle2 size={15} aria-hidden="true" />
+              ) : isRejected || isClarification ? (
+                <AlertCircle size={15} aria-hidden="true" />
+              ) : (
+                <Clock size={15} aria-hidden="true" />
+              )}
+              <span>{activeRequest.statusLabel}</span>
+            </span>
+            {!isVerified && (
+              <button
+                type="button"
+                className="button outline small oa-refresh-btn"
+                onClick={() => void refreshActiveStatus(false)}
+                disabled={refreshingStatus}
+              >
+                <RefreshCw size={14} aria-hidden="true" />
+                {refreshingStatus ? "Checking..." : "Refresh status"}
+              </button>
+            )}
+          </div>
+          <h3>
+            {isVerified
+              ? "Payment Verified — Access Ready"
+              : isRejected
+                ? "Payment Not Approved"
+                : isClarification
+                  ? "Clarification Needed"
+                  : "Payment Request Recorded"}
+          </h3>
+          <p className="oa-payment-sub">
+            {isVerified
+              ? "Your bank transfer has been confirmed and your 12-month 2027 Online Access is activated. Check your email for confirmation and sign-in instructions."
+              : isRejected
+                ? activeRequest.rejectionReason ||
+                  "We could not confirm this transfer in our bank account. Contact support on WhatsApp if you need help."
+                : isClarification
+                  ? activeRequest.clarificationMessage ||
+                    "Our finance team needs a clearer receipt or transfer reference on WhatsApp to finish verifying your payment."
+                  : "Your payment request is saved. Open WhatsApp below and attach your bank transfer receipt so our team can verify and activate your access."}
+          </p>
+        </div>
+
+        <div className="oa-bank-box" aria-label="Payment request summary">
+          <div className="oa-kv">
+            <span className="oa-kv-label">Payment Reference</span>
+            <div className="oa-kv-row">
+              <strong className="mono" data-testid="oa-payment-reference">
+                {activeRequest.paymentReference}
+              </strong>
+              <button
+                type="button"
+                className="button outline small oa-copy-btn"
+                onClick={() =>
+                  copyValue("paymentRef", "Payment reference", activeRequest.paymentReference)
+                }
+              >
+                {copiedKey === "paymentRef" ? (
+                  <Check size={14} aria-hidden="true" />
+                ) : (
+                  <Copy size={14} aria-hidden="true" />
+                )}{" "}
+                {copiedKey === "paymentRef" ? "Copied" : "Copy"}
+              </button>
+            </div>
+          </div>
+
+          <div className="oa-kv">
+            <span className="oa-kv-label">Email Address</span>
+            <strong>{activeRequest.email}</strong>
+          </div>
+
+          <div className="oa-kv">
+            <span className="oa-kv-label">Country &amp; Expected Amount</span>
+            <strong>
+              {activeRequest.countryName} · {activeRequest.formattedAmount} ({activeRequest.currency})
+            </strong>
+          </div>
+
+          {activeRequest.receiptNumber && (
+            <div className="oa-kv">
+              <span className="oa-kv-label">Official Receipt Number</span>
+              <strong className="mono">{activeRequest.receiptNumber}</strong>
+            </div>
+          )}
+        </div>
+
+        {isVerified ? (
+          <div className="oa-whatsapp-step">
+            <div className="actions">
+              <Link className="button" to="/login">
+                <LogIn size={16} aria-hidden="true" /> Sign In to Read
+              </Link>
+              <Link
+                className="button outline"
+                to={`/forgot-password?email=${encodeURIComponent(activeRequest.email)}&setup=1`}
+              >
+                New customer? Set Password
+              </Link>
+            </div>
+            <button
+              type="button"
+              className="text-link oa-link-btn"
+              onClick={handleStartAnotherPayment}
+            >
+              Start another payment
+            </button>
+          </div>
+        ) : (
+          <div className="oa-whatsapp-step">
+            <div className="oa-receipt-reminder">
+              <Paperclip size={16} aria-hidden="true" />
+              <span>
+                <strong>Attach your payment receipt manually</strong> in WhatsApp before sending.
+                Your email, payment reference, country, currency, and expected amount are pre-filled
+                for you.
+              </span>
+            </div>
+
+            <a
+              className="button oa-whatsapp-cta"
+              href={activeRequest.whatsappUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              data-whatsapp-url={activeRequest.whatsappUrl}
+              onClick={() => setWhatsappOpened(true)}
+            >
+              <MessageCircle size={18} aria-hidden="true" />
+              <span>Open WhatsApp to Send Receipt</span>
+            </a>
+
+            {whatsappOpened && (
+              <div className="notice" role="status">
+                <MessageCircle size={17} aria-hidden="true" />
+                <div>
+                  <strong>WhatsApp opened with reference {activeRequest.paymentReference}.</strong>
+                  <p style={{ margin: "4px 0 0" }}>
+                    Attach your receipt screenshot or PDF before sending. Once our team confirms
+                    cleared funds, this page will update to <strong>Payment Verified</strong> and
+                    we will email your confirmation.
+                  </p>
+                </div>
+              </div>
+            )}
+
+            <p className="oa-verification-note">
+              <ShieldCheck size={15} aria-hidden="true" />
+              <span>
+                WhatsApp: <strong>{activeRequest.whatsappDisplay}</strong> · Access activates only
+                after bank transfer confirmation.
+              </span>
+            </p>
+
+            <div className="oa-payment-secondary-actions">
+              <button
+                type="button"
+                className="text-link oa-link-btn"
+                onClick={handleStartAnotherPayment}
+              >
+                Use a different email or country
+              </button>
+            </div>
+          </div>
+        )}
+
+        {!user && (
+          <div className="oa-payment-signin">
+            Already have Online Access? <Link to="/login">Sign in</Link>
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  // --- Standard Country Selection, Bank Details & "I've Made Payment" View ---
   const headingTitle = isSelectedAvailable
     ? `Online Access · ${formattedAmount}`
     : `Online Access · ${activeOption.countryName} (${activeOption.currency})`;
@@ -221,13 +636,12 @@ export function OnlineAccessPaymentCard({
           {isSelectedAvailable ? (
             <>
               {durationMonths} months of 2027 online access. No account needed before
-              paying—transfer <strong>{formattedAmount}</strong> below and send your
-              receipt on WhatsApp.
+              paying—transfer <strong>{formattedAmount}</strong> below, submit your email, then send
+              your receipt on WhatsApp.
             </>
           ) : (
             <>
-              Choose an available country below for {durationMonths} months of 2027
-              online access.
+              Choose an available country below for {durationMonths} months of 2027 online access.
             </>
           )}
         </p>
@@ -261,7 +675,7 @@ export function OnlineAccessPaymentCard({
                 onClick={() => {
                   setSelectedCountry(opt.country);
                   setCopiedKey("");
-                  setHandoffNotice(false);
+                  setSubmitError("");
                 }}
               >
                 <span>{opt.countryName}</span>
@@ -423,7 +837,7 @@ export function OnlineAccessPaymentCard({
             )}
           </div>
 
-          {/* Email Requirement & WhatsApp Receipt Handoff */}
+          {/* Email Requirement & Persistent Payment Request Creation */}
           <div className="oa-whatsapp-step">
             <label className="oa-email-label">
               <span>Your email address *</span>
@@ -434,7 +848,7 @@ export function OnlineAccessPaymentCard({
                 value={email}
                 onChange={(e) => {
                   setEmail(e.target.value);
-                  setHandoffNotice(false);
+                  setSubmitError("");
                 }}
                 onBlur={() => setEmailTouched(true)}
                 aria-invalid={emailTouched && !emailValid}
@@ -443,27 +857,31 @@ export function OnlineAccessPaymentCard({
             </label>
             {emailTouched && !emailValid && (
               <p className="oa-field-error" role="alert">
-                Enter a valid email address so we can activate your Online Access.
+                Enter a valid email address so we can record your payment and activate access.
+              </p>
+            )}
+            {submitError && (
+              <p className="oa-field-error" role="alert">
+                {submitError}
               </p>
             )}
 
             <div className="oa-receipt-reminder">
               <Paperclip size={16} aria-hidden="true" />
               <span>
-                <strong>Attach your payment receipt</strong> before sending in WhatsApp—your
-                payment details are pre-filled automatically.
+                After transferring, click <strong>I&apos;ve Made Payment</strong> to save your
+                unique reference, then attach your receipt in WhatsApp.
               </span>
             </div>
 
             <button
               type="button"
               className="button oa-whatsapp-cta"
-              onClick={handleOpenWhatsApp}
-              disabled={!emailValid}
-              data-whatsapp-url={emailValid ? whatsappUrl : ""}
+              onClick={() => void handleSubmitPaymentRequest()}
+              disabled={!emailValid || submitting}
             >
-              <MessageCircle size={18} aria-hidden="true" />
-              <span>Send Payment Receipt on WhatsApp</span>
+              <CheckCircle2 size={18} aria-hidden="true" />
+              <span>{submitting ? "Saving Payment Request..." : "I've Made Payment"}</span>
             </button>
 
             <p className="oa-verification-note">
@@ -473,19 +891,6 @@ export function OnlineAccessPaymentCard({
                 activates after payment verification and email confirmation.
               </span>
             </p>
-
-            {handoffNotice && (
-              <div className="notice" role="status">
-                <MessageCircle size={17} aria-hidden="true" />
-                <div>
-                  <strong>WhatsApp opened for {cleanEmail}.</strong>
-                  <p style={{ margin: "4px 0 0" }}>
-                    Attach your receipt before sending. Once verified, we&apos;ll email your
-                    confirmation (and account setup instructions if you are new).
-                  </p>
-                </div>
-              </div>
-            )}
           </div>
         </>
       ) : (
@@ -500,15 +905,16 @@ export function OnlineAccessPaymentCard({
                 `Our ${activeOption.countryName} (${activeOption.currency}) receiving account is not currently active.`}
             </p>
             <div className="actions" style={{ marginTop: "4px" }}>
-              {countries.some((c) => c.country === "NG" && c.available) && activeOption.country !== "NG" && (
-                <button
-                  type="button"
-                  className="button small"
-                  onClick={() => setSelectedCountry("NG")}
-                >
-                  Pay in Nigeria (NGN)
-                </button>
-              )}
+              {countries.some((c) => c.country === "NG" && c.available) &&
+                activeOption.country !== "NG" && (
+                  <button
+                    type="button"
+                    className="button small"
+                    onClick={() => setSelectedCountry("NG")}
+                  >
+                    Pay in Nigeria (NGN)
+                  </button>
+                )}
               <a
                 className="button outline small"
                 href={supportWhatsappUrl}
@@ -522,10 +928,63 @@ export function OnlineAccessPaymentCard({
         </div>
       )}
 
-      {!user && (
-        <div className="oa-payment-signin">
-          Already have Online Access? <Link to="/login">Sign in</Link>
-        </div>
+      {/* Secure Payment Status Lookup & Existing Subscriber Sign-In */}
+      <div className="oa-payment-signin">
+        {!user && (
+          <span>
+            Already have Online Access? <Link to="/login">Sign in</Link>
+          </span>
+        )}
+        <button
+          type="button"
+          className="text-link oa-link-btn"
+          onClick={() => {
+            setShowStatusLookup((v) => !v);
+            setLookupError("");
+          }}
+        >
+          <Search size={14} aria-hidden="true" />{" "}
+          {showStatusLookup ? "Hide status lookup" : "Check payment status"}
+        </button>
+      </div>
+
+      {showStatusLookup && (
+        <form className="oa-lookup-form" onSubmit={handleLookupStatus}>
+          <div className="oa-lookup-fields">
+            <label className="oa-email-label">
+              <span>Payment reference</span>
+              <input
+                type="text"
+                placeholder="BLT-DIG-20261217-XXXXXX"
+                value={lookupRef}
+                onChange={(e) => setLookupRef(e.target.value)}
+                required
+              />
+            </label>
+            <label className="oa-email-label">
+              <span>Email address</span>
+              <input
+                type="email"
+                placeholder="you@example.com"
+                value={lookupEmail}
+                onChange={(e) => setLookupEmail(e.target.value)}
+                required
+              />
+            </label>
+          </div>
+          {lookupError && (
+            <p className="oa-field-error" role="alert">
+              {lookupError}
+            </p>
+          )}
+          <button
+            type="submit"
+            className="button outline small"
+            disabled={lookupBusy}
+          >
+            {lookupBusy ? "Checking..." : "Check Verification Status"}
+          </button>
+        </form>
       )}
     </div>
   );

@@ -1,10 +1,11 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   AlertCircle,
   Bell,
   BookOpen,
   Building2,
   CheckCircle2,
+  Clock,
   CreditCard,
   Gift,
   Mail,
@@ -12,11 +13,12 @@ import {
   PenLine,
   Settings,
   Shield,
-  Truck,
+  UserCog,
   Users,
 } from "lucide-react";
-import { money } from "../api";
+import { api, formatCurrency, money } from "../api";
 import { useAdminAuth } from "../context/AdminAuthContext";
+import { PendingPaymentsQueue } from "../components/PendingPaymentsQueue";
 import type { AdminOverviewData, AdminSectionId } from "./AdminTypes";
 
 const TAB_MAP: Record<string, AdminSectionId> = {
@@ -33,14 +35,47 @@ const TAB_MAP: Record<string, AdminSectionId> = {
 export function DashboardOverview({
   data,
   onNavigate,
+  onRefresh,
 }: {
   data: AdminOverviewData;
   onNavigate: (tab: AdminSectionId) => void;
+  onRefresh?: () => void;
 }) {
-  const { hasPermission } = useAdminAuth();
+  const { admin, hasPermission } = useAdminAuth();
   const [salesPeriod, setSalesPeriod] = useState<"daily" | "weekly" | "monthly">(
     "daily",
   );
+  const [pendingTransfer, setPendingTransfer] = useState<{
+    id: number;
+    fromOwnerName: string;
+    toAdminId: number;
+    toAdminName: string;
+    expiresAt: string;
+  } | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    api<{
+      transfer: {
+        id: number;
+        fromOwnerName: string;
+        toAdminId: number;
+        toAdminName: string;
+        expiresAt: string;
+      } | null;
+    }>("/admin/ownership-transfer")
+      .then((res) => {
+        if (active) setPendingTransfer(res.transfer || null);
+      })
+      .catch(() => {
+        // Ignore if not permitted or unavailable
+      });
+    return () => {
+      active = false;
+    };
+  }, [admin?.id]);
+
+  const isOwner = admin?.role === "owner";
 
   const canReaders = hasPermission("readers.read");
   const canDigital = hasPermission("digital_orders.read");
@@ -58,6 +93,18 @@ export function DashboardOverview({
     m.digitalAccessRevenueKobo ??
     m.digitalRevenueKobo + m.subscriptionRevenueKobo;
   const printedRev = m.printedBookRevenueKobo ?? 0;
+  const pendingPayments = data.pendingPayments || [];
+  const recentPaymentActivity = data.recentPaymentActivity || [];
+  const revByCurrency = m.verifiedRevenueByCurrency || {
+    NGN: totalSales,
+    USD: 0,
+    GBP: 0,
+  };
+  const awaitingCount =
+    m.paymentsAwaitingVerification ??
+    pendingPayments.length ??
+    m.pendingDigitalPurchases;
+  const verifiedTodayCount = m.paymentsVerifiedToday ?? 0;
 
   const salesSeries = data.charts?.salesByPeriod?.[salesPeriod] || [];
   const maxSalesPoint = Math.max(1, ...salesSeries.map((pt) => pt.totalKobo));
@@ -86,13 +133,20 @@ export function DashboardOverview({
     target?: AdminSectionId;
   }> = [];
 
-  if (canReaders) {
+  if (canDigital || canPayments) {
     primaryCards.push({
-      Icon: Users,
-      label: "Total Readers",
-      value: m.totalRegisteredReaders ?? m.readers,
-      hint: "Registered reader accounts",
-      target: "Readers",
+      Icon: Clock,
+      label: "Awaiting Verification",
+      value: awaitingCount,
+      hint: "Pending bank transfers to review",
+      target: "Payments",
+    });
+    primaryCards.push({
+      Icon: CheckCircle2,
+      label: "Verified Today",
+      value: verifiedTodayCount,
+      hint: "Confirmed and activated today",
+      target: "Payments",
     });
   }
 
@@ -100,20 +154,20 @@ export function DashboardOverview({
     const paidCount = m.paidOnlineReaders ?? 0;
     const compCount = m.complimentaryOnlineReaders ?? 0;
     primaryCards.push({
-      Icon: CheckCircle2,
-      label: "Active Online Readers",
+      Icon: Users,
+      label: "Active Readers",
       value: m.activeOnlineReaders ?? m.activeMemberships + m.digitalEditionsSold,
-      hint: `${paidCount} paid · ${compCount} complimentary`,
-      target: canDigital ? "Online Access" : "Readers",
+      hint: `${paidCount} paid · ${compCount} comp · ${m.totalRegisteredReaders ?? m.readers} registered`,
+      target: canReaders ? "Readers" : "Online Access",
     });
   }
 
   if (canFinance) {
     primaryCards.push({
       Icon: CreditCard,
-      label: "Verified Revenue",
-      value: money(totalSales),
-      hint: `Online Access ${money(digitalRev)} · Printed ${money(printedRev)}`,
+      label: "Verified Revenue (NGN)",
+      value: formatCurrency(revByCurrency.NGN ?? totalSales, "NGN"),
+      hint: `USD ${formatCurrency(revByCurrency.USD ?? 0, "USD")} · GBP ${formatCurrency(revByCurrency.GBP ?? 0, "GBP")}`,
       target: canPayments ? "Payments" : canDigital ? "Online Access" : "Printed Orders",
     });
   }
@@ -123,14 +177,7 @@ export function DashboardOverview({
       Icon: Package,
       label: "Pending Printed Orders",
       value: m.pendingPrintedOrders ?? 0,
-      hint: `${m.printedBooksCopiesOrdered ?? 0} total copies ordered`,
-      target: "Printed Orders",
-    });
-    primaryCards.push({
-      Icon: Truck,
-      label: "Orders Awaiting Dispatch",
-      value: m.ordersAwaitingDelivery ?? 0,
-      hint: `${m.deliveredOrders ?? 0} delivered`,
+      hint: `${m.ordersAwaitingDelivery ?? 0} awaiting dispatch · ${m.deliveredOrders ?? 0} delivered`,
       target: "Printed Orders",
     });
   }
@@ -155,20 +202,41 @@ export function DashboardOverview({
     });
   }
 
-  if (canDigital || canPayments) {
-    primaryCards.push({
-      Icon: CreditCard,
-      label: "Pending Payment Verifications",
-      value: m.pendingDigitalPurchases,
-      hint: "Bank transfers or checkout confirmations waiting",
-      target: canDigital ? "Online Access" : "Payments",
-    });
-  }
-
   const alerts = data.operationalAlerts || [];
 
   return (
     <div className="stack">
+      {/* Pending Ownership Transfer Alert Banner */}
+      {pendingTransfer && (
+        <div
+          className="panel admin-transfer-highlight"
+          role="region"
+          aria-label="Pending ownership transfer"
+        >
+          <div className="row" style={{ flexWrap: "wrap", gap: 12, alignItems: "center" }}>
+            <div style={{ flex: "1 1 240px" }}>
+              <strong style={{ color: "var(--wine)", display: "block" }}>
+                {pendingTransfer.toAdminId === admin?.id
+                  ? `Ownership Transfer Invitation from ${pendingTransfer.fromOwnerName}`
+                  : `Pending Ownership Transfer to ${pendingTransfer.toAdminName}`}
+              </strong>
+              <p className="muted" style={{ margin: "4px 0 0", fontSize: "0.86rem" }}>
+                {pendingTransfer.toAdminId === admin?.id
+                  ? "Review and accept or decline this platform ownership transfer before it expires."
+                  : `Waiting for ${pendingTransfer.toAdminName} to accept before ${new Date(pendingTransfer.expiresAt).toLocaleString("en-GB")}.`}
+              </p>
+            </div>
+            <button
+              type="button"
+              className="button small"
+              onClick={() => onNavigate("Team Management")}
+            >
+              <UserCog size={15} aria-hidden="true" /> Open Team Management
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Primary KPI Hierarchy (Scoped to Role Permissions) */}
       {primaryCards.length > 0 && (
         <div className="metric-grid">
@@ -193,6 +261,112 @@ export function DashboardOverview({
             </div>
           ))}
         </div>
+      )}
+
+      {/* Verified Revenue Separated by Currency */}
+      {canFinance && (
+        <section className="panel stack" data-testid="revenue-by-currency-panel">
+          <div className="row" style={{ flexWrap: "wrap", gap: 8, alignItems: "center" }}>
+            <div>
+              <span className="eyebrow">Verified Revenue by Currency</span>
+              <h3 style={{ margin: "2px 0 0" }}>Multi-Currency Totals</h3>
+            </div>
+            <button
+              type="button"
+              className="button outline small"
+              onClick={() => onNavigate("Payments")}
+            >
+              Open Full Ledger
+            </button>
+          </div>
+          <div className="admin-currency-grid">
+            {(["NGN", "USD", "GBP"] as const).map((cur) => {
+              const totalMinor = revByCurrency[cur] ?? 0;
+              const label =
+                cur === "NGN"
+                  ? "Nigeria (NGN)"
+                  : cur === "USD"
+                    ? "United States (USD)"
+                    : "United Kingdom (GBP)";
+              return (
+                <div className="admin-currency-tile" key={cur}>
+                  <small className="muted">{label}</small>
+                  <strong>{formatCurrency(totalMinor, cur)}</strong>
+                  <span className="muted">Verified {cur} total</span>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
+      {/* Phase 2: Prominent Pending Online Access Payments Queue */}
+      {(canPayments || canDigital) && (
+        <PendingPaymentsQueue
+          items={pendingPayments}
+          onUpdated={() => onRefresh?.()}
+          title="Pending Payments"
+        />
+      )}
+
+      {/* Recent Payment Activity */}
+      {canFinance && recentPaymentActivity.length > 0 && (
+        <section className="panel stack" data-testid="recent-payment-activity">
+          <div className="row" style={{ flexWrap: "wrap", gap: 8, alignItems: "center" }}>
+            <div>
+              <h3 style={{ margin: 0 }}>Recent Payment Activity</h3>
+              <p className="muted" style={{ margin: 0, fontSize: "0.84rem" }}>
+                Latest Online Access payment requests and verifications.
+              </p>
+            </div>
+            <button
+              type="button"
+              className="button outline small"
+              onClick={() => onNavigate("Payments")}
+            >
+              View All Payments
+            </button>
+          </div>
+          <div className="admin-activity-list">
+            {recentPaymentActivity.slice(0, 6).map((item) => (
+              <div className="admin-activity-row" key={item.id}>
+                <div style={{ minWidth: 0 }}>
+                  <strong className="admin-payment-email">{item.customerEmail}</strong>
+                  <div className="muted" style={{ fontSize: "0.78rem" }}>
+                    <span className="mono">{item.paymentReference}</span> · {item.paymentCountry} ·{" "}
+                    {new Date(item.verifiedAt || item.submittedAt || item.createdAt).toLocaleString("en-GB", {
+                      day: "2-digit",
+                      month: "short",
+                      hour: "2-digit",
+                      minute: "2-digit",
+                    })}
+                  </div>
+                </div>
+                <div className="admin-activity-right">
+                  <strong>
+                    {formatCurrency(
+                      item.verifiedAmountKobo ?? item.expectedAmountKobo,
+                      item.currency,
+                    )}
+                  </strong>
+                  <span
+                    className={`admin-status-chip ${
+                      item.status === "verified" || item.status === "access_activated"
+                        ? "verified"
+                        : item.status === "rejected"
+                          ? "rejected"
+                          : item.status === "clarification_requested"
+                            ? "warning"
+                            : "pending"
+                    }`}
+                  >
+                    {item.status.replace(/_/g, " ")}
+                  </span>
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
       )}
 
       {/* Prominent Needs Your Attention Queue */}
@@ -344,6 +518,15 @@ export function DashboardOverview({
               onClick={() => onNavigate("Email Management")}
             >
               <Mail size={15} /> Email Management
+            </button>
+          )}
+          {isOwner && (
+            <button
+              type="button"
+              className="button outline small"
+              onClick={() => onNavigate("Team Management")}
+            >
+              <UserCog size={15} /> Team &amp; Ownership
             </button>
           )}
           <button

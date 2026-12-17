@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Link, useNavigate } from "react-router-dom";
+import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import {
   ArrowLeft,
   Check,
@@ -118,13 +118,15 @@ export function AdminLoginPage() {
     try {
       const res = await api<{
         admin: PublicAdmin;
-        nextStep: "enroll_mfa" | "verify_mfa";
+        nextStep: "dashboard" | "enroll_mfa" | "verify_mfa";
       }>("/admin/auth/login", { email, password });
       await refresh();
-      if (res.nextStep === "enroll_mfa") {
+      if (res.nextStep === "verify_mfa") {
+        navigate("/mfa-verify", { replace: true });
+      } else if (res.nextStep === "enroll_mfa") {
         navigate("/mfa-setup", { replace: true });
       } else {
-        navigate("/mfa-verify", { replace: true });
+        navigate("/dashboard", { replace: true });
       }
     } catch (err) {
       setError((err as Error).message);
@@ -164,7 +166,7 @@ export function AdminLoginPage() {
         </label>
         <ErrorBox message={error} />
         <button className="button" disabled={busy} type="submit">
-          {busy ? "Verifying credentials..." : "Continue to verification"}
+          {busy ? "Signing in..." : "Sign In"}
         </button>
       </form>
       <div
@@ -174,7 +176,7 @@ export function AdminLoginPage() {
         <Link to="/forgot-password" className="text-link">
           Forgot administrator password?
         </Link>
-        <span className="muted">MFA required for access</span>
+        <span className="muted">2FA optional in Security</span>
       </div>
     </AdminAuthLayout>
   );
@@ -312,9 +314,9 @@ export function AdminMfaEnrollPage() {
   return (
     <AdminAuthLayout
       wide
-      badge="Step 2 of 2 · Authenticator Setup"
-      title="Protect Your Administrator Account"
-      subtitle={`Signed in as ${admin?.email || "staff"}. Scan the QR code with Google Authenticator, 1Password, or Authy to enable required 2-step verification.`}
+      badge="Optional Security · Authenticator Setup"
+      title="Enable Optional Two-Step Verification"
+      subtitle={`Signed in as ${admin?.email || "staff"}. Scan the QR code with Google Authenticator, 1Password, or Authy if you want an extra sign-in step.`}
     >
       {setupData && (
         <div className="mfa-qr-box">
@@ -372,6 +374,13 @@ export function AdminMfaEnrollPage() {
           <button className="button" disabled={busy} type="submit">
             <ShieldCheck size={17} />{" "}
             {busy ? "Confirming..." : "Verify & enable MFA"}
+          </button>
+          <button
+            type="button"
+            className="button outline"
+            onClick={() => navigate("/activity")}
+          >
+            Back to Security
           </button>
           <button
             type="button"
@@ -456,7 +465,7 @@ export function AdminMfaChallengePage() {
         </button>
       </form>
 
-      <div className="actions" style={{ justifyContent: "space-between" }}>
+      <div className="actions" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: "8px" }}>
         <button
           type="button"
           className="text-link"
@@ -469,6 +478,9 @@ export function AdminMfaChallengePage() {
             ? "Use 6-digit authenticator app code"
             : "Use a single-use backup recovery code"}
         </button>
+        <Link to="/forgot-password" className="text-link">
+          Lost authenticator? Reset via email
+        </Link>
         <button
           type="button"
           className="text-link"
@@ -499,6 +511,7 @@ export function AdminForgotPasswordPage() {
   const [resetProofToken, setResetProofToken] = useState("");
   const [password, setPassword] = useState("");
   const [confirm, setConfirm] = useState("");
+  const [disableMfa, setDisableMfa] = useState(false);
   const [done, setDone] = useState("");
   const [info, setInfo] = useState("");
   const [error, setError] = useState("");
@@ -649,6 +662,7 @@ export function AdminForgotPasswordPage() {
         email,
         resetProofToken,
         password,
+        disableMfa,
       });
       setDone(res.message);
     } catch (err) {
@@ -673,7 +687,7 @@ export function AdminForgotPasswordPage() {
         : {
             title: "Create your new password.",
             subtitle:
-              "Set a new strong administrator password. Authenticator MFA remains required when signing in.",
+              "Set a new strong administrator password. You can also turn off optional 2FA below if you lost access to your authenticator app.",
           };
 
   return (
@@ -707,8 +721,9 @@ export function AdminForgotPasswordPage() {
             <div>
               <p>{done}</p>
               <p className="muted small" style={{ marginTop: 6 }}>
-                You will be prompted to verify your authenticator MFA code on
-                sign-in.
+                {disableMfa
+                  ? "Optional 2FA has been disabled. You can sign in directly with your email and new password."
+                  : "You can now sign in with your email and new password."}
               </p>
             </div>
           </div>
@@ -734,9 +749,20 @@ export function AdminForgotPasswordPage() {
             />
           </label>
           <p className="muted small">
-            Authenticator MFA cannot be bypassed through password recovery and
-            will still be required after resetting your password.
+            We will send a 6-digit verification code to your registered
+            administrator email.
           </p>
+          <label className="check-label">
+            <input
+              type="checkbox"
+              checked={disableMfa}
+              onChange={(e) => setDisableMfa(e.target.checked)}
+            />
+            <span>
+              Disable optional two-factor authentication (2FA) on my account so I
+              can sign in with email and password only
+            </span>
+          </label>
           <ErrorBox message={error} />
           <button className="button" disabled={busy}>
             {busy ? "Sending Verification Code..." : "Send Verification Code"}
@@ -804,6 +830,17 @@ export function AdminForgotPasswordPage() {
             </button>
           </div>
 
+          <label className="check-label">
+            <input
+              type="checkbox"
+              checked={disableMfa}
+              onChange={(e) => setDisableMfa(e.target.checked)}
+            />
+            <span>
+              Disable optional two-factor authentication (2FA) on my account so I
+              can sign in with email and password only
+            </span>
+          </label>
           <ErrorBox message={error} />
           <button className="button" disabled={busy || code.length !== 6}>
             {busy ? "Verifying Code..." : "Verify Code"}
@@ -863,6 +900,17 @@ export function AdminForgotPasswordPage() {
               <Check size={14} /> Passwords match
             </li>
           </ul>
+          <label className="check-label">
+            <input
+              type="checkbox"
+              checked={disableMfa}
+              onChange={(e) => setDisableMfa(e.target.checked)}
+            />
+            <span>
+              Disable optional two-factor authentication (2FA) on my account so I
+              can sign in with email and password only
+            </span>
+          </label>
           <ErrorBox message={error} />
           <button className="button" disabled={busy}>
             {busy ? "Resetting Password..." : "Reset Password"}
@@ -879,5 +927,171 @@ export function AdminForgotPasswordPage() {
 
 export function AdminResetPasswordPage() {
   return <AdminForgotPasswordPage />;
+}
+
+export function AdminAcceptInvitePage() {
+  const [searchParams] = useSearchParams();
+  const token = (searchParams.get("token") || "").trim();
+  const { refresh } = useAdminAuth();
+  const navigate = useNavigate();
+
+  const [loading, setLoading] = useState(true);
+  const [preview, setPreview] = useState<{
+    name: string;
+    email: string;
+    role: string;
+    expiresAt: string;
+  } | null>(null);
+  const [password, setPassword] = useState("");
+  const [confirm, setConfirm] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    let active = true;
+    if (!token) {
+      setError("Invitation token is missing. Open the full link from your invitation email.");
+      setLoading(false);
+      return;
+    }
+    setLoading(true);
+    setError("");
+    api<{
+      valid: boolean;
+      name: string;
+      email: string;
+      role: string;
+      expiresAt: string;
+    }>(`/admin/auth/invite-preview?token=${encodeURIComponent(token)}`)
+      .then((res) => {
+        if (!active) return;
+        setPreview({
+          name: res.name,
+          email: res.email,
+          role: res.role,
+          expiresAt: res.expiresAt,
+        });
+      })
+      .catch((err) => {
+        if (!active) return;
+        setError((err as Error).message || "Invitation link is invalid or expired.");
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [token]);
+
+  const hasMinLen = password.length >= 12;
+  const hasUpper = /[A-Z]/.test(password);
+  const hasLower = /[a-z]/.test(password);
+  const hasDigitOrSymbol = /[\d\W_]/.test(password);
+  const passwordsMatch = Boolean(password) && password === confirm;
+
+  async function submit(e: React.FormEvent) {
+    e.preventDefault();
+    setError("");
+    if (!hasMinLen || !hasUpper || !hasLower || !hasDigitOrSymbol) {
+      setError(
+        "Use at least 12 characters with uppercase, lowercase, and at least one number or symbol.",
+      );
+      return;
+    }
+    if (!passwordsMatch) {
+      setError("Passwords do not match.");
+      return;
+    }
+    setBusy(true);
+    try {
+      await api("/admin/auth/accept-invite", { token, password });
+      await refresh();
+      navigate("/dashboard", { replace: true });
+    } catch (err) {
+      setError((err as Error).message || "Could not complete administrator setup.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <AdminAuthLayout
+      badge="Administrator Invitation"
+      title="Set Up Your Administrator Account"
+      subtitle={
+        preview
+          ? `Welcome, ${preview.name}. Create your password to join as ${preview.role.replace(/_/g, " ")}.`
+          : "Verify your invitation link and choose a strong administrator password."
+      }
+    >
+      {loading ? (
+        <p className="muted">Checking your invitation link...</p>
+      ) : !preview ? (
+        <div className="stack">
+          <ErrorBox message={error || "Invitation link is invalid or has expired."} />
+          <Link to="/login" className="button outline">
+            Go to Administrator Sign-In
+          </Link>
+        </div>
+      ) : (
+        <form className="stack" onSubmit={submit}>
+          <div className="notice">
+            <ShieldCheck size={18} />
+            <div>
+              <strong>{preview.email}</strong>
+              <p className="muted small" style={{ marginTop: 4 }}>
+                Role: {preview.role.replace(/_/g, " ")} · Expires{" "}
+                {new Date(preview.expiresAt).toLocaleString("en-GB")}
+              </p>
+            </div>
+          </div>
+          <label>
+            Create strong password (min 12 characters)
+            <PasswordInput
+              name="password"
+              value={password}
+              onChange={setPassword}
+              minLength={12}
+              autoComplete="new-password"
+              placeholder="Choose a strong password"
+            />
+          </label>
+          <label>
+            Confirm password
+            <PasswordInput
+              name="confirm"
+              value={confirm}
+              onChange={setConfirm}
+              minLength={12}
+              autoComplete="new-password"
+              placeholder="Re-enter your password"
+            />
+          </label>
+          <ul className="password-reqs" aria-label="Password requirements">
+            <li className={hasMinLen ? "is-met" : ""}>
+              <Check size={14} /> At least 12 characters
+            </li>
+            <li className={hasUpper && hasLower ? "is-met" : ""}>
+              <Check size={14} /> Uppercase and lowercase letters
+            </li>
+            <li className={hasDigitOrSymbol ? "is-met" : ""}>
+              <Check size={14} /> At least one number or symbol
+            </li>
+            <li className={passwordsMatch ? "is-met" : ""}>
+              <Check size={14} /> Passwords match
+            </li>
+          </ul>
+          <ErrorBox message={error} />
+          <button className="button" disabled={busy} type="submit">
+            {busy ? "Activating Account..." : "Activate Account & Sign In"}
+          </button>
+        </form>
+      )}
+      <Link to="/login" className="text-link">
+        Already set up? Sign in
+      </Link>
+    </AdminAuthLayout>
+  );
 }
 

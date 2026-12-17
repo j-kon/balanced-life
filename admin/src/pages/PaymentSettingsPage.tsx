@@ -154,6 +154,9 @@ export function PaymentSettingsPage({ onRefreshOverview }: { onRefreshOverview?:
   const [accInstructions, setAccInstructions] = useState("");
   const [accEnabled, setAccEnabled] = useState(false);
   const [accDefault, setAccDefault] = useState(true);
+  const [bankChangePassword, setBankChangePassword] = useState("");
+  const [toggleTarget, setToggleTarget] = useState<ManagedBankAccount | null>(null);
+  const [togglePassword, setTogglePassword] = useState("");
 
   // Preview state
   const [previewCountry, setPreviewCountry] = useState<PaymentCountry>("NG");
@@ -296,6 +299,9 @@ export function PaymentSettingsPage({ onRefreshOverview }: { onRefreshOverview?:
         instructions: accInstructions.trim(),
         enabled: accEnabled,
         isDefault: accDefault,
+        ...(bankChangePassword.trim()
+          ? { currentPassword: bankChangePassword }
+          : {}),
       };
       if (editingAccount) {
         if (editingAccount.referenced) {
@@ -311,6 +317,7 @@ export function PaymentSettingsPage({ onRefreshOverview }: { onRefreshOverview?:
         toast("Bank account added.");
         setShowAddForm(false);
       }
+      setBankChangePassword("");
       await load();
       onRefreshOverview?.();
     } catch (err) {
@@ -320,16 +327,34 @@ export function PaymentSettingsPage({ onRefreshOverview }: { onRefreshOverview?:
     }
   };
 
-  const handleToggleAccount = async (acc: ManagedBankAccount) => {
+  const handleToggleAccount = async (
+    acc: ManagedBankAccount,
+    currentPassword?: string,
+  ) => {
     setBusy(true);
     setError("");
     try {
-      await api(`/admin/bank-accounts/${acc.id}`, { enabled: !acc.enabled }, "PATCH");
+      await api(
+        `/admin/bank-accounts/${acc.id}`,
+        {
+          enabled: !acc.enabled,
+          ...(currentPassword ? { currentPassword } : {}),
+        },
+        "PATCH",
+      );
       toast(acc.enabled ? "Bank account disabled." : "Bank account enabled.");
+      setToggleTarget(null);
+      setTogglePassword("");
       await load();
       onRefreshOverview?.();
     } catch (err) {
-      setError((err as Error).message);
+      const msg = (err as Error).message || "";
+      if (/confirm your password/i.test(msg) && !currentPassword) {
+        setToggleTarget(acc);
+        setTogglePassword("");
+      } else {
+        setError(msg);
+      }
     } finally {
       setBusy(false);
     }
@@ -502,7 +527,7 @@ export function PaymentSettingsPage({ onRefreshOverview }: { onRefreshOverview?:
         {!isOwner && (
           <div className="notice">
             <ShieldCheck size={16} />
-            <span>Only the portal Owner (with MFA verified) can add, edit, enable, or disable receiving bank accounts.</span>
+            <span>Only the portal Owner (with recent password confirmation) can add, edit, enable, or disable receiving bank accounts.</span>
           </div>
         )}
 
@@ -664,6 +689,16 @@ export function PaymentSettingsPage({ onRefreshOverview }: { onRefreshOverview?:
                 <span>Default account for {COUNTRY_META[accCountry].name}</span>
               </label>
             </div>
+            <label>
+              Confirm Administrator Password (required if session confirmation expired)
+              <input
+                type="password"
+                autoComplete="current-password"
+                value={bankChangePassword}
+                onChange={(e) => setBankChangePassword(e.target.value)}
+                placeholder="Optional within 15 min of sign-in"
+              />
+            </label>
             <div className="actions">
               <button type="submit" className="button small" disabled={busy}>
                 <Save size={14} /> {editingAccount ? "Save Account" : "Create Bank Account"}
@@ -674,6 +709,45 @@ export function PaymentSettingsPage({ onRefreshOverview }: { onRefreshOverview?:
                 onClick={() => {
                   setShowAddForm(false);
                   setEditingAccount(null);
+                }}
+              >
+                Cancel
+              </button>
+            </div>
+          </form>
+        )}
+
+        {toggleTarget && (
+          <form
+            className="panel stack"
+            style={{ background: "var(--bg-surface-soft)" }}
+            onSubmit={(e) => {
+              e.preventDefault();
+              void handleToggleAccount(toggleTarget, togglePassword);
+            }}
+          >
+            <strong style={{ color: "var(--wine)" }}>
+              Confirm password to {toggleTarget.enabled ? "disable" : "enable"}{" "}
+              {toggleTarget.bankName} ({toggleTarget.accountNumber})
+            </strong>
+            <input
+              type="password"
+              autoComplete="current-password"
+              required
+              placeholder="Enter your administrator password"
+              value={togglePassword}
+              onChange={(e) => setTogglePassword(e.target.value)}
+            />
+            <div className="actions">
+              <button type="submit" className="button small" disabled={busy}>
+                Confirm
+              </button>
+              <button
+                type="button"
+                className="button outline small"
+                onClick={() => {
+                  setToggleTarget(null);
+                  setTogglePassword("");
                 }}
               >
                 Cancel

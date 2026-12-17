@@ -50,6 +50,8 @@ const ADMIN_AUTH_MUTATION_PATHS = new Set([
   "/admin/auth/logout",
   "/admin/auth/mfa/confirm",
   "/admin/auth/mfa/verify",
+  "/admin/auth/mfa/disable",
+  "/admin/auth/accept-invite",
   "/admin/auth/reset-password",
 ]);
 

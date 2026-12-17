@@ -5858,10 +5858,6 @@ footer.marketing-footer-minimal .footer-links {
   gap: 6px;
 }
 
-.oa-payment-head .pill {
-  justify-self: start;
-}
-
 .oa-payment-head h3 {
   margin: 0;
   font-size: clamp(1.25rem, 1rem + 1.1vw, 1.6rem);
@@ -6095,7 +6091,100 @@ footer.marketing-footer-minimal .footer-links {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+}
+
+.oa-status-top-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.oa-status-badge {
+  display: inline-flex;
+  align-items: center;
   gap: 6px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  font-size: 0.78rem;
+  font-weight: 700;
+  border: 1px solid var(--border);
+}
+
+.oa-status-badge.pending {
+  background: var(--notice-bg);
+  border-color: var(--notice-border);
+  color: var(--notice-text);
+}
+
+.oa-status-badge.verified {
+  background: rgba(25, 118, 66, 0.14);
+  border-color: rgba(25, 118, 66, 0.35);
+  color: #166534;
+}
+
+[data-theme="dark"] .oa-status-badge.verified {
+  background: rgba(52, 211, 153, 0.15);
+  border-color: rgba(52, 211, 153, 0.38);
+  color: #6ee7b7;
+}
+
+.oa-status-badge.warning {
+  background: rgba(217, 119, 6, 0.14);
+  border-color: rgba(217, 119, 6, 0.35);
+  color: #b45309;
+}
+
+[data-theme="dark"] .oa-status-badge.warning {
+  color: #fcd34d;
+}
+
+.oa-status-badge.rejected {
+  background: rgba(185, 28, 28, 0.12);
+  border-color: rgba(185, 28, 28, 0.35);
+  color: var(--error-text);
+}
+
+.oa-refresh-btn {
+  min-height: 34px;
+  padding: 5px 11px;
+  font-size: 0.78rem;
+}
+
+.oa-link-btn {
+  background: none;
+  border: 0;
+  padding: 0;
+  font: inherit;
+  font-size: 0.84rem;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.oa-payment-secondary-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.oa-lookup-form {
+  display: grid;
+  gap: 10px;
+  padding: 14px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface-soft);
+}
+
+.oa-lookup-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 10px;
 }
 
 .oa-payment-signin a {

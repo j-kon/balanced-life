@@ -23,10 +23,41 @@ export type AdminSectionId =
   | "Bulk Orders"
   | "Payments"
   | "Payment Settings"
+  | "Team Management"
   | "Notifications"
   | "Email Management"
   | "Activity & Security"
   | "Settings";
+
+export type AdminPendingPaymentItem = {
+  id: number;
+  paymentReference: string;
+  orderKind: string;
+  paymentCountry: string;
+  paymentChannel: string;
+  bankAccountId: number;
+  customerName: string;
+  customerEmail: string;
+  expectedAmountKobo: number;
+  currency: string;
+  verifiedAmountKobo?: number | null;
+  status: string;
+  transactionReference?: string;
+  confirmedBankTxRef?: string;
+  submittedAt?: string | null;
+  verifiedAt?: string | null;
+  receiptNumber?: string | null;
+  clarificationMessage?: string;
+  rejectionReason?: string;
+  createdAt: string;
+  bankAccount?: {
+    id: number;
+    bankName: string;
+    accountName: string;
+    accountNumber: string;
+    accountType?: string;
+  } | null;
+};
 
 export type AdminUserRow = {
   id: number;
@@ -108,6 +139,13 @@ export type AdminOverviewData = {
     expiredMemberships: number;
     digitalEditionsSold: number;
     pendingDigitalPurchases: number;
+    paymentsAwaitingVerification?: number;
+    paymentsVerifiedToday?: number;
+    verifiedRevenueByCurrency?: {
+      NGN: number;
+      USD: number;
+      GBP: number;
+    };
     pendingPrintedOrders?: number;
     ordersAwaitingDelivery?: number;
     deliveredOrders?: number;
@@ -164,6 +202,8 @@ export type AdminOverviewData = {
   themes: MonthlyTheme[];
   plans: Plan[];
   payments: PaymentRecord[];
+  pendingPayments?: AdminPendingPaymentItem[];
+  recentPaymentActivity?: AdminPendingPaymentItem[];
   digitalPurchases: DigitalPurchaseRecord[];
   onlineAccessRecords?: DigitalPurchaseRecord[];
   printedOrders?: PrintedOrderRecord[];
