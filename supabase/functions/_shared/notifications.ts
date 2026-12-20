@@ -1485,6 +1485,7 @@ export async function processAdminPushQueueBatch(
   options: {
     limit?: number;
     paymentId?: number;
+    tag?: string;
     maxBatches?: number;
     sendFn?: AdminPushSendFn;
   } = {},
@@ -1538,13 +1539,37 @@ export async function processAdminPushQueueBatch(
   let skipped = 0;
 
   for (let batchIndex = 0; batchIndex < maxBatches; batchIndex++) {
-    const claimed = await sql`
-      SELECT * FROM public.claim_due_admin_push_jobs(
-        ${batchLimit},
-        90,
-        ${options.paymentId ?? null}
-      )
-    `;
+    const claimNowIso = new Date().toISOString();
+    const lockUntilIso = new Date(Date.now() + 90_000).toISOString();
+    const claimed = options.tag
+      ? await sql`
+          WITH due AS (
+            SELECT j.id
+            FROM public.admin_push_jobs j
+            WHERE j.tag = ${options.tag}
+              AND (
+                (j.status = 'pending' AND j.next_attempt_at <= ${claimNowIso})
+                OR (j.status = 'processing' AND j.locked_until IS NOT NULL AND j.locked_until <= ${claimNowIso})
+              )
+            ORDER BY j.id ASC
+            LIMIT ${batchLimit}
+            FOR UPDATE SKIP LOCKED
+          )
+          UPDATE public.admin_push_jobs j
+          SET status = 'processing',
+              locked_until = ${lockUntilIso},
+              updated_at = ${claimNowIso}
+          FROM due
+          WHERE j.id = due.id
+          RETURNING j.*
+        `
+      : await sql`
+          SELECT * FROM public.claim_due_admin_push_jobs(
+            ${batchLimit},
+            90,
+            ${options.paymentId ?? null}
+          )
+        `;
     if (claimed.length === 0) break;
     totalClaimed += claimed.length;
 
@@ -1840,6 +1865,7 @@ export async function sendAdminTestPushNotification(
 
   const result = await processAdminPushQueueBatch(sql, config, {
     limit: Math.max(subs.length, 20),
+    tag,
     maxBatches: 3,
     sendFn: options.sendFn,
   });

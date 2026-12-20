@@ -2214,6 +2214,7 @@ export async function processAdminPushQueueBatchLocal(
     now?: Date;
     limit?: number;
     paymentId?: number;
+    tag?: string;
     maxBatches?: number;
   } = {},
 ): Promise<{
@@ -2260,9 +2261,13 @@ export async function processAdminPushQueueBatchLocal(
       ),
     );
     const whereClause =
-      typeof options.paymentId === "number"
-        ? and(dueCond, eq(s.adminPushJobs.paymentId, options.paymentId))
-        : dueCond;
+      typeof options.paymentId === "number" && options.tag
+        ? and(dueCond, eq(s.adminPushJobs.paymentId, options.paymentId), eq(s.adminPushJobs.tag, options.tag))
+        : typeof options.paymentId === "number"
+          ? and(dueCond, eq(s.adminPushJobs.paymentId, options.paymentId))
+          : options.tag
+            ? and(dueCond, eq(s.adminPushJobs.tag, options.tag))
+            : dueCond;
 
     const claimed = store.db.transaction(() => {
       const due = store.db
@@ -2593,6 +2598,7 @@ export async function sendAdminTestPushNotificationLocal(
 
   const result = await processAdminPushQueueBatchLocal(store, pushProvider, {
     limit: Math.max(subs.length, 20),
+    tag,
     maxBatches: 3,
   });
 
