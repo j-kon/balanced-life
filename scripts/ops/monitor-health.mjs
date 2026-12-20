@@ -30,7 +30,13 @@ const AUTOMATED_BACKUPS_ENABLED =
   process.env.ENABLE_AUTOMATED_PG_BACKUPS === "true";
 const SIMULATE_FAILURE = process.argv.includes("--simulate-failure");
 
-async function checkEndpoint(name, url, validator, extraHeaders = {}) {
+export async function checkEndpoint(
+  name,
+  url,
+  validator,
+  extraHeaders = {},
+  options = { redirect: "manual" },
+) {
   const started = Date.now();
   const requestId = `mon-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   try {
@@ -39,20 +45,27 @@ async function checkEndpoint(name, url, validator, extraHeaders = {}) {
     const res = await fetch(url, {
       method: "GET",
       headers: { "X-Request-Id": requestId, ...extraHeaders },
+      redirect: options.redirect || "manual",
       signal: controller.signal,
     });
     clearTimeout(timer);
-    const text = await res.text();
+    const location = res.headers.get("location") || "";
+    const text = res.status >= 300 && res.status < 400 ? "" : await res.text();
     const latencyMs = Date.now() - started;
-    const valid = validator(res.status, text);
+    const valid = validator(res.status, text, { location, headers: res.headers });
     return {
       name,
       url,
       status: res.status,
+      location,
       latencyMs,
       requestId: res.headers.get("x-request-id") || requestId,
       ok: valid,
-      detail: valid ? "healthy" : `unexpected_response_http_${res.status}`,
+      detail: valid
+        ? "healthy"
+        : location
+          ? `unexpected_redirect_http_${res.status}_to_${location}`
+          : `unexpected_response_http_${res.status}`,
       rawBody: text,
     };
   } catch (err) {
@@ -197,12 +210,17 @@ async function main() {
       checkEndpoint(
         "reader_pwa",
         READER_URL,
-        (status, text) => status === 200 && text.includes("<!doctype html"),
+        (status, text, meta) =>
+          status === 200 &&
+          !meta?.location &&
+          /<!doctype html/i.test(text) &&
+          /the balanced life devotional/i.test(text),
       ),
       checkEndpoint(
         "admin_portal",
         ADMIN_URL,
-        (status, text) => status === 200 && text.includes("<!doctype html"),
+        (status, text, meta) =>
+          status === 200 && !meta?.location && /<!doctype html/i.test(text),
       ),
       checkEndpoint("api_liveness", `${API_BASE}/health`, (status, text) => {
         if (status !== 200) return false;

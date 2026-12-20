@@ -9,7 +9,10 @@ import {
   redactSensitiveText,
   sanitizeRequestId,
 } from "../supabase/functions/_shared/telemetry.ts";
-import { evaluateOpsPayload } from "../scripts/ops/monitor-health.mjs";
+import {
+  checkEndpoint,
+  evaluateOpsPayload,
+} from "../scripts/ops/monitor-health.mjs";
 
 const ROOT = resolve(import.meta.dirname, "..");
 
@@ -123,6 +126,30 @@ test("Monitor ops evaluator treats missing backup records as unhealthy once auto
   assert.equal(degraded.find((c) => c.name === "notification_scheduler")?.ok, false);
   assert.equal(degraded.find((c) => c.name === "push_delivery_health")?.ok, false);
   assert.equal(degraded.find((c) => c.name === "backup_freshness")?.ok, false);
+});
+
+test("Monitor endpoint check fails immediately on unexpected redirects (e.g. to www.cossyteens.com)", async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async () =>
+    new Response("", {
+      status: 301,
+      headers: { location: "https://www.cossyteens.com/" },
+    })) as typeof fetch;
+  try {
+    const res = await checkEndpoint(
+      "reader_pwa",
+      "https://devotional.cossyteens.com",
+      (status: number, text: string, meta?: { location?: string }) =>
+        status === 200 &&
+        !meta?.location &&
+        /the balanced life devotional/i.test(text),
+    );
+    assert.equal(res.ok, false);
+    assert.equal(res.status, 301);
+    assert.match(res.detail, /unexpected_redirect_http_301_to_https:\/\/www\.cossyteens\.com\//);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });
 
 test("AES-256-GCM backup crypto round-trips cleanly and rejects tampered ciphertext or wrong passphrase", () => {
