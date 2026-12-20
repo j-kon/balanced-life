@@ -97,14 +97,10 @@ export function registerBankTransferRoutes(router: EdgeRouter, sql: SqlClient) {
         logStructuredError({
           service: "balanced-life-api",
           requestId: ctx.requestId,
-          route: "/api/v1/online-access/payment-requests",
+          route: "/api/v1/online-access/payment-requests#admin-push-fast-path",
           method: "POST",
           statusCode: 200,
           error: err,
-          extra: {
-            stage: "admin_push_fast_path_dispatch",
-            paymentId: created.paymentId,
-          },
         });
       });
       const edgeRuntime = (
