@@ -177,25 +177,65 @@ if [[ "$BACKUP_UPLOAD_ENABLED" == "true" ]]; then
       RECORD_BACKUP_TIMESTAMP="true"
     fi
 
-    # Enforce remote retention policy: delete backup-* releases & tags older than RETENTION_DAYS.
+    # Enforce remote retention policy: delete backup-* releases & tags strictly older than RETENTION_DAYS.
+    # Fetches paginated releases inside Node (avoids Linux MAX_ARG_STRLEN / exit 126), parses UTC timestamp
+    # from tag_name + published_at (never commit-derived created_at), and always preserves at least
+    # MIN_RETAIN_BACKUPS newest backup releases plus the current release.
     if [[ "$RETENTION_DAYS" =~ ^[0-9]+$ ]] && [[ "$RETENTION_DAYS" -gt 0 ]]; then
-      CUTOFF_MS="$(node -e "console.log(Date.now() - ${RETENTION_DAYS} * 86400000)")"
-      RELEASES_JSON="$(curl -fsSL \
-        -H "Authorization: Bearer ${BACKUP_GITHUB_TOKEN}" \
-        -H "Accept: application/vnd.github+json" \
-        -H "X-GitHub-Api-Version: 2022-11-28" \
-        "https://api.github.com/repos/${BACKUP_GITHUB_REPO}/releases?per_page=100" || echo "[]")"
-      EXPIRED_RELEASES="$(node -e '
-        const list = JSON.parse(process.argv[1] || "[]");
-        const cutoff = Number(process.argv[2]);
-        for (const r of list) {
-          if (typeof r.tag_name !== "string" || !r.tag_name.startsWith("backup-")) continue;
-          const created = Date.parse(r.created_at || "");
-          if (Number.isFinite(created) && created < cutoff) {
-            console.log(`${r.id} ${r.tag_name}`);
-          }
-        }
-      ' "$RELEASES_JSON" "$CUTOFF_MS")"
+      EXPIRED_RELEASES="$(BACKUP_GITHUB_REPO="$BACKUP_GITHUB_REPO" \
+        BACKUP_GITHUB_TOKEN="$BACKUP_GITHUB_TOKEN" \
+        RETENTION_DAYS="$RETENTION_DAYS" \
+        MIN_RETAIN_BACKUPS="${MIN_RETAIN_BACKUPS:-7}" \
+        CURRENT_RELEASE_TAG="${RELEASE_TAG:-}" \
+        node -e '
+          (async () => {
+            const repo = process.env.BACKUP_GITHUB_REPO;
+            const token = process.env.BACKUP_GITHUB_TOKEN;
+            const retentionDays = Number(process.env.RETENTION_DAYS || 30);
+            const minRetain = Math.max(1, Number(process.env.MIN_RETAIN_BACKUPS || 7));
+            const currentTag = (process.env.CURRENT_RELEASE_TAG || "").trim();
+            const cutoffMs = Date.now() - retentionDays * 86400000;
+            const parseTagUtcMs = (tag) => {
+              const m = /^backup-(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/.exec(tag || "");
+              if (!m) return NaN;
+              return Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]);
+            };
+            const backups = [];
+            for (let page = 1; page <= 20; page++) {
+              const res = await fetch(`https://api.github.com/repos/${repo}/releases?per_page=100&page=${page}`, {
+                headers: {
+                  Authorization: `Bearer ${token}`,
+                  Accept: "application/vnd.github+json",
+                  "X-GitHub-Api-Version": "2022-11-28",
+                },
+              });
+              if (!res.ok) throw new Error(`GitHub releases list failed: HTTP ${res.status}`);
+              const list = await res.json();
+              if (!Array.isArray(list) || list.length === 0) break;
+              for (const r of list) {
+                if (typeof r.tag_name !== "string" || !r.tag_name.startsWith("backup-")) continue;
+                const tagMs = parseTagUtcMs(r.tag_name);
+                const pubMs = Date.parse(r.published_at || "");
+                const candidates = [tagMs, pubMs].filter(Number.isFinite);
+                if (candidates.length === 0) continue;
+                backups.push({ id: r.id, tag: r.tag_name, ts: Math.max(...candidates) });
+              }
+              if (list.length < 100) break;
+            }
+            backups.sort((a, b) => b.ts - a.ts);
+            const protectedTags = new Set(backups.slice(0, minRetain).map((b) => b.tag));
+            if (currentTag) protectedTags.add(currentTag);
+            for (const b of backups) {
+              if (protectedTags.has(b.tag)) continue;
+              if (b.ts < cutoffMs) {
+                console.log(`${b.id} ${b.tag}`);
+              }
+            }
+          })().catch((err) => {
+            console.error(err instanceof Error ? err.message : String(err));
+            process.exit(1);
+          });
+        ')"
       while IFS=' ' read -r rel_id rel_tag; do
         [[ -n "$rel_id" && -n "$rel_tag" ]] || continue
         curl -fsSL -X DELETE \

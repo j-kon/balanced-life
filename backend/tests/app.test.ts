@@ -9,7 +9,7 @@ import {
 import { openDatabase } from "../src/db.js";
 import { hashPassword, tokenHash, type AdminActor } from "../src/auth.js";
 import { generateTotpCode } from "../src/services/mfa.js";
-import { adminPushJobs, adminPushSubscriptions, adminSessions, adminUsers, devotionals, emailCampaigns, emailQueue, notificationPreferences, passwordResetCodes, passwordResetRateEvents, users } from "../src/schema.js";
+import { adminNotifications, adminPushJobs, adminPushSubscriptions, adminSessions, adminUsers, bankAccounts, bankTransferPayments, devotionals, emailCampaigns, emailQueue, notificationPreferences, passwordResetCodes, passwordResetRateEvents, users } from "../src/schema.js";
 import { and, desc, eq } from "drizzle-orm";
 import Database from "better-sqlite3";
 import { readFileSync, readdirSync } from "node:fs";
@@ -6277,6 +6277,127 @@ test("Hardened real-time admin payment push notifications: durable queue, NG/US/
     assert.equal(lastDelivery.payload.silent, true);
     assert.deepEqual(lastDelivery.payload.vibrate, []);
     assert.equal(lastDelivery.payload.actionUrl, "/activity");
+
+    // 5b. Verify sound OFF + vibration ON never pairs silent: true with non-empty vibrate
+    const silentVibrateRes = await send(
+      "PATCH",
+      "/admin/me/push-preferences",
+      { endpoint: targetOwnerEp, soundEnabled: false, vibrationEnabled: true },
+      adminCookie,
+    );
+    assert.equal(silentVibrateRes.statusCode, 200);
+    const silentVibTest = await send(
+      "POST",
+      "/admin/me/push-test",
+      { endpoint: targetOwnerEp },
+      adminCookie,
+    );
+    assert.equal(silentVibTest.statusCode, 200);
+    const silentVibDelivery = pushProvider.deliveries[pushProvider.deliveries.length - 1];
+    assert.equal(silentVibDelivery.payload.silent, true);
+    assert.deepEqual(
+      silentVibDelivery.payload.vibrate,
+      [],
+      "Silent push payload must never specify a vibration pattern",
+    );
+
+    // 6. Verify transactional adminPushEnqueuedAt marker on created payments + safe missed-event recovery without duplicates
+    const createdPaymentRow = localStore.db
+      .select({ adminPushEnqueuedAt: bankTransferPayments.adminPushEnqueuedAt })
+      .from(bankTransferPayments)
+      .where(eq(bankTransferPayments.id, ngBody.paymentId))
+      .get();
+    assert.ok(
+      createdPaymentRow?.adminPushEnqueuedAt,
+      "Payment creation must transactionally stamp adminPushEnqueuedAt",
+    );
+
+    // Simulate a missed notification event (recent guest payment with adminPushEnqueuedAt = null)
+    const ngAcct = localStore.db
+      .select({ id: bankAccounts.id })
+      .from(bankAccounts)
+      .where(eq(bankAccounts.country, "NG"))
+      .get();
+    assert.ok(ngAcct);
+    const missedRef = `BLT-DIG-20261220-MISS${String(Date.now()).slice(-4)}`;
+    const [missedPayment] = localStore.db
+      .insert(bankTransferPayments)
+      .values({
+        paymentReference: missedRef,
+        orderKind: "digital_edition",
+        paymentCountry: "NG",
+        paymentChannel: "online_access_guest",
+        bankAccountId: ngAcct.id,
+        customerName: "Missed Recovery Customer",
+        customerEmail: "missed-recovery@example.org",
+        expectedAmountKobo: 350000,
+        currency: "NGN",
+        submittedAmountKobo: 350000,
+        status: "submitted",
+        submittedAt: nowIso,
+        submissionCount: 1,
+        adminPushEnqueuedAt: null,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      })
+      .returning()
+      .all();
+
+    // Pre-insert 1 partial job to verify recovery deduplicates cleanly without creating duplicate alerts
+    const firstActiveSub = localStore.db
+      .select({ id: adminPushSubscriptions.id, adminId: adminPushSubscriptions.adminId })
+      .from(adminPushSubscriptions)
+      .where(eq(adminPushSubscriptions.endpoint, targetOwnerEp))
+      .get();
+    assert.ok(firstActiveSub);
+    localStore.db
+      .insert(adminPushJobs)
+      .values({
+        dedupeKey: `payment_request:${missedPayment.id}:sub:${firstActiveSub.id}`,
+        eventType: "payment_request",
+        paymentId: missedPayment.id,
+        paymentReference: missedRef,
+        adminId: firstActiveSub.adminId,
+        subscriptionId: firstActiveSub.id,
+        title: "New Payment Awaiting Verification",
+        body: "A Nigeria (NGN) Online Access bank transfer request is awaiting verification.",
+        actionUrl: `/payments?ref=${encodeURIComponent(missedRef)}`,
+        tag: `admin-payment-${missedPayment.id}`,
+        soundEnabled: true,
+        vibrationEnabled: true,
+        status: "pending",
+        attempts: 0,
+        maxAttempts: 5,
+        nextAttemptAt: nowIso,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      })
+      .run();
+
+    const recoveryCycle1 = await runNotificationWorkerCycle(localStore, pushProvider, new Date());
+    assert.equal(recoveryCycle1.adminPushRecovery.recoveredPayments, 1);
+    assert.equal(recoveryCycle1.adminPushRecovery.skippedDuplicates, 1);
+    assert.equal(recoveryCycle1.adminPushRecovery.enqueuedJobs, 26); // 27 remaining active eligible subs - 1 pre-existing = 26
+    assert.equal(recoveryCycle1.adminPush.sent, 27);
+
+    // Verify missed payment now has adminPushEnqueuedAt stamped AND an admin_notifications row
+    const recoveredPaymentRow = localStore.db
+      .select({ adminPushEnqueuedAt: bankTransferPayments.adminPushEnqueuedAt })
+      .from(bankTransferPayments)
+      .where(eq(bankTransferPayments.id, missedPayment.id))
+      .get();
+    assert.ok(recoveredPaymentRow?.adminPushEnqueuedAt);
+    const recoveredNotif = localStore.db
+      .select({ id: adminNotifications.id })
+      .from(adminNotifications)
+      .where(eq(adminNotifications.entityId, String(missedPayment.id)))
+      .get();
+    assert.ok(recoveredNotif, "Missed recovery must also backfill missing admin_notifications entry");
+
+    // Re-running worker cycle must be a no-op with zero duplicate alerts
+    const recoveryCycle2 = await runNotificationWorkerCycle(localStore, pushProvider, new Date());
+    assert.equal(recoveryCycle2.adminPushRecovery.recoveredPayments, 0);
+    assert.equal(recoveryCycle2.adminPush.sent, 0);
 
     // Cleanup subscriptions created by this test so other suites stay clean
     localStore.db.delete(adminPushJobs).run();

@@ -4,7 +4,7 @@
  * - NEVER caches /api/*, authenticated HTML pages, payment records, customer data, or admin profiles.
  * - NEVER queues offline payment approvals or mutations for background replay.
  */
-const CACHE_NAME = "balanced-admin-public-v2";
+const CACHE_NAME = "balanced-admin-public-v3";
 const OFFLINE_URL = "/offline";
 const PUBLIC_STATIC_ASSETS = [
   "/icon.svg",
@@ -166,12 +166,13 @@ self.addEventListener("push", (event) => {
     if (event.data) {
       const parsed = event.data.json();
       const soundEnabled = parsed.soundEnabled !== false && parsed.silent !== true;
-      const vibrationEnabled = parsed.vibrationEnabled !== false;
-      const vibratePattern = Array.isArray(parsed.vibrate)
-        ? parsed.vibrate.filter((n) => typeof n === "number" && n >= 0 && n <= 1000).slice(0, 6)
-        : vibrationEnabled
-          ? [180, 90, 180]
-          : [];
+      const vibrationEnabled = soundEnabled && parsed.vibrationEnabled !== false;
+      const vibratePattern =
+        !soundEnabled || !vibrationEnabled
+          ? []
+          : Array.isArray(parsed.vibrate)
+            ? parsed.vibrate.filter((n) => typeof n === "number" && n >= 0 && n <= 1000).slice(0, 6)
+            : [180, 90, 180];
       payload = {
         title: typeof parsed.title === "string" && parsed.title.trim() ? parsed.title.slice(0, 120) : payload.title,
         body: typeof parsed.body === "string" && parsed.body.trim() ? parsed.body.slice(0, 200) : payload.body,
@@ -200,7 +201,9 @@ self.addEventListener("push", (event) => {
       eventType: payload.eventType,
     },
   };
-  if (payload.vibrationEnabled && payload.vibrate.length > 0) {
+  // W3C Notification spec forbids specifying `vibrate` when `silent` is true
+  // (browsers throw TypeError and drop the notification).
+  if (!payload.silent && payload.vibrationEnabled && payload.vibrate.length > 0) {
     notificationOptions.vibrate = payload.vibrate;
   }
 

@@ -28,7 +28,6 @@ import {
   verifyEmailUnsubscribeToken,
 } from "../services/emailQueue.js";
 import {
-  enqueueAdminPaymentRequestPushJobsLocal,
   getNotificationPreferences,
   processAdminPushQueueBatchLocal,
 } from "../services/notifications.js";
@@ -151,21 +150,21 @@ export function registerPublicRoutes(
       ip: req.ip,
     });
     if (!created.reused) {
+      // Durable admin_push_jobs were already committed transactionally inside
+      // createGuestPaymentRequestLocal(). Run fast-path immediate delivery here;
+      // any delivery error is logged explicitly while queued jobs remain safely
+      // persisted for automatic worker retry.
       try {
-        enqueueAdminPaymentRequestPushJobsLocal(store, {
-          paymentId: created.paymentId,
-          paymentReference: created.paymentReference,
-          country: created.country,
-          currency: created.currency,
-          requiresManualReconciliation: created.requiresManualReconciliation,
-        });
         await processAdminPushQueueBatchLocal(store, pushProvider, {
           paymentId: created.paymentId,
           limit: 100,
           maxBatches: 10,
         });
-      } catch {
-        // Never block guest payment submission on push delivery errors
+      } catch (err) {
+        req.log.error(
+          { err, paymentId: created.paymentId },
+          "Fast-path admin push dispatch failed; durable jobs remain queued for worker retry",
+        );
       }
     }
     return created;

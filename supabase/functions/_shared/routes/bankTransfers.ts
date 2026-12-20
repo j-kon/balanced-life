@@ -39,10 +39,8 @@ import {
   type PaymentCountry,
   type PaymentCurrency,
 } from "../bankTransfers.ts";
-import {
-  enqueueAdminPaymentRequestPushJobs,
-  processAdminPushQueueBatch,
-} from "../notifications.ts";
+import { processAdminPushQueueBatch } from "../notifications.ts";
+import { logStructuredError } from "../telemetry.ts";
 
 function validateRailForCountry(country: PaymentCountry, rail: BankAccountRail) {
   if (country === "NG" && rail !== "ng_local") {
@@ -87,38 +85,41 @@ export function registerBankTransferRoutes(router: EdgeRouter, sql: SqlClient) {
     });
 
     if (!created.reused) {
-      // Durable enqueue before response returns so transient push failures or runtime shutdown
-      // never lose an admin payment notification; fast-path dispatch delivers immediately while
-      // the scheduled worker automatically retries any failed/remaining jobs.
-      try {
-        await enqueueAdminPaymentRequestPushJobs(sql, {
-          paymentId: created.paymentId,
-          paymentReference: created.paymentReference,
-          country: created.country,
-          currency: created.currency,
-          requiresManualReconciliation: created.requiresManualReconciliation,
+      // Durable admin_push_jobs were already committed transactionally inside
+      // createGuestOnlineAccessPaymentRequest(). Run fast-path immediate delivery here;
+      // any delivery error is explicitly logged (never silently swallowed) while queued
+      // jobs remain safely persisted for automatic retry by balanced-life-worker.
+      const deliveryPromise = processAdminPushQueueBatch(sql, ctx.config, {
+        paymentId: created.paymentId,
+        limit: 100,
+        maxBatches: 10,
+      }).catch((err) => {
+        logStructuredError({
+          service: "balanced-life-api",
+          requestId: ctx.requestId,
+          route: "/api/v1/online-access/payment-requests",
+          method: "POST",
+          statusCode: 200,
+          error: err,
+          extra: {
+            stage: "admin_push_fast_path_dispatch",
+            paymentId: created.paymentId,
+          },
         });
-        const deliveryPromise = processAdminPushQueueBatch(sql, ctx.config, {
-          paymentId: created.paymentId,
-          limit: 100,
-          maxBatches: 10,
-        }).catch(() => {});
-        const edgeRuntime = (
-          globalThis as unknown as {
-            EdgeRuntime?: { waitUntil?: (p: Promise<unknown>) => void };
-          }
-        ).EdgeRuntime;
-        if (edgeRuntime?.waitUntil) {
-          edgeRuntime.waitUntil(deliveryPromise);
+      });
+      const edgeRuntime = (
+        globalThis as unknown as {
+          EdgeRuntime?: { waitUntil?: (p: Promise<unknown>) => void };
         }
-        // Bounded fast-path wait so push notifications leave immediately without blocking checkout
-        await Promise.race([
-          deliveryPromise,
-          new Promise<void>((resolve) => setTimeout(resolve, 3000)),
-        ]);
-      } catch {
-        // Never fail customer payment request submission if push queueing/dispatch encounters an error
+      ).EdgeRuntime;
+      if (edgeRuntime?.waitUntil) {
+        edgeRuntime.waitUntil(deliveryPromise);
       }
+      // Bounded fast-path wait so push notifications leave immediately without blocking checkout
+      await Promise.race([
+        deliveryPromise,
+        new Promise<void>((resolve) => setTimeout(resolve, 3000)),
+      ]);
     }
 
     return created;

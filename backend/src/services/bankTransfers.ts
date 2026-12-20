@@ -10,6 +10,7 @@ import { enqueueEmail } from "./emailQueue.js";
 import { getEnvConfig, isBankTransferAllowedForUser } from "../config.js";
 import type { EmailService } from "./email.js";
 import { renderEmailTemplate } from "./emailTemplates.js";
+import { enqueueAdminPaymentRequestPushJobsLocal } from "./notifications.js";
 
 export type PaymentCountry = "NG" | "US" | "GB";
 export type PaymentCurrency = "NGN" | "USD" | "GBP";
@@ -896,6 +897,22 @@ export function createGuestPaymentRequestLocal(
         entityId: String(created.id),
         createdAt: nowIso,
       })
+      .run();
+
+    // Transactionally enqueue durable admin push jobs inside the exact same SQLite transaction
+    // as payment creation so payment + notification + push jobs are atomically consistent.
+    enqueueAdminPaymentRequestPushJobsLocal(store, {
+      paymentId: created.id,
+      paymentReference,
+      country,
+      currency,
+      requiresManualReconciliation: isManualReconciliation,
+    });
+
+    store.db
+      .update(schema.bankTransferPayments)
+      .set({ adminPushEnqueuedAt: nowIso })
+      .where(eq(schema.bankTransferPayments.id, created.id))
       .run();
 
     return { reused: false, payment: created, bankAccount: resolvedAccount, statusToken };

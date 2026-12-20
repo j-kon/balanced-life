@@ -335,12 +335,13 @@ test.describe("Admin Mobile-First Redesign, Pending Queue, Team Management & PWA
     const swText = await swRes.text();
     // Verify service worker explicitly bypasses /api/* and never caches authenticated responses or queues offline mutations
     expect(swText).toContain('url.pathname.startsWith("/api/")');
-    expect(swText).toContain("balanced-admin-public-v2");
+    expect(swText).toContain("balanced-admin-public-v3");
     expect(swText).toContain("PUBLIC_STATIC_ASSETS");
     expect(swText).toContain("ADMIN_PUSH_RECEIVED");
     expect(swText).toContain("ADMIN_NOTIFICATION_NAVIGATE");
     expect(swText).toContain("renotify: true");
     expect(swText).toContain("admin-payment-");
+    expect(swText).toContain("!payload.silent");
     expect(swText).not.toContain("BackgroundSync");
     expect(swText).toContain("c.put");
   });
@@ -680,6 +681,10 @@ test.describe("Admin Mobile-First Redesign, Pending Queue, Team Management & PWA
       registration: {
         active: true,
         showNotification: async (title: string, options: Record<string, unknown>) => {
+          // Enforce real W3C Notification spec invariant: silent + vibrate throws TypeError in browsers
+          if (options.silent === true && options.vibrate !== undefined) {
+            throw new TypeError("Silent notifications must not specify vibration patterns");
+          }
           shownNotifications.push({ title, options });
         },
       },
@@ -734,8 +739,10 @@ test.describe("Admin Mobile-First Redesign, Pending Queue, Team Management & PWA
       return closed;
     };
 
-    // 1. Closed-app / background push (0 open clients) for two consecutive payments -> unique tags, no overwrite
+    // 1. Closed-app / background push (0 open clients) across ALL FOUR (soundEnabled, vibrationEnabled) combinations
+    //    Verifies unique tags + W3C Notification spec compliance (silent notifications NEVER include vibrate).
     openClients = [];
+    // Combo 1: sound ON, vibration ON -> silent: false, vibrate: [180, 90, 180]
     await dispatchPush({
       title: "New Payment Awaiting Verification",
       body: "A Nigeria (NGN) Online Access bank transfer request is awaiting verification.",
@@ -746,23 +753,55 @@ test.describe("Admin Mobile-First Redesign, Pending Queue, Team Management & PWA
       vibrate: [180, 90, 180],
       silent: false,
     });
+    // Combo 2: sound ON, vibration OFF -> silent: false, vibrate: undefined
     await dispatchPush({
       title: "New Payment Awaiting Verification",
       body: "A United States (USD) Online Access bank transfer request is awaiting verification.",
       actionUrl: "/payments?ref=BLT-DIG-20261220-BB22",
       tag: "admin-payment-902",
+      soundEnabled: true,
+      vibrationEnabled: false,
+      vibrate: [],
+      silent: false,
+    });
+    // Combo 3: sound OFF, vibration ON (even with raw vibrate array in payload!) -> silent: true, vibrate MUST be omitted (no TypeError!)
+    await dispatchPush({
+      title: "New Payment Awaiting Verification",
+      body: "A United Kingdom (GBP) Online Access bank transfer request is awaiting verification.",
+      actionUrl: "/payments?ref=BLT-DIG-20261220-CC33",
+      tag: "admin-payment-903",
+      soundEnabled: false,
+      vibrationEnabled: true,
+      vibrate: [180, 90, 180],
+      silent: true,
+    });
+    // Combo 4: sound OFF, vibration OFF -> silent: true, vibrate: undefined
+    await dispatchPush({
+      title: "New Payment Awaiting Verification",
+      body: "A Nigeria (NGN) Online Access bank transfer request is awaiting verification.",
+      actionUrl: "/payments?ref=BLT-DIG-20261220-DD44",
+      tag: "admin-payment-904",
       soundEnabled: false,
       vibrationEnabled: false,
       vibrate: [],
       silent: true,
     });
-    expect(shownNotifications.length).toBe(2);
+    expect(shownNotifications.length).toBe(4);
     expect(shownNotifications[0].options.tag).toBe("admin-payment-901");
-    expect(shownNotifications[1].options.tag).toBe("admin-payment-902");
-    expect(shownNotifications[0].options.vibrate).toEqual([180, 90, 180]);
     expect(shownNotifications[0].options.silent).toBe(false);
+    expect(shownNotifications[0].options.vibrate).toEqual([180, 90, 180]);
+
+    expect(shownNotifications[1].options.tag).toBe("admin-payment-902");
+    expect(shownNotifications[1].options.silent).toBe(false);
     expect(shownNotifications[1].options.vibrate).toBeUndefined();
-    expect(shownNotifications[1].options.silent).toBe(true);
+
+    expect(shownNotifications[2].options.tag).toBe("admin-payment-903");
+    expect(shownNotifications[2].options.silent).toBe(true);
+    expect(shownNotifications[2].options.vibrate).toBeUndefined();
+
+    expect(shownNotifications[3].options.tag).toBe("admin-payment-904");
+    expect(shownNotifications[3].options.silent).toBe(true);
+    expect(shownNotifications[3].options.vibrate).toBeUndefined();
 
     // Tapping notification while app is closed -> opens /payments?ref=...
     const closed1 = await dispatchClick("/payments?ref=BLT-DIG-20261220-AA11");

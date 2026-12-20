@@ -19,6 +19,7 @@ import {
   sendViaProvider,
 } from "./email.ts";
 import { getAppSettings, type AppSettings } from "./settings.ts";
+import { enqueueAdminPaymentRequestPushJobs } from "./notifications.ts";
 import { logStructuredError } from "./telemetry.ts";
 
 export type PaymentCountry = "NG" | "US" | "GB";
@@ -3811,6 +3812,22 @@ export async function createGuestOnlineAccessPaymentRequest(
         ${notifBody},
         ${`/payments?ref=${encodeURIComponent(paymentReference)}`}, 'bank_transfer_payment', ${String(created.id)}, ${nowIso}
       )
+    `;
+
+    // Transactionally enqueue durable admin push jobs inside the same transaction as payment creation.
+    // Either payment + audit + admin_notifications + admin_push_jobs all commit together, or none do.
+    await enqueueAdminPaymentRequestPushJobs(tx as unknown as SqlClient, {
+      paymentId: Number(created.id),
+      paymentReference,
+      country,
+      currency,
+      requiresManualReconciliation: isManualReconciliation,
+    });
+
+    await tx`
+      UPDATE public.bank_transfer_payments
+      SET admin_push_enqueued_at = ${nowIso}
+      WHERE id = ${Number(created.id)}
     `;
 
     return {

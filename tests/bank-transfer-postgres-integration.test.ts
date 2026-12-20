@@ -22,6 +22,7 @@ import { getReaderAccessSummary } from "../supabase/functions/_shared/access.ts"
 import {
   enqueueAdminPaymentRequestPushJobs,
   processAdminPushQueueBatch,
+  recoverMissedAdminPaymentPushJobs,
   sendAdminTestPushNotification,
   type AdminPushSendFn,
 } from "../supabase/functions/_shared/notifications.ts";
@@ -2641,7 +2642,11 @@ if (!PG_URL) {
     const ngPaymentRef = String(ngReq.json.paymentReference);
     assert.equal(ngReq.json.status, "awaiting_verification");
 
-    // Verify durable jobs were enqueued for ALL 30 eligible devices (excluding editor & suspended)
+    // Verify durable jobs AND admin_push_enqueued_at were committed transactionally with payment creation
+    const [ngPaymentMarker] = await sql`
+      SELECT admin_push_enqueued_at FROM public.bank_transfer_payments WHERE id = ${ngPaymentId}
+    `;
+    assert.ok(ngPaymentMarker?.admin_push_enqueued_at, "Payment creation must transactionally set admin_push_enqueued_at");
     const ngJobs = await sql`
       SELECT * FROM public.admin_push_jobs WHERE payment_id = ${ngPaymentId}
     `;
@@ -2775,6 +2780,96 @@ if (!PG_URL) {
     assert.equal(lastTest.payload.silent, true);
     assert.deepEqual(lastTest.payload.vibrate, []);
     assert.equal(lastTest.payload.actionUrl, "/activity");
+
+    // 6b. Verify sound OFF + vibration ON never emits vibrate with silent: true
+    await invoke("PATCH", "/api/v1/admin/me/push-preferences", {
+      admin: ownerAdmin,
+      body: { endpoint: ownerEp1, soundEnabled: false, vibrationEnabled: true },
+    });
+    const silentVibTest = await sendAdminTestPushNotification(sql, testConfig, ownerAdmin, {
+      endpoint: ownerEp1,
+      sendFn: mockSender,
+    });
+    assert.equal(silentVibTest.ok, true);
+    const silentVibPayload = deliveredPayloads[deliveredPayloads.length - 1];
+    assert.equal(silentVibPayload.payload.silent, true);
+    assert.deepEqual(
+      silentVibPayload.payload.vibrate,
+      [],
+      "Silent push payload must never specify a vibration pattern",
+    );
+
+    // 7. Safe missed-event recovery without duplicates (including partial pre-existing job + old historical ignore)
+    const missedRef = "BLT-DIG-20261220-PGMISS1";
+    const [missedRow] = await sql`
+      INSERT INTO public.bank_transfer_payments (
+        payment_reference, order_kind, payment_country, payment_channel,
+        bank_account_id, customer_name, customer_email,
+        expected_amount_kobo, currency, submitted_amount_kobo, status,
+        submitted_at, submission_count, admin_push_enqueued_at, created_at, updated_at
+      ) VALUES (
+        ${missedRef}, 'digital_edition', 'NG', 'online_access_guest',
+        ${ngnAccountId}, 'PG Missed Buyer', 'pg-missed-recovery@example.com',
+        350000, 'NGN', 350000, 'submitted',
+        ${nowIso}, 1, NULL, ${nowIso}, ${nowIso}
+      ) RETURNING id
+    `;
+    const missedId = Number(missedRow.id);
+    // Insert an old (>48h) unprocessed payment that MUST be ignored by 24h recovery window
+    const oldIso = new Date(Date.now() - 48 * 60 * 60 * 1000).toISOString();
+    const [oldRow] = await sql`
+      INSERT INTO public.bank_transfer_payments (
+        payment_reference, order_kind, payment_country, payment_channel,
+        bank_account_id, customer_name, customer_email,
+        expected_amount_kobo, currency, submitted_amount_kobo, status,
+        submitted_at, submission_count, admin_push_enqueued_at, created_at, updated_at
+      ) VALUES (
+        'BLT-DIG-20261218-PGOLD01', 'digital_edition', 'NG', 'online_access_guest',
+        ${ngnAccountId}, 'PG Old Buyer', 'pg-old-ignored@example.com',
+        350000, 'NGN', 350000, 'submitted',
+        ${oldIso}, 1, NULL, ${oldIso}, ${oldIso}
+      ) RETURNING id
+    `;
+    // Pre-insert 1 partial job for missedId to verify recovery deduplicates cleanly
+    const [ownerSub1] = await sql`
+      SELECT id FROM public.admin_push_subscriptions WHERE endpoint = ${ownerEp1} LIMIT 1
+    `;
+    await sql`
+      INSERT INTO public.admin_push_jobs (
+        dedupe_key, event_type, payment_id, payment_reference,
+        admin_id, subscription_id, title, body, action_url, tag,
+        sound_enabled, vibration_enabled, status, attempts, max_attempts,
+        next_attempt_at, created_at, updated_at
+      ) VALUES (
+        ${`payment_request:${missedId}:sub:${Number(ownerSub1.id)}`}, 'payment_request', ${missedId}, ${missedRef},
+        ${ownerAdmin.id}, ${Number(ownerSub1.id)}, 'New Payment Awaiting Verification',
+        'A Nigeria (NGN) Online Access bank transfer request is awaiting verification.',
+        ${`/payments?ref=${encodeURIComponent(missedRef)}`}, ${`admin-payment-${missedId}`},
+        true, true, 'pending', 0, 5, ${nowIso}, ${nowIso}, ${nowIso}
+      )
+    `;
+
+    const rec1 = await recoverMissedAdminPaymentPushJobs(sql);
+    assert.equal(rec1.recoveredPayments, 1, "Only recent (<24h) missed payment must be recovered");
+    assert.equal(rec1.skippedDuplicates, 1, "Pre-existing job must be deduplicated cleanly");
+    assert.equal(rec1.enqueuedJobs, 28, "29 remaining active eligible subs - 1 pre-existing = 28");
+
+    const [oldJobs] = await sql`
+      SELECT count(*)::int AS n FROM public.admin_push_jobs WHERE payment_id = ${Number(oldRow.id)}
+    `;
+    assert.equal(Number(oldJobs.n), 0, "Old >24h historical payments must not be spammed by recovery");
+
+    const [recoveredNotif] = await sql`
+      SELECT id FROM public.admin_notifications
+      WHERE entity_type = 'bank_transfer_payment' AND entity_id = ${String(missedId)}
+      LIMIT 1
+    `;
+    assert.ok(recoveredNotif, "Missed recovery must ensure admin_notifications row exists");
+
+    // Re-running recovery must be a safe no-op
+    const rec2 = await recoverMissedAdminPaymentPushJobs(sql);
+    assert.equal(rec2.recoveredPayments, 0);
+    assert.equal(rec2.enqueuedJobs, 0);
 
     // Clean up test push rows
     await sql`DELETE FROM public.admin_push_jobs`;

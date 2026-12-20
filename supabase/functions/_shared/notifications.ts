@@ -1337,6 +1337,7 @@ export async function runFullNotificationWorkerCycle(
   const campaigns = await processNotificationCampaignQueue(sql, { batchSize: 100, now });
   const reminders = await evaluateAllScheduledReminders(sql, now);
   const delivery = await dispatchPendingPushNotifications(sql, config, limit);
+  const adminPushRecovery = await recoverMissedAdminPaymentPushJobs(sql, { now });
   const adminPush = await processAdminPushQueueBatch(sql, config, {
     limit: Math.max(limit, 100),
   });
@@ -1344,6 +1345,7 @@ export async function runFullNotificationWorkerCycle(
     campaigns,
     reminders,
     delivery,
+    adminPushRecovery,
     adminPush,
   };
 }
@@ -1416,9 +1418,10 @@ export async function enqueueAdminPaymentRequestPushJobs(
     country?: string;
     currency?: string;
     requiresManualReconciliation?: boolean;
+    now?: Date;
   },
 ): Promise<{ enqueued: number; skippedDuplicates: number; recipientsMatched: number; tag: string }> {
-  const nowIso = new Date().toISOString();
+  const nowIso = (params.now || new Date()).toISOString();
   const { title, body, actionUrl, tag } = buildAdminPaymentPushContent(params);
   const pageSize = 100;
   let lastId = 0;
@@ -1473,6 +1476,123 @@ export async function enqueueAdminPaymentRequestPushJobs(
   }
 
   return { enqueued, skippedDuplicates, recipientsMatched, tag };
+}
+
+/**
+ * Safe missed-event recovery sweep: locates recent guest Online Access payment requests
+ * whose `admin_push_enqueued_at` marker is still NULL (e.g. created outside the primary
+ * path or interrupted before enqueueing) and atomically enqueues durable push jobs +
+ * marks `admin_push_enqueued_at` without ever creating duplicate alerts (protected by
+ * `ON CONFLICT (dedupe_key) DO NOTHING` and row-level `FOR UPDATE SKIP LOCKED`).
+ */
+export async function recoverMissedAdminPaymentPushJobs(
+  sql: SqlClient,
+  options: { now?: Date; lookbackHours?: number; limit?: number } = {},
+): Promise<{
+  scanned: number;
+  recoveredPayments: number;
+  enqueuedJobs: number;
+  skippedDuplicates: number;
+}> {
+  const now = options.now || new Date();
+  const lookbackHours = Math.max(1, Math.min(options.lookbackHours ?? 24, 168));
+  const limit = Math.max(1, Math.min(options.limit ?? 50, 200));
+  const cutoffIso = new Date(now.getTime() - lookbackHours * 60 * 60 * 1000).toISOString();
+  const nowIso = now.toISOString();
+
+  const candidates = await sql`
+    SELECT id
+    FROM public.bank_transfer_payments
+    WHERE admin_push_enqueued_at IS NULL
+      AND payment_channel = 'online_access_guest'
+      AND status IN ('submitted', 'manual_reconciliation')
+      AND created_at >= ${cutoffIso}
+    ORDER BY created_at ASC, id ASC
+    LIMIT ${limit}
+  `;
+
+  let recoveredPayments = 0;
+  let enqueuedJobs = 0;
+  let skippedDuplicates = 0;
+
+  for (const row of candidates) {
+    const paymentId = Number(row.id);
+    const outcome = await sql.begin(async (tx) => {
+      const txSql = tx as unknown as SqlClient;
+      const [locked] = await txSql`
+        SELECT id, payment_reference, payment_country, currency, status
+        FROM public.bank_transfer_payments
+        WHERE id = ${paymentId}
+          AND admin_push_enqueued_at IS NULL
+          AND payment_channel = 'online_access_guest'
+          AND status IN ('submitted', 'manual_reconciliation')
+        FOR UPDATE SKIP LOCKED
+      `;
+      if (!locked) {
+        return { recovered: false, enqueued: 0, skippedDuplicates: 0 };
+      }
+
+      const isManualRec = String(locked.status) === "manual_reconciliation";
+      const enq = await enqueueAdminPaymentRequestPushJobs(txSql, {
+        paymentId: Number(locked.id),
+        paymentReference: String(locked.payment_reference || ""),
+        country: String(locked.payment_country || "NG"),
+        currency: String(locked.currency || "NGN"),
+        requiresManualReconciliation: isManualRec,
+        now,
+      });
+
+      // Ensure an in-app admin_notifications record also exists if missed
+      const existingNotif = await txSql`
+        SELECT id FROM public.admin_notifications
+        WHERE entity_type = 'bank_transfer_payment' AND entity_id = ${String(locked.id)}
+        LIMIT 1
+      `;
+      if (existingNotif.length === 0) {
+        const content = buildAdminPaymentPushContent({
+          paymentId: Number(locked.id),
+          paymentReference: String(locked.payment_reference || ""),
+          country: String(locked.payment_country || "NG"),
+          currency: String(locked.currency || "NGN"),
+          requiresManualReconciliation: isManualRec,
+        });
+        await txSql`
+          INSERT INTO public.admin_notifications (
+            admin_id, required_permission, category, title, body, action_url, entity_type, entity_id, created_at
+          ) VALUES (
+            NULL, 'payments.read', 'payment_request',
+            ${content.title}, ${content.body}, ${content.actionUrl},
+            'bank_transfer_payment', ${String(locked.id)}, ${nowIso}
+          )
+        `;
+      }
+
+      await txSql`
+        UPDATE public.bank_transfer_payments
+        SET admin_push_enqueued_at = ${nowIso}, updated_at = ${nowIso}
+        WHERE id = ${Number(locked.id)}
+      `;
+
+      return {
+        recovered: true,
+        enqueued: enq.enqueued,
+        skippedDuplicates: enq.skippedDuplicates,
+      };
+    });
+
+    if (outcome.recovered) {
+      recoveredPayments += 1;
+      enqueuedJobs += outcome.enqueued;
+      skippedDuplicates += outcome.skippedDuplicates;
+    }
+  }
+
+  return {
+    scanned: candidates.length,
+    recoveredPayments,
+    enqueuedJobs,
+    skippedDuplicates,
+  };
 }
 
 /**
@@ -1634,7 +1754,8 @@ export async function processAdminPushQueueBatch(
       }
 
       const soundEnabled = target.sound_enabled !== false && job.sound_enabled !== false;
-      const vibrationEnabled = target.vibration_enabled !== false && job.vibration_enabled !== false;
+      const vibrationEnabled =
+        soundEnabled && target.vibration_enabled !== false && job.vibration_enabled !== false;
 
       const payload = JSON.stringify({
         title: String(job.title || "New Payment Awaiting Verification"),
@@ -1644,7 +1765,7 @@ export async function processAdminPushQueueBatch(
         eventType,
         soundEnabled,
         vibrationEnabled,
-        vibrate: vibrationEnabled ? [180, 90, 180] : [],
+        vibrate: soundEnabled && vibrationEnabled ? [180, 90, 180] : [],
         silent: !soundEnabled,
         timestamp: String(job.created_at || nowIso),
         icon: "/icon-192.png",

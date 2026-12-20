@@ -882,6 +882,7 @@ export const bankTransferPayments = sqliteTable("bank_transfer_payments", {
   refundReference: text("refund_reference").notNull().default(""),
   statusTokenHash: text("status_token_hash").notNull().default(""),
   idempotencyKeyHash: text("idempotency_key_hash").notNull().default(""),
+  adminPushEnqueuedAt: text("admin_push_enqueued_at"),
   createdAt: text("created_at").notNull(),
   updatedAt: text("updated_at").notNull(),
 });

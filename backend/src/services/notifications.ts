@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, gt, inArray, isNotNull, lte, ne, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, gte, inArray, isNotNull, isNull, lte, ne, or, sql } from "drizzle-orm";
 import * as webpush from "web-push";
 import type { Store } from "../db.js";
 import * as s from "../schema.js";
@@ -2053,6 +2053,8 @@ export async function runNotificationWorkerCycle(
     batchSize: 100,
   });
 
+  const adminPushRecovery = recoverMissedAdminPaymentPushJobsLocal(store, { now });
+
   const adminPush = await processAdminPushQueueBatchLocal(store, pushProvider, {
     now,
     limit: 100,
@@ -2065,6 +2067,7 @@ export async function runNotificationWorkerCycle(
     campaignEnqueuedEvents: campaignEnqueue.enqueuedEvents,
     generatedKeys,
     ...delivery,
+    adminPushRecovery,
     adminPush,
   };
 }
@@ -2129,9 +2132,10 @@ export function enqueueAdminPaymentRequestPushJobsLocal(
     country?: string;
     currency?: string;
     requiresManualReconciliation?: boolean;
+    now?: Date;
   },
 ): { enqueued: number; skippedDuplicates: number; recipientsMatched: number; tag: string } {
-  const nowIso = new Date().toISOString();
+  const nowIso = (params.now || new Date()).toISOString();
   const { title, body, actionUrl, tag } = buildAdminPaymentPushContentLocal(params);
   const pageSize = 100;
   let lastId = 0;
@@ -2205,6 +2209,141 @@ export function enqueueAdminPaymentRequestPushJobsLocal(
   }
 
   return { enqueued, skippedDuplicates, recipientsMatched, tag };
+}
+
+/**
+ * Safe missed-event recovery sweep (SQLite parity): locates recent guest Online Access
+ * payments where `adminPushEnqueuedAt` is NULL and atomically enqueues durable push jobs
+ * + marks `adminPushEnqueuedAt` without creating duplicate alerts.
+ */
+export function recoverMissedAdminPaymentPushJobsLocal(
+  store: Store,
+  options: { now?: Date; lookbackHours?: number; limit?: number } = {},
+): {
+  scanned: number;
+  recoveredPayments: number;
+  enqueuedJobs: number;
+  skippedDuplicates: number;
+} {
+  const now = options.now || new Date();
+  const lookbackHours = Math.max(1, Math.min(options.lookbackHours ?? 24, 168));
+  const limit = Math.max(1, Math.min(options.limit ?? 50, 200));
+  const cutoffIso = new Date(now.getTime() - lookbackHours * 60 * 60 * 1000).toISOString();
+  const nowIso = now.toISOString();
+
+  const candidates = store.db
+    .select({
+      id: s.bankTransferPayments.id,
+      paymentReference: s.bankTransferPayments.paymentReference,
+      paymentCountry: s.bankTransferPayments.paymentCountry,
+      currency: s.bankTransferPayments.currency,
+      status: s.bankTransferPayments.status,
+    })
+    .from(s.bankTransferPayments)
+    .where(
+      and(
+        isNull(s.bankTransferPayments.adminPushEnqueuedAt),
+        eq(s.bankTransferPayments.paymentChannel, "online_access_guest"),
+        inArray(s.bankTransferPayments.status, ["submitted", "manual_reconciliation"]),
+        gte(s.bankTransferPayments.createdAt, cutoffIso),
+      ),
+    )
+    .orderBy(asc(s.bankTransferPayments.createdAt), asc(s.bankTransferPayments.id))
+    .limit(limit)
+    .all();
+
+  let recoveredPayments = 0;
+  let enqueuedJobs = 0;
+  let skippedDuplicates = 0;
+
+  for (const cand of candidates) {
+    const outcome = store.sqlite.transaction(() => {
+      const current = store.db
+        .select({
+          id: s.bankTransferPayments.id,
+          paymentReference: s.bankTransferPayments.paymentReference,
+          paymentCountry: s.bankTransferPayments.paymentCountry,
+          currency: s.bankTransferPayments.currency,
+          status: s.bankTransferPayments.status,
+          adminPushEnqueuedAt: s.bankTransferPayments.adminPushEnqueuedAt,
+        })
+        .from(s.bankTransferPayments)
+        .where(eq(s.bankTransferPayments.id, cand.id))
+        .get();
+
+      if (!current || current.adminPushEnqueuedAt !== null) {
+        return { recovered: false, enqueued: 0, skippedDuplicates: 0 };
+      }
+
+      const isManualRec = current.status === "manual_reconciliation";
+      const enq = enqueueAdminPaymentRequestPushJobsLocal(store, {
+        paymentId: current.id,
+        paymentReference: current.paymentReference,
+        country: current.paymentCountry,
+        currency: current.currency,
+        requiresManualReconciliation: isManualRec,
+        now,
+      });
+
+      const existingNotif = store.db
+        .select({ id: s.adminNotifications.id })
+        .from(s.adminNotifications)
+        .where(
+          and(
+            eq(s.adminNotifications.entityType, "bank_transfer_payment"),
+            eq(s.adminNotifications.entityId, String(current.id)),
+          ),
+        )
+        .get();
+      if (!existingNotif) {
+        const content = buildAdminPaymentPushContentLocal({
+          paymentId: current.id,
+          paymentReference: current.paymentReference,
+          country: current.paymentCountry,
+          currency: current.currency,
+          requiresManualReconciliation: isManualRec,
+        });
+        store.db
+          .insert(s.adminNotifications)
+          .values({
+            requiredPermission: "payments.read",
+            category: "payment_request",
+            title: content.title,
+            body: content.body,
+            actionUrl: content.actionUrl,
+            entityType: "bank_transfer_payment",
+            entityId: String(current.id),
+            createdAt: nowIso,
+          })
+          .run();
+      }
+
+      store.db
+        .update(s.bankTransferPayments)
+        .set({ adminPushEnqueuedAt: nowIso, updatedAt: nowIso })
+        .where(eq(s.bankTransferPayments.id, current.id))
+        .run();
+
+      return {
+        recovered: true,
+        enqueued: enq.enqueued,
+        skippedDuplicates: enq.skippedDuplicates,
+      };
+    })();
+
+    if (outcome.recovered) {
+      recoveredPayments += 1;
+      enqueuedJobs += outcome.enqueued;
+      skippedDuplicates += outcome.skippedDuplicates;
+    }
+  }
+
+  return {
+    scanned: candidates.length,
+    recoveredPayments,
+    enqueuedJobs,
+    skippedDuplicates,
+  };
 }
 
 export async function processAdminPushQueueBatchLocal(
@@ -2341,7 +2480,8 @@ export async function processAdminPushQueueBatchLocal(
       }
 
       const soundEnabled = target.soundEnabled !== false && job.soundEnabled !== false;
-      const vibrationEnabled = target.vibrationEnabled !== false && job.vibrationEnabled !== false;
+      const vibrationEnabled =
+        soundEnabled && target.vibrationEnabled !== false && job.vibrationEnabled !== false;
       const attempts = Number(job.attempts || 0) + 1;
       const maxAttempts = Number(job.maxAttempts || 5);
 
@@ -2361,7 +2501,7 @@ export async function processAdminPushQueueBatchLocal(
             eventType: job.eventType,
             soundEnabled,
             vibrationEnabled,
-            vibrate: vibrationEnabled ? [180, 90, 180] : [],
+            vibrate: soundEnabled && vibrationEnabled ? [180, 90, 180] : [],
             silent: !soundEnabled,
           },
         );

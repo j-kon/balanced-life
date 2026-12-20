@@ -892,7 +892,10 @@ export function ActivitySecurityPage() {
               }
             />
             <Vibrate size={15} aria-hidden="true" />
-            <span>Vibration (where supported)</span>
+            <span>
+              Vibration (where supported
+              {!alertPrefs.soundEnabled ? " · requires sound on for push alerts" : ""})
+            </span>
           </label>
         </div>
 
