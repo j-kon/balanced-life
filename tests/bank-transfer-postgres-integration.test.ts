@@ -2548,7 +2548,7 @@ if (!PG_URL) {
     assert.equal(ninth.status, 429);
   });
 
-  test("14. Durable PostgreSQL admin push queue: NG/US/UK fan-out >25 devices, unique tags, dedupe, 410 expiry, 503 retry, and test push", async () => {
+  test("19. Durable PostgreSQL admin push queue: NG/US/UK fan-out >25 devices, unique tags, dedupe, 410 expiry, 503 retry, and test push", async () => {
     const nowIso = new Date().toISOString();
     await sql`DELETE FROM public.admin_push_jobs`;
     await sql`DELETE FROM public.admin_push_subscriptions`;
@@ -2605,7 +2605,14 @@ if (!PG_URL) {
         (${Number(suspRow.id)}, ${suspEp}, 'BEl62iUYgUivxIkv69yViEuiBIa-Ib9-SkvMeAtA3LFgDzkrxZJjSgSnfckjBJuBkr3qBUYIHBQFLXYp5Su01', 'pg-auth-su-01', 'Suspended Device', true, true, true, 'active', ${nowIso}, ${nowIso})
     `;
 
-    // Ensure US and GB bank accounts exist so all 3 countries are tested
+    // Ensure US and GB bank accounts & prices exist so all 3 countries are tested
+    await sql`
+      INSERT INTO public.settings (key, value) VALUES
+        ('digitalEditionPriceKobo', '350000'),
+        ('digitalPriceUsdCents', '500'),
+        ('digitalPriceGbpPence', '400')
+      ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
+    `;
     await sql`
       INSERT INTO public.bank_accounts (
         country, currency, account_rail, bank_name, account_name, account_number,
@@ -2627,9 +2634,9 @@ if (!PG_URL) {
     const ngBuyerEmail = "pg-ng-push-buyer@example.com";
     const ngReq = await invoke("POST", "/api/v1/online-access/payment-requests", {
       ip: "203.0.113.101",
-      body: { email: ngBuyerEmail, country: "NG", idempotencyKey: "pg-push-ng-001" },
+      body: { email: ngBuyerEmail, country: "NG", idempotencyKey: "pg-push-ng-idem-0001" },
     });
-    assert.equal(ngReq.status, 200);
+    assert.equal(ngReq.status, 200, `Expected 200 for NG push request, got ${ngReq.status}: ${JSON.stringify(ngReq.json)}`);
     const ngPaymentId = Number(ngReq.json.paymentId);
     const ngPaymentRef = String(ngReq.json.paymentReference);
     assert.equal(ngReq.json.status, "awaiting_verification");
@@ -2718,14 +2725,14 @@ if (!PG_URL) {
     // 5. Consecutive US and UK requests produce distinct unique tags (no overwrite)
     const usReq = await invoke("POST", "/api/v1/online-access/payment-requests", {
       ip: "203.0.113.102",
-      body: { email: "pg-us-push-buyer@example.com", country: "US", idempotencyKey: "pg-push-us-001" },
+      body: { email: "pg-us-push-buyer@example.com", country: "US", idempotencyKey: "pg-push-us-idem-0001" },
     });
     const gbReq = await invoke("POST", "/api/v1/online-access/payment-requests", {
       ip: "203.0.113.103",
-      body: { email: "pg-gb-push-buyer@example.com", country: "GB", idempotencyKey: "pg-push-gb-001" },
+      body: { email: "pg-gb-push-buyer@example.com", country: "GB", idempotencyKey: "pg-push-gb-idem-0001" },
     });
-    assert.equal(usReq.status, 200);
-    assert.equal(gbReq.status, 200);
+    assert.equal(usReq.status, 200, `Expected 200 for US push request, got ${usReq.status}: ${JSON.stringify(usReq.json)}`);
+    assert.equal(gbReq.status, 200, `Expected 200 for GB push request, got ${gbReq.status}: ${JSON.stringify(gbReq.json)}`);
     const usPaymentId = Number(usReq.json.paymentId);
     const gbPaymentId = Number(gbReq.json.paymentId);
     const [usJob] = await sql`SELECT tag, body, action_url FROM public.admin_push_jobs WHERE payment_id = ${usPaymentId} LIMIT 1`;
