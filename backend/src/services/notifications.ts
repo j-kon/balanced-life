@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, lte, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNotNull, lte, ne, or, sql } from "drizzle-orm";
 import * as webpush from "web-push";
 import type { Store } from "../db.js";
 import * as s from "../schema.js";
@@ -62,6 +62,8 @@ export const ALLOWED_NOTIFICATION_PATH_PREFIXES = [
   "/themes",
   "/about",
   "/pricing",
+  "/payments",
+  "/activity",
 ] as const;
 
 export function isSafeInternalActionUrl(rawUrl: string): boolean {
@@ -83,6 +85,11 @@ export type SafePushPayload = {
   tag: string;
   category: NotificationCategory;
   timestamp: string;
+  eventType?: string;
+  soundEnabled?: boolean;
+  vibrationEnabled?: boolean;
+  vibrate?: number[];
+  silent?: boolean;
 };
 
 export type PushSubscriptionTarget = {
@@ -210,6 +217,11 @@ export function sanitizePushPayload(input: SafePushPayload): SafePushPayload {
     tag: String(input.tag || "balanced-life-notification").slice(0, 80),
     category: input.category || "system",
     timestamp: input.timestamp || new Date().toISOString(),
+    ...(input.eventType ? { eventType: input.eventType } : {}),
+    ...(typeof input.soundEnabled === "boolean" ? { soundEnabled: input.soundEnabled } : {}),
+    ...(typeof input.vibrationEnabled === "boolean" ? { vibrationEnabled: input.vibrationEnabled } : {}),
+    ...(Array.isArray(input.vibrate) ? { vibrate: input.vibrate } : {}),
+    ...(typeof input.silent === "boolean" ? { silent: input.silent } : {}),
   };
 }
 
@@ -2041,6 +2053,11 @@ export async function runNotificationWorkerCycle(
     batchSize: 100,
   });
 
+  const adminPush = await processAdminPushQueueBatchLocal(store, pushProvider, {
+    now,
+    limit: 100,
+  });
+
   return {
     evaluatedUsers: activeUsers.length,
     generatedCount: generatedKeys.length,
@@ -2048,6 +2065,553 @@ export async function runNotificationWorkerCycle(
     campaignEnqueuedEvents: campaignEnqueue.enqueuedEvents,
     generatedKeys,
     ...delivery,
+    adminPush,
+  };
+}
+
+const ADMIN_PUSH_COUNTRY_INFO_LOCAL: Record<string, { name: string; currency: string }> = {
+  NG: { name: "Nigeria", currency: "NGN" },
+  US: { name: "United States", currency: "USD" },
+  GB: { name: "United Kingdom", currency: "GBP" },
+};
+
+function sanitizeAdminPushActionUrlLocal(raw?: string | null): string {
+  const trimmed = String(raw || "/payments").trim();
+  if (!trimmed.startsWith("/") || trimmed.startsWith("//")) return "/payments";
+  if (
+    trimmed === "/payments" ||
+    trimmed.startsWith("/payments?") ||
+    trimmed.startsWith("/payments/") ||
+    trimmed === "/activity" ||
+    trimmed === "/dashboard"
+  ) {
+    return trimmed;
+  }
+  return "/payments";
+}
+
+function buildAdminPaymentPushContentLocal(params: {
+  paymentId: number;
+  paymentReference: string;
+  country?: string;
+  currency?: string;
+  requiresManualReconciliation?: boolean;
+}) {
+  const countryCode = String(params.country || "NG").trim().toUpperCase();
+  const info = ADMIN_PUSH_COUNTRY_INFO_LOCAL[countryCode] || {
+    name: "Online Access",
+    currency: String(params.currency || "NGN").trim().toUpperCase(),
+  };
+  const currency = String(params.currency || info.currency).trim().toUpperCase();
+  const title = params.requiresManualReconciliation
+    ? "Payment Needs Manual Reconciliation"
+    : "New Payment Awaiting Verification";
+  const body = params.requiresManualReconciliation
+    ? `A ${info.name} (${currency}) Online Access payment request requires manual reconciliation.`
+    : `A ${info.name} (${currency}) Online Access bank transfer request is awaiting verification.`;
+  const refClean = String(params.paymentReference || "").trim();
+  const actionUrl = refClean
+    ? sanitizeAdminPushActionUrlLocal(`/payments?ref=${encodeURIComponent(refClean)}`)
+    : "/payments";
+  const tag = `admin-payment-${params.paymentId}`;
+  return { title, body, actionUrl, tag };
+}
+
+/**
+ * Enqueues durable, deduplicated Web Push delivery jobs for ALL active subscribed
+ * owners and finance managers using keyset pagination (no 25-device cap).
+ */
+export function enqueueAdminPaymentRequestPushJobsLocal(
+  store: Store,
+  params: {
+    paymentId: number;
+    paymentReference: string;
+    country?: string;
+    currency?: string;
+    requiresManualReconciliation?: boolean;
+  },
+): { enqueued: number; skippedDuplicates: number; recipientsMatched: number; tag: string } {
+  const nowIso = new Date().toISOString();
+  const { title, body, actionUrl, tag } = buildAdminPaymentPushContentLocal(params);
+  const pageSize = 100;
+  let lastId = 0;
+  let enqueued = 0;
+  let skippedDuplicates = 0;
+  let recipientsMatched = 0;
+
+  while (true) {
+    const rows = store.db
+      .select({
+        subId: s.adminPushSubscriptions.id,
+        adminId: s.adminPushSubscriptions.adminId,
+        soundEnabled: s.adminPushSubscriptions.soundEnabled,
+        vibrationEnabled: s.adminPushSubscriptions.vibrationEnabled,
+      })
+      .from(s.adminPushSubscriptions)
+      .innerJoin(s.adminUsers, eq(s.adminUsers.id, s.adminPushSubscriptions.adminId))
+      .where(
+        and(
+          gt(s.adminPushSubscriptions.id, lastId),
+          eq(s.adminPushSubscriptions.status, "active"),
+          eq(s.adminPushSubscriptions.paymentAlertsEnabled, true),
+          eq(s.adminUsers.status, "active"),
+          inArray(s.adminUsers.role, ["owner", "finance_manager"]),
+        ),
+      )
+      .orderBy(asc(s.adminPushSubscriptions.id))
+      .limit(pageSize)
+      .all();
+
+    if (rows.length === 0) break;
+
+    for (const row of rows) {
+      lastId = row.subId;
+      recipientsMatched += 1;
+      const dedupeKey = `payment_request:${params.paymentId}:sub:${row.subId}`;
+      const inserted = store.db
+        .insert(s.adminPushJobs)
+        .values({
+          dedupeKey,
+          eventType: "payment_request",
+          paymentId: params.paymentId,
+          paymentReference: String(params.paymentReference || ""),
+          adminId: row.adminId,
+          subscriptionId: row.subId,
+          title,
+          body,
+          actionUrl,
+          tag,
+          soundEnabled: row.soundEnabled !== false,
+          vibrationEnabled: row.vibrationEnabled !== false,
+          status: "pending",
+          attempts: 0,
+          maxAttempts: 5,
+          nextAttemptAt: nowIso,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        })
+        .onConflictDoNothing({ target: s.adminPushJobs.dedupeKey })
+        .returning({ id: s.adminPushJobs.id })
+        .get();
+
+      if (inserted) {
+        enqueued += 1;
+      } else {
+        skippedDuplicates += 1;
+      }
+    }
+
+    if (rows.length < pageSize) break;
+  }
+
+  return { enqueued, skippedDuplicates, recipientsMatched, tag };
+}
+
+export async function processAdminPushQueueBatchLocal(
+  store: Store,
+  pushProvider: WebPushProvider | undefined,
+  options: {
+    now?: Date;
+    limit?: number;
+    paymentId?: number;
+    maxBatches?: number;
+  } = {},
+): Promise<{
+  configured: boolean;
+  claimed: number;
+  sent: number;
+  retried: number;
+  failed: number;
+  expired: number;
+  skipped: number;
+}> {
+  if (!pushProvider || !pushProvider.configured) {
+    return {
+      configured: false,
+      claimed: 0,
+      sent: 0,
+      retried: 0,
+      failed: 0,
+      expired: 0,
+      skipped: 0,
+    };
+  }
+
+  const batchLimit = Math.max(1, Math.min(options.limit ?? 100, 200));
+  const maxBatches = Math.max(1, Math.min(options.maxBatches ?? 10, 25));
+  let totalClaimed = 0;
+  let sent = 0;
+  let retried = 0;
+  let failed = 0;
+  let expired = 0;
+  let skipped = 0;
+
+  for (let batchIndex = 0; batchIndex < maxBatches; batchIndex++) {
+    const nowDate = options.now || new Date();
+    const nowIso = nowDate.toISOString();
+    const lockUntilIso = new Date(nowDate.getTime() + 90_000).toISOString();
+
+    const dueCond = or(
+      and(eq(s.adminPushJobs.status, "pending"), lte(s.adminPushJobs.nextAttemptAt, nowIso)),
+      and(
+        eq(s.adminPushJobs.status, "processing"),
+        isNotNull(s.adminPushJobs.lockedUntil),
+        lte(s.adminPushJobs.lockedUntil, nowIso),
+      ),
+    );
+    const whereClause =
+      typeof options.paymentId === "number"
+        ? and(dueCond, eq(s.adminPushJobs.paymentId, options.paymentId))
+        : dueCond;
+
+    const claimed = store.db.transaction(() => {
+      const due = store.db
+        .select()
+        .from(s.adminPushJobs)
+        .where(whereClause)
+        .orderBy(asc(s.adminPushJobs.nextAttemptAt), asc(s.adminPushJobs.id))
+        .limit(batchLimit)
+        .all();
+      if (due.length === 0) return [];
+      const ids = due.map((j) => j.id);
+      store.db
+        .update(s.adminPushJobs)
+        .set({ status: "processing", lockedUntil: lockUntilIso, updatedAt: nowIso })
+        .where(inArray(s.adminPushJobs.id, ids))
+        .run();
+      return due;
+    });
+
+    if (claimed.length === 0) break;
+    totalClaimed += claimed.length;
+
+    for (const job of claimed) {
+      const target = store.db
+        .select({
+          subId: s.adminPushSubscriptions.id,
+          endpoint: s.adminPushSubscriptions.endpoint,
+          p256dhKey: s.adminPushSubscriptions.p256dhKey,
+          authKey: s.adminPushSubscriptions.authKey,
+          subStatus: s.adminPushSubscriptions.status,
+          paymentAlertsEnabled: s.adminPushSubscriptions.paymentAlertsEnabled,
+          soundEnabled: s.adminPushSubscriptions.soundEnabled,
+          vibrationEnabled: s.adminPushSubscriptions.vibrationEnabled,
+          adminStatus: s.adminUsers.status,
+          adminRole: s.adminUsers.role,
+        })
+        .from(s.adminPushSubscriptions)
+        .innerJoin(s.adminUsers, eq(s.adminUsers.id, s.adminPushSubscriptions.adminId))
+        .where(
+          and(
+            eq(s.adminPushSubscriptions.id, job.subscriptionId),
+            eq(s.adminUsers.id, job.adminId),
+          ),
+        )
+        .get();
+
+      const roleAllowed =
+        job.eventType === "test_notification" ||
+        target?.adminRole === "owner" ||
+        target?.adminRole === "finance_manager";
+
+      if (
+        !target ||
+        target.subStatus !== "active" ||
+        target.adminStatus !== "active" ||
+        !roleAllowed ||
+        (job.eventType === "payment_request" && !target.paymentAlertsEnabled)
+      ) {
+        store.db
+          .update(s.adminPushJobs)
+          .set({
+            status: "cancelled",
+            lockedUntil: null,
+            lastError: "Subscription or administrator no longer eligible",
+            updatedAt: nowIso,
+          })
+          .where(eq(s.adminPushJobs.id, job.id))
+          .run();
+        skipped += 1;
+        continue;
+      }
+
+      const soundEnabled = target.soundEnabled !== false && job.soundEnabled !== false;
+      const vibrationEnabled = target.vibrationEnabled !== false && job.vibrationEnabled !== false;
+      const attempts = Number(job.attempts || 0) + 1;
+      const maxAttempts = Number(job.maxAttempts || 5);
+
+      try {
+        const res = await pushProvider.sendNotification(
+          {
+            endpoint: target.endpoint,
+            keys: { p256dh: target.p256dhKey, auth: target.authKey },
+          },
+          {
+            title: job.title,
+            body: job.body,
+            actionUrl: sanitizeAdminPushActionUrlLocal(job.actionUrl),
+            tag: job.tag,
+            category: "digital_purchase",
+            timestamp: job.createdAt || nowIso,
+            eventType: job.eventType,
+            soundEnabled,
+            vibrationEnabled,
+            vibrate: vibrationEnabled ? [180, 90, 180] : [],
+            silent: !soundEnabled,
+          },
+        );
+        if (res.statusCode >= 400) {
+          throw new WebPushDeliveryError(
+            `Push endpoint returned HTTP ${res.statusCode}`,
+            res.statusCode,
+          );
+        }
+        store.db
+          .update(s.adminPushJobs)
+          .set({
+            status: "sent",
+            attempts,
+            lockedUntil: null,
+            lastStatusCode: res.statusCode || 201,
+            lastError: "",
+            sentAt: nowIso,
+            updatedAt: nowIso,
+          })
+          .where(eq(s.adminPushJobs.id, job.id))
+          .run();
+        store.db
+          .update(s.adminPushSubscriptions)
+          .set({
+            lastSuccessAt: nowIso,
+            failureCount: 0,
+            lastError: "",
+            updatedAt: nowIso,
+          })
+          .where(eq(s.adminPushSubscriptions.id, target.subId))
+          .run();
+        sent += 1;
+      } catch (err) {
+        const pushErr = err as { statusCode?: number; message?: string };
+        const statusCode = Number(pushErr?.statusCode || 0);
+        const errMsg = String(pushErr?.message || "Push delivery error").slice(0, 280);
+        const isExpired = statusCode === 404 || statusCode === 410;
+        const isPermanentClientError =
+          statusCode === 400 || statusCode === 401 || statusCode === 403;
+
+        if (isExpired) {
+          store.db
+            .update(s.adminPushSubscriptions)
+            .set({
+              status: "expired",
+              failureCount: sql`${s.adminPushSubscriptions.failureCount} + 1`,
+              lastError: errMsg,
+              updatedAt: nowIso,
+            })
+            .where(eq(s.adminPushSubscriptions.id, target.subId))
+            .run();
+          store.db
+            .update(s.adminPushJobs)
+            .set({
+              status: "expired",
+              attempts,
+              lockedUntil: null,
+              lastStatusCode: statusCode || null,
+              lastError: errMsg,
+              updatedAt: nowIso,
+            })
+            .where(eq(s.adminPushJobs.id, job.id))
+            .run();
+          store.db
+            .update(s.adminPushJobs)
+            .set({
+              status: "cancelled",
+              lockedUntil: null,
+              lastError: "Cancelled: push subscription expired",
+              updatedAt: nowIso,
+            })
+            .where(
+              and(
+                eq(s.adminPushJobs.subscriptionId, target.subId),
+                eq(s.adminPushJobs.status, "pending"),
+                ne(s.adminPushJobs.id, job.id),
+              ),
+            )
+            .run();
+          expired += 1;
+        } else if (isPermanentClientError || attempts >= maxAttempts) {
+          store.db
+            .update(s.adminPushSubscriptions)
+            .set({
+              failureCount: sql`${s.adminPushSubscriptions.failureCount} + 1`,
+              lastError: errMsg,
+              updatedAt: nowIso,
+            })
+            .where(eq(s.adminPushSubscriptions.id, target.subId))
+            .run();
+          store.db
+            .update(s.adminPushJobs)
+            .set({
+              status: "failed",
+              attempts,
+              lockedUntil: null,
+              lastStatusCode: statusCode || null,
+              lastError: errMsg,
+              updatedAt: nowIso,
+            })
+            .where(eq(s.adminPushJobs.id, job.id))
+            .run();
+          failed += 1;
+        } else {
+          const backoffSeconds = Math.min(1800, 30 * 2 ** (attempts - 1));
+          const nextAttemptAt = new Date(nowDate.getTime() + backoffSeconds * 1000).toISOString();
+          store.db
+            .update(s.adminPushSubscriptions)
+            .set({
+              failureCount: sql`${s.adminPushSubscriptions.failureCount} + 1`,
+              lastError: errMsg,
+              updatedAt: nowIso,
+            })
+            .where(eq(s.adminPushSubscriptions.id, target.subId))
+            .run();
+          store.db
+            .update(s.adminPushJobs)
+            .set({
+              status: "pending",
+              attempts,
+              nextAttemptAt,
+              lockedUntil: null,
+              lastStatusCode: statusCode || null,
+              lastError: errMsg,
+              updatedAt: nowIso,
+            })
+            .where(eq(s.adminPushJobs.id, job.id))
+            .run();
+          retried += 1;
+        }
+      }
+    }
+
+    if (claimed.length < batchLimit) break;
+  }
+
+  return {
+    configured: true,
+    claimed: totalClaimed,
+    sent,
+    retried,
+    failed,
+    expired,
+    skipped,
+  };
+}
+
+export async function sendAdminTestPushNotificationLocal(
+  store: Store,
+  pushProvider: WebPushProvider | undefined,
+  admin: { id: number; email: string },
+  options: { endpoint?: string } = {},
+) {
+  if (!pushProvider || !pushProvider.configured) {
+    return {
+      ok: false,
+      configured: false,
+      targetedDevices: 0,
+      sent: 0,
+      retried: 0,
+      failed: 0,
+      expired: 0,
+      message: "Web Push VAPID keys are not configured on the server.",
+    };
+  }
+
+  const endpointClean = (options.endpoint || "").trim();
+  const subs = store.db
+    .select()
+    .from(s.adminPushSubscriptions)
+    .where(
+      endpointClean
+        ? and(
+            eq(s.adminPushSubscriptions.adminId, admin.id),
+            eq(s.adminPushSubscriptions.status, "active"),
+            eq(s.adminPushSubscriptions.endpoint, endpointClean),
+          )
+        : and(
+            eq(s.adminPushSubscriptions.adminId, admin.id),
+            eq(s.adminPushSubscriptions.status, "active"),
+          ),
+    )
+    .orderBy(desc(s.adminPushSubscriptions.id))
+    .all();
+
+  if (subs.length === 0) {
+    return {
+      ok: false,
+      configured: true,
+      targetedDevices: 0,
+      sent: 0,
+      retried: 0,
+      failed: 0,
+      expired: 0,
+      message: endpointClean
+        ? "This device is not currently registered for push alerts. Enable alerts on this device first."
+        : "No active push devices are registered on your administrator account.",
+    };
+  }
+
+  const nowIso = new Date().toISOString();
+  const nonce = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const tag = `admin-test-${admin.id}-${nonce}`;
+  const title = "Balanced Life Admin Test Alert";
+  const body = "Push alerts are active on this device. Tap to return to Balanced Life Admin.";
+
+  for (const sub of subs) {
+    store.db
+      .insert(s.adminPushJobs)
+      .values({
+        dedupeKey: `test_notification:${admin.id}:${nonce}:sub:${sub.id}`,
+        eventType: "test_notification",
+        paymentId: null,
+        paymentReference: "",
+        adminId: admin.id,
+        subscriptionId: sub.id,
+        title,
+        body,
+        actionUrl: "/activity",
+        tag,
+        soundEnabled: sub.soundEnabled !== false,
+        vibrationEnabled: sub.vibrationEnabled !== false,
+        status: "pending",
+        attempts: 0,
+        maxAttempts: 2,
+        nextAttemptAt: nowIso,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      })
+      .onConflictDoNothing({ target: s.adminPushJobs.dedupeKey })
+      .run();
+  }
+
+  const result = await processAdminPushQueueBatchLocal(store, pushProvider, {
+    limit: Math.max(subs.length, 20),
+    maxBatches: 3,
+  });
+
+  return {
+    ok: result.sent > 0,
+    configured: true,
+    targetedDevices: subs.length,
+    sent: result.sent,
+    retried: result.retried,
+    failed: result.failed,
+    expired: result.expired,
+    message:
+      result.sent > 0
+        ? `Test notification delivered to ${result.sent} device${result.sent === 1 ? "" : "s"}.`
+        : result.expired > 0
+          ? "The browser push subscription expired. Re-enable alerts on this device and try again."
+          : result.retried > 0
+            ? "Temporary push gateway error — queued for automatic retry."
+            : "Test notification could not be delivered.",
   };
 }
 

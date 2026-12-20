@@ -19,6 +19,12 @@ import {
   submitBankTransferProof,
 } from "../supabase/functions/_shared/bankTransfers.ts";
 import { getReaderAccessSummary } from "../supabase/functions/_shared/access.ts";
+import {
+  enqueueAdminPaymentRequestPushJobs,
+  processAdminPushQueueBatch,
+  sendAdminTestPushNotification,
+  type AdminPushSendFn,
+} from "../supabase/functions/_shared/notifications.ts";
 import type { EdgeEnvConfig } from "../supabase/functions/_shared/config.ts";
 import type { PublicAdmin, PublicUser } from "../supabase/functions/_shared/http.ts";
 
@@ -2540,6 +2546,232 @@ if (!PG_URL) {
       },
     });
     assert.equal(ninth.status, 429);
+  });
+
+  test("14. Durable PostgreSQL admin push queue: NG/US/UK fan-out >25 devices, unique tags, dedupe, 410 expiry, 503 retry, and test push", async () => {
+    const nowIso = new Date().toISOString();
+    await sql`DELETE FROM public.admin_push_jobs`;
+    await sql`DELETE FROM public.admin_push_subscriptions`;
+
+    // Create a content_editor admin (ineligible for payment pushes) and a suspended finance_manager (ineligible)
+    const [editorRow] = await sql`
+      INSERT INTO public.admin_users (name, email, password_hash, role, status, mfa_enabled, created_at, updated_at)
+      VALUES ('PG Push Editor', 'pg-push-editor@example.com', ${await hashPassword("EditorPgPass2027!")}, 'content_editor', 'active', false, ${nowIso}, ${nowIso})
+      RETURNING id
+    `;
+    const [suspRow] = await sql`
+      INSERT INTO public.admin_users (name, email, password_hash, role, status, mfa_enabled, created_at, updated_at)
+      VALUES ('PG Suspended Fin', 'pg-push-susp@example.com', ${await hashPassword("SuspPgPass2027!")}, 'finance_manager', 'suspended', false, ${nowIso}, ${nowIso})
+      RETURNING id
+    `;
+
+    // Register 30 active subscriptions across ownerAdmin (18) + financeAdmin (12) -> proves >25-device pagination!
+    const epBase = "https://fcm.googleapis.com/fcm/send/pg-push-test";
+    for (let i = 1; i <= 18; i++) {
+      await sql`
+        INSERT INTO public.admin_push_subscriptions (
+          admin_id, endpoint, p256dh_key, auth_key, device_label,
+          payment_alerts_enabled, sound_enabled, vibration_enabled, status, created_at, updated_at
+        ) VALUES (
+          ${ownerAdmin.id}, ${`${epBase}-owner-${i}`},
+          ${`BEl62iUYgUivxIkv69yViEuiBIa-Ib9-SkvMeAtA3LFgDzkrxZJjSgSnfckjBJuBkr3qBUYIHBQFLXYp5Ng${String(i).padStart(2, "0")}`},
+          ${`pg-auth-own-${String(i).padStart(2, "0")}`},
+          ${`Owner Device ${i}`}, true, ${i % 2 === 1}, ${i % 3 !== 0}, 'active', ${nowIso}, ${nowIso}
+        )
+      `;
+    }
+    for (let i = 1; i <= 12; i++) {
+      await sql`
+        INSERT INTO public.admin_push_subscriptions (
+          admin_id, endpoint, p256dh_key, auth_key, device_label,
+          payment_alerts_enabled, sound_enabled, vibration_enabled, status, created_at, updated_at
+        ) VALUES (
+          ${financeAdmin.id}, ${`${epBase}-fin-${i}`},
+          ${`BEl62iUYgUivxIkv69yViEuiBIa-Ib9-SkvMeAtA3LFgDzkrxZJjSgSnfckjBJuBkr3qBUYIHBQFLXYp5Fn${String(i).padStart(2, "0")}`},
+          ${`pg-auth-fin-${String(i).padStart(2, "0")}`},
+          ${`Finance Device ${i}`}, true, true, true, 'active', ${nowIso}, ${nowIso}
+        )
+      `;
+    }
+    // Add ineligible subscriptions (content_editor + suspended finance_manager)
+    const editorEp = `${epBase}-editor-1`;
+    const suspEp = `${epBase}-susp-1`;
+    await sql`
+      INSERT INTO public.admin_push_subscriptions (
+        admin_id, endpoint, p256dh_key, auth_key, device_label,
+        payment_alerts_enabled, sound_enabled, vibration_enabled, status, created_at, updated_at
+      ) VALUES
+        (${Number(editorRow.id)}, ${editorEp}, 'BEl62iUYgUivxIkv69yViEuiBIa-Ib9-SkvMeAtA3LFgDzkrxZJjSgSnfckjBJuBkr3qBUYIHBQFLXYp5Ed01', 'pg-auth-ed-01', 'Editor Device', true, true, true, 'active', ${nowIso}, ${nowIso}),
+        (${Number(suspRow.id)}, ${suspEp}, 'BEl62iUYgUivxIkv69yViEuiBIa-Ib9-SkvMeAtA3LFgDzkrxZJjSgSnfckjBJuBkr3qBUYIHBQFLXYp5Su01', 'pg-auth-su-01', 'Suspended Device', true, true, true, 'active', ${nowIso}, ${nowIso})
+    `;
+
+    // Ensure US and GB bank accounts exist so all 3 countries are tested
+    await sql`
+      INSERT INTO public.bank_accounts (
+        country, currency, account_rail, bank_name, account_name, account_number,
+        enabled, is_default, created_at, updated_at
+      )
+      SELECT 'US', 'USD', 'domiciliary', 'Access Bank', 'Cossy Teens Consult', '2002256283', true, true, ${nowIso}, ${nowIso}
+      WHERE NOT EXISTS (SELECT 1 FROM public.bank_accounts WHERE country = 'US' AND enabled = true)
+    `;
+    await sql`
+      INSERT INTO public.bank_accounts (
+        country, currency, account_rail, bank_name, account_name, account_number,
+        enabled, is_default, created_at, updated_at
+      )
+      SELECT 'GB', 'GBP', 'domiciliary', 'Access Bank', 'Cossy Teens Consult', '2002391667', true, true, ${nowIso}, ${nowIso}
+      WHERE NOT EXISTS (SELECT 1 FROM public.bank_accounts WHERE country = 'GB' AND enabled = true)
+    `;
+
+    // 1. Submit NG, US, and UK payment requests via real HTTP router
+    const ngBuyerEmail = "pg-ng-push-buyer@example.com";
+    const ngReq = await invoke("POST", "/api/v1/online-access/payment-requests", {
+      ip: "203.0.113.101",
+      body: { email: ngBuyerEmail, country: "NG", idempotencyKey: "pg-push-ng-001" },
+    });
+    assert.equal(ngReq.status, 200);
+    const ngPaymentId = Number(ngReq.json.paymentId);
+    const ngPaymentRef = String(ngReq.json.paymentReference);
+    assert.equal(ngReq.json.status, "awaiting_verification");
+
+    // Verify durable jobs were enqueued for ALL 30 eligible devices (excluding editor & suspended)
+    const ngJobs = await sql`
+      SELECT * FROM public.admin_push_jobs WHERE payment_id = ${ngPaymentId}
+    `;
+    assert.equal(ngJobs.length, 30, "All 30 eligible owner+finance subscriptions (>25 cap) must have durable push jobs");
+    assert.ok(
+      ngJobs.every((j) => Number(j.admin_id) !== Number(editorRow.id) && Number(j.admin_id) !== Number(suspRow.id)),
+      "Ineligible roles/suspended admins must never receive jobs",
+    );
+
+    // 2. Deduplication: calling enqueue again for same paymentId creates 0 new jobs
+    const dupEnq = await enqueueAdminPaymentRequestPushJobs(sql, {
+      paymentId: ngPaymentId,
+      paymentReference: ngPaymentRef,
+      country: "NG",
+      currency: "NGN",
+    });
+    assert.equal(dupEnq.enqueued, 0);
+    assert.equal(dupEnq.skippedDuplicates, 30);
+
+    // 3. Deliver with simulated 410 expiry on fin-11 and transient 503 on fin-12
+    const expiredEp = `${epBase}-fin-11`;
+    const flakyEp = `${epBase}-fin-12`;
+    let failFlaky = true;
+    const deliveredPayloads: Array<{ endpoint: string; payload: Record<string, unknown> }> = [];
+    const mockSender: AdminPushSendFn = async (sub, payloadStr) => {
+      if (sub.endpoint === expiredEp) {
+        const e = new Error("Subscription gone") as Error & { statusCode: number };
+        e.statusCode = 410;
+        throw e;
+      }
+      if (sub.endpoint === flakyEp && failFlaky) {
+        const e = new Error("Gateway timeout") as Error & { statusCode: number };
+        e.statusCode = 503;
+        throw e;
+      }
+      deliveredPayloads.push({
+        endpoint: sub.endpoint,
+        payload: JSON.parse(payloadStr) as Record<string, unknown>,
+      });
+      return { statusCode: 201 };
+    };
+
+    const batch1 = await processAdminPushQueueBatch(sql, testConfig, {
+      paymentId: ngPaymentId,
+      limit: 12, // Small batch limit intentionally forces multi-batch pagination across 30 jobs!
+      maxBatches: 10,
+      sendFn: mockSender,
+    });
+    assert.equal(batch1.sent, 28, "28 healthy devices across 3 paginated batches must succeed");
+    assert.equal(batch1.expired, 1, "410 device must be marked expired");
+    assert.equal(batch1.retried, 1, "503 device must be scheduled for retry");
+    assert.equal(batch1.failed, 0);
+
+    // Verify lock-screen PII protection & unique tag + deep-link actionUrl
+    for (const d of deliveredPayloads) {
+      assert.ok(!String(d.payload.title).includes(ngBuyerEmail));
+      assert.ok(!String(d.payload.body).includes(ngBuyerEmail));
+      assert.equal(d.payload.tag, `admin-payment-${ngPaymentId}`);
+      assert.equal(d.payload.actionUrl, `/payments?ref=${encodeURIComponent(ngPaymentRef)}`);
+    }
+
+    // Verify 410 subscription marked expired in DB
+    const [expSub] = await sql`
+      SELECT status FROM public.admin_push_subscriptions WHERE endpoint = ${expiredEp}
+    `;
+    assert.equal(String(expSub.status), "expired");
+
+    // 4. Advance next_attempt_at on retried 503 job, clear transient failure, and verify automatic retry succeeds
+    failFlaky = false;
+    await sql`
+      UPDATE public.admin_push_jobs
+      SET next_attempt_at = ${new Date(Date.now() - 5000).toISOString()}
+      WHERE payment_id = ${ngPaymentId} AND status = 'pending'
+    `;
+    const retryBatch = await processAdminPushQueueBatch(sql, testConfig, {
+      paymentId: ngPaymentId,
+      sendFn: mockSender,
+    });
+    assert.equal(retryBatch.sent, 1, "Retried 503 job must deliver once transient failure clears");
+
+    // 5. Consecutive US and UK requests produce distinct unique tags (no overwrite)
+    const usReq = await invoke("POST", "/api/v1/online-access/payment-requests", {
+      ip: "203.0.113.102",
+      body: { email: "pg-us-push-buyer@example.com", country: "US", idempotencyKey: "pg-push-us-001" },
+    });
+    const gbReq = await invoke("POST", "/api/v1/online-access/payment-requests", {
+      ip: "203.0.113.103",
+      body: { email: "pg-gb-push-buyer@example.com", country: "GB", idempotencyKey: "pg-push-gb-001" },
+    });
+    assert.equal(usReq.status, 200);
+    assert.equal(gbReq.status, 200);
+    const usPaymentId = Number(usReq.json.paymentId);
+    const gbPaymentId = Number(gbReq.json.paymentId);
+    const [usJob] = await sql`SELECT tag, body, action_url FROM public.admin_push_jobs WHERE payment_id = ${usPaymentId} LIMIT 1`;
+    const [gbJob] = await sql`SELECT tag, body, action_url FROM public.admin_push_jobs WHERE payment_id = ${gbPaymentId} LIMIT 1`;
+    assert.equal(String(usJob.tag), `admin-payment-${usPaymentId}`);
+    assert.equal(String(gbJob.tag), `admin-payment-${gbPaymentId}`);
+    assert.notEqual(String(usJob.tag), String(gbJob.tag));
+    assert.ok(String(usJob.body).includes("United States (USD)"));
+    assert.ok(String(gbJob.body).includes("United Kingdom (GBP)"));
+    assert.ok(!String(usJob.body).includes("pg-us-push-buyer"));
+    assert.ok(!String(gbJob.body).includes("pg-gb-push-buyer"));
+
+    // 6. Test preference update (PATCH /admin/me/push-preferences) & Test Notification delivery
+    const ownerEp1 = `${epBase}-owner-1`;
+    const prefRes = await invoke("PATCH", "/api/v1/admin/me/push-preferences", {
+      admin: ownerAdmin,
+      body: { endpoint: ownerEp1, soundEnabled: false, vibrationEnabled: false },
+    });
+    assert.equal(prefRes.status, 200);
+
+    const devRes = await invoke("GET", "/api/v1/admin/me/push-devices", { admin: ownerAdmin });
+    assert.equal(devRes.status, 200);
+    const matchedDev = (devRes.json.devices as Array<{ endpoint: string; soundEnabled: boolean; vibrationEnabled: boolean }>).find(
+      (d) => d.endpoint === ownerEp1,
+    );
+    assert.ok(matchedDev);
+    assert.equal(matchedDev.soundEnabled, false);
+    assert.equal(matchedDev.vibrationEnabled, false);
+
+    const beforeTestCount = deliveredPayloads.length;
+    const testRes = await sendAdminTestPushNotification(sql, testConfig, ownerAdmin, {
+      endpoint: ownerEp1,
+      sendFn: mockSender,
+    });
+    assert.equal(testRes.ok, true);
+    assert.equal(testRes.sent, 1);
+    assert.equal(deliveredPayloads.length, beforeTestCount + 1);
+    const lastTest = deliveredPayloads[deliveredPayloads.length - 1];
+    assert.equal(lastTest.endpoint, ownerEp1);
+    assert.equal(lastTest.payload.silent, true);
+    assert.deepEqual(lastTest.payload.vibrate, []);
+    assert.equal(lastTest.payload.actionUrl, "/activity");
+
+    // Clean up test push rows
+    await sql`DELETE FROM public.admin_push_jobs`;
+    await sql`DELETE FROM public.admin_push_subscriptions`;
   });
 
 }

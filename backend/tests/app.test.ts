@@ -9,7 +9,7 @@ import {
 import { openDatabase } from "../src/db.js";
 import { hashPassword, tokenHash, type AdminActor } from "../src/auth.js";
 import { generateTotpCode } from "../src/services/mfa.js";
-import { adminSessions, adminUsers, devotionals, emailCampaigns, emailQueue, notificationPreferences, passwordResetCodes, passwordResetRateEvents, users } from "../src/schema.js";
+import { adminPushJobs, adminPushSubscriptions, adminSessions, adminUsers, devotionals, emailCampaigns, emailQueue, notificationPreferences, passwordResetCodes, passwordResetRateEvents, users } from "../src/schema.js";
 import { and, desc, eq } from "drizzle-orm";
 import Database from "better-sqlite3";
 import { readFileSync, readdirSync } from "node:fs";
@@ -5985,4 +5985,303 @@ test("Post-deployment audit: displayed terms reconciliation, idempotent original
     },
   });
   assert.equal(ninth.statusCode, 429);
+});
+
+test("Hardened real-time admin payment push notifications: durable queue, NG/US/UK, >25-device pagination, unique tags, dedupe, 410 expiry, 503 retry, and test push", async () => {
+  const nowIso = new Date().toISOString();
+  const baseEndpoint = "https://fcm.googleapis.com/fcm/send/admin-push-hardening";
+  pushProvider.deliveries.length = 0;
+  pushProvider.expiredEndpoints.clear();
+  pushProvider.transientFailureEndpoints.clear();
+
+  const localStore = openDatabase(databasePath);
+  try {
+    // Ensure clean push subscriptions & jobs for this isolated test
+    localStore.db.delete(adminPushJobs).run();
+    localStore.db.delete(adminPushSubscriptions).run();
+
+    // Create active finance_manager, active content_editor (should NOT receive payment pushes), and suspended finance_manager (should NOT receive)
+    const ownerRow = localStore.db
+      .select()
+      .from(adminUsers)
+      .where(eq(adminUsers.role, "owner"))
+      .get();
+    assert.ok(ownerRow, "Owner admin must exist");
+
+    const [financeAdmin] = localStore.db
+      .insert(adminUsers)
+      .values({
+        name: "Push Finance Mgr",
+        email: `push-finance-${Date.now()}@cossyteens.com`,
+        passwordHash: await hashPassword("FinancePush-Pass-2027!"),
+        role: "finance_manager",
+        status: "active",
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      })
+      .returning()
+      .all();
+
+    const [editorAdmin] = localStore.db
+      .insert(adminUsers)
+      .values({
+        name: "Push Content Editor",
+        email: `push-editor-${Date.now()}@cossyteens.com`,
+        passwordHash: await hashPassword("EditorPush-Pass-2027!"),
+        role: "content_editor",
+        status: "active",
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      })
+      .returning()
+      .all();
+
+    const [suspendedFinance] = localStore.db
+      .insert(adminUsers)
+      .values({
+        name: "Suspended Finance",
+        email: `push-suspended-${Date.now()}@cossyteens.com`,
+        passwordHash: await hashPassword("SuspFinance-Pass-2027!"),
+        role: "finance_manager",
+        status: "suspended",
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      })
+      .returning()
+      .all();
+
+    // Register 28 active subscriptions across owner (16) and finance_manager (12) -> exceeds old 25-device cap!
+    // Plus 1 expired endpoint (410), 1 transient-failure endpoint (503), and 1 each for editor & suspended finance (must be skipped).
+    for (let i = 1; i <= 16; i++) {
+      localStore.db
+        .insert(adminPushSubscriptions)
+        .values({
+          adminId: ownerRow.id,
+          endpoint: `${baseEndpoint}-owner-${i}`,
+          p256dhKey: `BEl62iUYgUivxIkv69yViEuiBIa-Ib9-SkvMeAtA3LFgDzkrxZJjSgSnfckjBJuBkr3qBUYIHBQFLXYp5Nksh${String(i).padStart(2, "0")}`,
+          authKey: `authkey-owner-${String(i).padStart(2, "0")}`,
+          deviceLabel: `Owner Phone ${i}`,
+          paymentAlertsEnabled: true,
+          soundEnabled: i % 2 === 1,
+          vibrationEnabled: i % 3 !== 0,
+          status: "active",
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        })
+        .run();
+    }
+    for (let i = 1; i <= 12; i++) {
+      localStore.db
+        .insert(adminPushSubscriptions)
+        .values({
+          adminId: financeAdmin.id,
+          endpoint: `${baseEndpoint}-fin-${i}`,
+          p256dhKey: `BEl62iUYgUivxIkv69yViEuiBIa-Ib9-SkvMeAtA3LFgDzkrxZJjSgSnfckjBJuBkr3qBUYIHBQFLXYp5Nkfin${String(i).padStart(2, "0")}`,
+          authKey: `authkey-fin-${String(i).padStart(2, "0")}`,
+          deviceLabel: `Finance Phone ${i}`,
+          paymentAlertsEnabled: true,
+          soundEnabled: true,
+          vibrationEnabled: true,
+          status: "active",
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        })
+        .run();
+    }
+
+    // Add ineligible subscriptions (content_editor + suspended finance_manager)
+    const editorEndpoint = `${baseEndpoint}-editor-1`;
+    const suspendedEndpoint = `${baseEndpoint}-suspended-1`;
+    localStore.db
+      .insert(adminPushSubscriptions)
+      .values([
+        {
+          adminId: editorAdmin.id,
+          endpoint: editorEndpoint,
+          p256dhKey: "BEl62iUYgUivxIkv69yViEuiBIa-Ib9-SkvMeAtA3LFgDzkrxZJjSgSnfckjBJuBkr3qBUYIHBQFLXYp5Nked01",
+          authKey: "authkey-editor-01",
+          deviceLabel: "Editor Phone",
+          paymentAlertsEnabled: true,
+          soundEnabled: true,
+          vibrationEnabled: true,
+          status: "active",
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        },
+        {
+          adminId: suspendedFinance.id,
+          endpoint: suspendedEndpoint,
+          p256dhKey: "BEl62iUYgUivxIkv69yViEuiBIa-Ib9-SkvMeAtA3LFgDzkrxZJjSgSnfckjBJuBkr3qBUYIHBQFLXYp5Nksus1",
+          authKey: "authkey-susp-01",
+          deviceLabel: "Suspended Phone",
+          paymentAlertsEnabled: true,
+          soundEnabled: true,
+          vibrationEnabled: true,
+          status: "active",
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        },
+      ])
+      .run();
+
+    // Configure 1 expired endpoint (410) and 1 transient error endpoint (503)
+    const expiredEp = `${baseEndpoint}-fin-11`;
+    const flakyEp = `${baseEndpoint}-fin-12`;
+    pushProvider.expiredEndpoints.add(expiredEp);
+    pushProvider.transientFailureEndpoints.add(flakyEp);
+
+    const postGuestPushReq = (ip: string, payload: Record<string, unknown>) =>
+      app.inject({
+        method: "POST",
+        url: "/api/v1/online-access/payment-requests",
+        remoteAddress: ip,
+        headers: {
+          "x-requested-with": "BalancedLife",
+          origin: "http://localhost:5173",
+        },
+        payload,
+      });
+
+    // 1. Submit Nigeria (NG) payment request
+    const ngEmail = "ng-push-buyer@example.org";
+    const ngRes = await postGuestPushReq("203.0.114.11", {
+      email: ngEmail,
+      country: "NG",
+      idempotencyKey: "push-test-ng-idem-0001",
+    });
+    assert.equal(ngRes.statusCode, 200);
+    const ngBody = ngRes.json();
+    assert.equal(ngBody.status, "awaiting_verification", "Push delivery must never auto-approve payment");
+
+    // 28 eligible active devices total: 26 delivered immediately (>25!), 1 expired (410), 1 queued for retry (503)
+    assert.equal(pushProvider.deliveries.length, 26, "All 26 healthy devices across owner+finance (>25 cap) must receive instant push");
+    assert.ok(
+      pushProvider.deliveries.every((d) => d.endpoint !== editorEndpoint && d.endpoint !== suspendedEndpoint),
+      "Content editors and suspended admins must never receive payment push alerts",
+    );
+    // Lock screen privacy check: ZERO customer email or name in push title/body
+    for (const d of pushProvider.deliveries) {
+      assert.ok(!d.payload.title.includes(ngEmail), "Lock screen title must never leak customer email");
+      assert.ok(!d.payload.body.includes(ngEmail), "Lock screen body must never leak customer email");
+      assert.equal(d.payload.tag, `admin-payment-${ngBody.paymentId}`);
+      assert.equal(d.payload.actionUrl, `/payments?ref=${encodeURIComponent(ngBody.paymentReference)}`);
+    }
+
+    // Verify 410 subscription was automatically marked expired
+    const expiredSubRow = localStore.db
+      .select()
+      .from(adminPushSubscriptions)
+      .where(eq(adminPushSubscriptions.endpoint, expiredEp))
+      .get();
+    assert.equal(expiredSubRow?.status, "expired");
+
+    // Verify 503 job is queued in pending with attempts=1 and future nextAttemptAt
+    const flakySubRow = localStore.db
+      .select()
+      .from(adminPushSubscriptions)
+      .where(eq(adminPushSubscriptions.endpoint, flakyEp))
+      .get();
+    assert.ok(flakySubRow);
+    const flakyJobBefore = localStore.db
+      .select()
+      .from(adminPushJobs)
+      .where(and(eq(adminPushJobs.subscriptionId, flakySubRow.id), eq(adminPushJobs.paymentId, ngBody.paymentId)))
+      .get();
+    assert.equal(flakyJobBefore?.status, "pending");
+    assert.equal(flakyJobBefore?.attempts, 1);
+
+    // 2. Duplicate submission (same idempotencyKey) MUST NOT create duplicate push jobs or deliveries!
+    const dupRes = await postGuestPushReq("203.0.114.11", {
+      email: ngEmail,
+      country: "NG",
+      idempotencyKey: "push-test-ng-idem-0001",
+    });
+    assert.equal(dupRes.statusCode, 200);
+    assert.equal(dupRes.json().reused, true);
+    assert.equal(pushProvider.deliveries.length, 26, "Idempotent retry must not dispatch duplicate pushes");
+
+    // 3. Transient failure recovers -> running worker cycle after backoff delivers the queued job!
+    pushProvider.transientFailureEndpoints.delete(flakyEp);
+    const futureTime = new Date(Date.now() + 120_000);
+    const workerResult = await runNotificationWorkerCycle(localStore, pushProvider, futureTime);
+    assert.equal(workerResult.adminPush.sent, 1, "Worker cycle must automatically retry and deliver transient failure");
+    const flakyJobAfter = localStore.db
+      .select()
+      .from(adminPushJobs)
+      .where(eq(adminPushJobs.id, flakyJobBefore!.id))
+      .get();
+    assert.equal(flakyJobAfter?.status, "sent");
+
+    // 4. Consecutive submissions for US, UK, and NG produce distinct unique notification tags (never overwrite each other)
+    const usCfgRes = await postGuestPushReq("203.0.114.12", {
+      email: "us-push-buyer@example.org",
+      country: "US",
+      idempotencyKey: "push-test-us-idem-0001",
+    });
+    const gbCfgRes = await postGuestPushReq("203.0.114.13", {
+      email: "gb-push-buyer@example.org",
+      country: "GB",
+      idempotencyKey: "push-test-gb-idem-0001",
+    });
+    const ngSecondRes = await postGuestPushReq("203.0.114.14", {
+      email: "ng-second-buyer@example.org",
+      country: "NG",
+      idempotencyKey: "push-test-ng-idem-0002",
+    });
+    assert.equal(ngSecondRes.statusCode, 200);
+    const tagsSeen = new Set(pushProvider.deliveries.map((d) => d.payload.tag));
+    assert.ok(tagsSeen.has(`admin-payment-${ngBody.paymentId}`));
+    assert.ok(tagsSeen.has(`admin-payment-${ngSecondRes.json().paymentId}`));
+    assert.notEqual(ngBody.paymentId, ngSecondRes.json().paymentId);
+    if (usCfgRes.statusCode === 200) {
+      assert.ok(tagsSeen.has(`admin-payment-${usCfgRes.json().paymentId}`));
+    }
+    if (gbCfgRes.statusCode === 200) {
+      assert.ok(tagsSeen.has(`admin-payment-${gbCfgRes.json().paymentId}`));
+    }
+
+    // 5. Admin preference toggle (PATCH /admin/me/push-preferences) + Test Notification button (POST /admin/me/push-test)
+    const targetOwnerEp = `${baseEndpoint}-owner-1`;
+    const prefRes = await send(
+      "PATCH",
+      "/admin/me/push-preferences",
+      { endpoint: targetOwnerEp, soundEnabled: false, vibrationEnabled: false },
+      adminCookie,
+    );
+    assert.equal(prefRes.statusCode, 200);
+
+    const devicesRes = await send("GET", "/admin/me/push-devices", undefined, adminCookie);
+    assert.equal(devicesRes.statusCode, 200);
+    const devicesJson = devicesRes.json();
+    assert.equal(devicesJson.webPush.configured, true);
+    const matchedDevice = (devicesJson.devices as Array<{ endpoint: string; soundEnabled: boolean; vibrationEnabled: boolean }>).find(
+      (d) => d.endpoint === targetOwnerEp,
+    );
+    assert.ok(matchedDevice, "Current device endpoint must be returned for per-device detection");
+    assert.equal(matchedDevice.soundEnabled, false);
+    assert.equal(matchedDevice.vibrationEnabled, false);
+
+    const countBeforeTest = pushProvider.deliveries.length;
+    const testPushRes = await send(
+      "POST",
+      "/admin/me/push-test",
+      { endpoint: targetOwnerEp },
+      adminCookie,
+    );
+    assert.equal(testPushRes.statusCode, 200);
+    assert.equal(testPushRes.json().ok, true);
+    assert.equal(testPushRes.json().sent, 1);
+    assert.equal(pushProvider.deliveries.length, countBeforeTest + 1);
+    const lastDelivery = pushProvider.deliveries[pushProvider.deliveries.length - 1];
+    assert.equal(lastDelivery.endpoint, targetOwnerEp);
+    assert.equal(lastDelivery.payload.silent, true);
+    assert.deepEqual(lastDelivery.payload.vibrate, []);
+    assert.equal(lastDelivery.payload.actionUrl, "/activity");
+
+    // Cleanup subscriptions created by this test so other suites stay clean
+    localStore.db.delete(adminPushJobs).run();
+    localStore.db.delete(adminPushSubscriptions).run();
+  } finally {
+    localStore.sqlite.close();
+  }
 });

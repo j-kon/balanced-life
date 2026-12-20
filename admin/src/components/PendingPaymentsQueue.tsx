@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   AlertCircle,
   CheckCircle2,
@@ -45,17 +45,38 @@ export function PendingPaymentsQueue({
   onUpdated,
   title = "Pending Payments",
   showEmptyState = true,
+  initialReference = "",
 }: {
   items: AdminPendingPaymentItem[];
   onUpdated: () => void;
   title?: string;
   showEmptyState?: boolean;
+  initialReference?: string;
 }) {
   const { hasPermission, toast } = useAdminAuth();
   const { isOnline } = useAdminPwa();
   const canVerify = hasPermission("payments.write");
 
-  const [query, setQuery] = useState("");
+  const [query, setQuery] = useState(initialReference);
+  const [highlightedRef, setHighlightedRef] = useState(initialReference);
+
+  useEffect(() => {
+    const cleanRef = initialReference.trim();
+    if (!cleanRef) return;
+    setQuery(cleanRef);
+    setHighlightedRef(cleanRef);
+    const matching = items.find(
+      (p) => p.paymentReference.toLowerCase() === cleanRef.toLowerCase(),
+    );
+    if (matching) {
+      window.setTimeout(() => {
+        const el = document.querySelector(
+          `[data-testid="pending-payment-card-${matching.paymentReference}"]`,
+        );
+        el?.scrollIntoView({ behavior: "smooth", block: "center" });
+      }, 100);
+    }
+  }, [initialReference, items]);
   const [expandedId, setExpandedId] = useState<number | null>(null);
   const [mode, setMode] = useState<"verify" | "clarify" | "reject">("verify");
   const [txRef, setTxRef] = useState("");
@@ -249,10 +270,15 @@ export function PendingPaymentsQueue({
               minute: "2-digit",
             });
 
+            const isHighlighted =
+              Boolean(highlightedRef) &&
+              p.paymentReference.toLowerCase() === highlightedRef.trim().toLowerCase();
+
             return (
               <article
                 key={p.id}
-                className="admin-payment-card"
+                className={`admin-payment-card${isHighlighted ? " highlighted" : ""}`}
+                data-highlighted={isHighlighted ? "true" : undefined}
                 data-testid={`pending-payment-card-${p.paymentReference}`}
               >
                 <div className="admin-payment-card-top">

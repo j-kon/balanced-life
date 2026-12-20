@@ -3809,7 +3809,7 @@ export async function createGuestOnlineAccessPaymentRequest(
         NULL, 'payments.read', 'payment_request',
         ${notifTitle},
         ${notifBody},
-        '/payments', 'bank_transfer_payment', ${String(created.id)}, ${nowIso}
+        ${`/payments?ref=${encodeURIComponent(paymentReference)}`}, 'bank_transfer_payment', ${String(created.id)}, ${nowIso}
       )
     `;
 

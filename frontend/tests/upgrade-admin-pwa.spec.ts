@@ -229,7 +229,71 @@ async function mockAdminApis(
     }
 
     if (path === "/admin/me/push-devices") {
-      await route.fulfill({ json: { devices: [] } });
+      await route.fulfill({
+        json: {
+          webPush: { configured: true, publicKey: "BEl62iUYgUivxIkv69yViEuiBIa-Ib9-SkvMeAtA3LFgDzkrxZJjSgSnfckjBJuBkr3qBUYIHBQFLXYp5Nksh8U" },
+          queueStats: { pending: 0, sent24h: 4, failed24h: 0 },
+          devices: [
+            {
+              id: 11,
+              endpoint: "https://fcm.googleapis.com/fcm/send/mock-device-1",
+              deviceLabel: "iPhone Safari PWA",
+              paymentAlertsEnabled: true,
+              soundEnabled: true,
+              vibrationEnabled: true,
+              status: "active",
+              lastSuccessAt: "2026-12-17T08:15:00.000Z",
+              createdAt: "2026-12-16T08:00:00.000Z",
+            },
+          ],
+        },
+      });
+      return;
+    }
+
+    if (path === "/admin/me/push-preferences" && req.method() === "PATCH") {
+      await route.fulfill({ json: { ok: true } });
+      return;
+    }
+
+    if (path === "/admin/me/push-test" && req.method() === "POST") {
+      await route.fulfill({
+        json: {
+          ok: true,
+          configured: true,
+          targetedDevices: 1,
+          sent: 1,
+          retried: 0,
+          failed: 0,
+          expired: 0,
+          message: "Test notification delivered to 1 device.",
+        },
+      });
+      return;
+    }
+
+    if (path === "/admin/me/notifications") {
+      await route.fulfill({
+        json: {
+          unreadCount: pendingState.length,
+          items: pendingState.map((p, idx) => ({
+            id: 700 + idx,
+            category: "payment_request",
+            title: "New payment awaiting verification",
+            body: `Online Access (${String(p.paymentCountry)}) request ${String(p.paymentReference)} is awaiting bank verification.`,
+            actionUrl: `/payments?ref=${encodeURIComponent(String(p.paymentReference))}`,
+            entityType: "bank_transfer_payment",
+            entityId: String(p.id),
+            readAt: null,
+            createdAt: String(p.createdAt || "2026-12-17T08:00:00.000Z"),
+          })),
+        },
+      });
+      return;
+    }
+
+    if (path === "/admin/me/notifications/read" && req.method() === "POST") {
+      await route.fulfill({ json: { ok: true } });
       return;
     }
 
@@ -271,8 +335,12 @@ test.describe("Admin Mobile-First Redesign, Pending Queue, Team Management & PWA
     const swText = await swRes.text();
     // Verify service worker explicitly bypasses /api/* and never caches authenticated responses or queues offline mutations
     expect(swText).toContain('url.pathname.startsWith("/api/")');
-    expect(swText).toContain("balanced-admin-public-v1");
+    expect(swText).toContain("balanced-admin-public-v2");
     expect(swText).toContain("PUBLIC_STATIC_ASSETS");
+    expect(swText).toContain("ADMIN_PUSH_RECEIVED");
+    expect(swText).toContain("ADMIN_NOTIFICATION_NAVIGATE");
+    expect(swText).toContain("renotify: true");
+    expect(swText).toContain("admin-payment-");
     expect(swText).not.toContain("BackgroundSync");
     expect(swText).toContain("c.put");
   });
@@ -438,5 +506,314 @@ test.describe("Admin Mobile-First Redesign, Pending Queue, Team Management & PWA
     );
     expect(overflow).toBe(false);
     await ctx.close();
+  });
+
+  test("Notification bell, dashboard pending badge, ?ref= deep-link, auth preservation, and mobile push alert controls", async ({
+    browser,
+  }) => {
+    // 1. Unauthenticated deep-link from a push notification preserves ?next=/payments?ref=... and returns after login
+    const unauthCtx = await browser.newContext({
+      viewport: { width: 390, height: 844 },
+      serviceWorkers: "block",
+    });
+    const unauthPage = await unauthCtx.newPage();
+    let loggedIn = false;
+    const pendingForAuth = structuredClone(MOCK_PENDING_PAYMENTS) as Array<Record<string, unknown>>;
+    await unauthPage.route("**/api/v1/admin/**", async (route) => {
+      const req = route.request();
+      const path = new URL(req.url()).pathname.replace("/api/v1", "");
+      if (path === "/admin/auth/me") {
+        await route.fulfill({
+          json: {
+            admin: loggedIn ? MOCK_ADMIN : null,
+            mfaEnrollmentRequired: false,
+            mfaChallengeRequired: false,
+            unusedRecoveryCodesCount: 0,
+            idleTimeoutMinutes: 60,
+          },
+        });
+        return;
+      }
+      if (path === "/admin/auth/login" && req.method() === "POST") {
+        loggedIn = true;
+        await route.fulfill({ json: { admin: MOCK_ADMIN, nextStep: "dashboard" } });
+        return;
+      }
+      if (path === "/admin/overview") {
+        await route.fulfill({
+          json: {
+            metrics: {
+              readers: 42,
+              activeOnlineReaders: 18,
+              activeMemberships: 0,
+              digitalEditionsSold: 15,
+              pendingDigitalPurchases: pendingForAuth.length,
+              paymentsAwaitingVerification: pendingForAuth.length,
+              paymentsVerifiedToday: 3,
+              verifiedRevenueByCurrency: { NGN: 5250000, USD: 1500, GBP: 800 },
+              published: 365,
+              drafts: 0,
+              approvedReadings: 365,
+              needsRevisionReadings: 0,
+              completions: 120,
+              bookmarks: 40,
+              subscriptionRevenueKobo: 0,
+              digitalRevenueKobo: 5250000,
+              verifiedRevenueKobo: 5250000,
+              openInquiries: 0,
+              bulkOrderInquiries: 0,
+              openBulkOrders: 0,
+            },
+            pendingPayments: pendingForAuth,
+            recentPaymentActivity: pendingForAuth,
+            users: [],
+            devotionals: [],
+            themes: [],
+            plans: [],
+            payments: [],
+            digitalPurchases: [],
+            printedOrders: [],
+            bulkOrders: [],
+            inquiries: [],
+            engagement: [],
+            audit: [],
+            operationalAlerts: [],
+            settings: {
+              siteTitle: "The Balanced Life Devotional",
+              organizationName: "Cossy Teens Consult Enterprises",
+              bankTransferEnabled: true,
+            },
+            paymentsConfig: { configured: true, provider: "bank_transfer" },
+          },
+        });
+        return;
+      }
+      if (path === "/admin/me/notifications") {
+        await route.fulfill({ json: { unreadCount: 0, items: [] } });
+        return;
+      }
+      await route.fulfill({ json: {} });
+    });
+
+    await unauthPage.goto(`${ADMIN_URL}/payments?ref=BLT-DIG-20261217-US02`);
+    await expect(unauthPage).toHaveURL(/\/login\?next=%2Fpayments%3Fref%3DBLT-DIG-20261217-US02/);
+    await unauthPage.locator('input[name="email"]').fill("owner@cossyteens.com");
+    await unauthPage.locator('input[name="password"]').fill("Admin-Strong-Pass-2027!");
+    await unauthPage.getByRole("button", { name: /^Sign In$/i }).click();
+    await expect(unauthPage).toHaveURL(/\/payments\?ref=BLT-DIG-20261217-US02/);
+    const highlightedUsCard = unauthPage.getByTestId("pending-payment-card-BLT-DIG-20261217-US02");
+    await expect(highlightedUsCard).toBeVisible();
+    await expect(highlightedUsCard).toHaveAttribute("data-highlighted", "true");
+    await unauthCtx.close();
+
+    // 2. Authenticated Dashboard pending badge, Notification Bell unread count & popover, and Activity push controls
+    const ctx = await browser.newContext({
+      viewport: { width: 390, height: 844 },
+      serviceWorkers: "block",
+    });
+    const page = await ctx.newPage();
+    const pendingState = structuredClone(MOCK_PENDING_PAYMENTS) as Array<Record<string, unknown>>;
+    await mockAdminApis(page, pendingState);
+
+    await page.goto(`${ADMIN_URL}/dashboard`);
+    await expect(page.getByTestId("dashboard-pending-payment-badge")).toBeVisible();
+    await expect(page.getByTestId("dashboard-pending-payment-count")).toContainText("2 pending payments");
+
+    const bell = page.getByTestId("admin-notification-bell");
+    await expect(bell).toBeVisible();
+    await expect(page.getByTestId("admin-notification-bell-badge")).toHaveText("2");
+
+    await bell.click();
+    const popover = page.getByTestId("admin-notification-popover");
+    await expect(popover).toBeVisible();
+    await popover.getByText(/BLT-DIG-20261217-NG01/i).first().click();
+    await expect(page).toHaveURL(/\/payments\?ref=BLT-DIG-20261217-NG01/);
+    const highlightedNgCard = page.getByTestId("pending-payment-card-BLT-DIG-20261217-NG01");
+    await expect(highlightedNgCard).toBeVisible();
+    await expect(highlightedNgCard).toHaveAttribute("data-highlighted", "true");
+
+    // 3. Activity & Security push controls: current device status, sound/vibration toggles, Test Notification, iPhone/Android guides
+    await page.goto(`${ADMIN_URL}/activity`);
+    await expect(page.getByTestId("admin-pwa-settings-card")).toBeVisible();
+    await expect(page.getByTestId("push-current-device-status")).toBeVisible();
+    await expect(page.getByTestId("push-install-guide-cards")).toBeVisible();
+    await expect(page.getByText(/iPhone Setup/i)).toBeVisible();
+    await expect(page.getByText(/Android Setup/i)).toBeVisible();
+
+    await page.getByTestId("push-sound-toggle").uncheck();
+    await expect(page.getByTestId("push-sound-toggle")).not.toBeChecked();
+    await page.getByTestId("push-vibration-toggle").uncheck();
+    await expect(page.getByTestId("push-vibration-toggle")).not.toBeChecked();
+
+    await page.getByTestId("push-test-button").click();
+    await expect(page.getByTestId("push-test-result")).toContainText(/Test notification delivered to 1 device/i);
+
+    const overflow = await page.evaluate(
+      () => document.documentElement.scrollWidth > window.innerWidth + 1,
+    );
+    expect(overflow).toBe(false);
+    await ctx.close();
+  });
+
+  test("Admin Service Worker executes foreground, background/closed-app push, consecutive unique tags, and notificationclick navigation", async ({
+    request,
+  }) => {
+    const swRes = await request.get(`${ADMIN_URL}/sw.js`);
+    expect(swRes.status()).toBe(200);
+    const swCode = await swRes.text();
+
+    // Execute admin/public/sw.js in an isolated simulated ServiceWorkerGlobalScope
+    const listeners = new Map<string, (event: unknown) => void>();
+    const shownNotifications: Array<{ title: string; options: Record<string, unknown> }> = [];
+    const openedWindows: string[] = [];
+    const clientMessages: Array<unknown> = [];
+    const navigatedUrls: string[] = [];
+    let openClients: Array<{
+      url: string;
+      focus: () => Promise<void>;
+      navigate: (u: string) => Promise<void>;
+      postMessage: (m: unknown) => void;
+    }> = [];
+
+    const mockSelf = {
+      location: { origin: "https://balanced-life-admin.pages.dev" },
+      registration: {
+        active: true,
+        showNotification: async (title: string, options: Record<string, unknown>) => {
+          shownNotifications.push({ title, options });
+        },
+      },
+      clients: {
+        claim: async () => {},
+        matchAll: async () => openClients,
+        openWindow: async (url: string) => {
+          openedWindows.push(url);
+          return null;
+        },
+      },
+      skipWaiting: async () => {},
+      addEventListener: (type: string, fn: (event: unknown) => void) => {
+        listeners.set(type, fn);
+      },
+    };
+
+    const runSw = new Function("self", "caches", "fetch", "Response", "URL", swCode);
+    runSw(mockSelf, {}, async () => ({ ok: true }), Response, URL);
+
+    const pushHandler = listeners.get("push");
+    const clickHandler = listeners.get("notificationclick");
+    expect(typeof pushHandler).toBe("function");
+    expect(typeof clickHandler).toBe("function");
+
+    const dispatchPush = async (dataObj: Record<string, unknown>) => {
+      let pending: Promise<unknown> = Promise.resolve();
+      pushHandler!({
+        data: { json: () => dataObj },
+        waitUntil: (p: Promise<unknown>) => {
+          pending = p;
+        },
+      });
+      await pending;
+    };
+
+    const dispatchClick = async (actionUrl: string) => {
+      let pending: Promise<unknown> = Promise.resolve();
+      let closed = false;
+      clickHandler!({
+        notification: {
+          close: () => {
+            closed = true;
+          },
+          data: { actionUrl },
+        },
+        waitUntil: (p: Promise<unknown>) => {
+          pending = p;
+        },
+      });
+      await pending;
+      return closed;
+    };
+
+    // 1. Closed-app / background push (0 open clients) for two consecutive payments -> unique tags, no overwrite
+    openClients = [];
+    await dispatchPush({
+      title: "New Payment Awaiting Verification",
+      body: "A Nigeria (NGN) Online Access bank transfer request is awaiting verification.",
+      actionUrl: "/payments?ref=BLT-DIG-20261220-AA11",
+      tag: "admin-payment-901",
+      soundEnabled: true,
+      vibrationEnabled: true,
+      vibrate: [180, 90, 180],
+      silent: false,
+    });
+    await dispatchPush({
+      title: "New Payment Awaiting Verification",
+      body: "A United States (USD) Online Access bank transfer request is awaiting verification.",
+      actionUrl: "/payments?ref=BLT-DIG-20261220-BB22",
+      tag: "admin-payment-902",
+      soundEnabled: false,
+      vibrationEnabled: false,
+      vibrate: [],
+      silent: true,
+    });
+    expect(shownNotifications.length).toBe(2);
+    expect(shownNotifications[0].options.tag).toBe("admin-payment-901");
+    expect(shownNotifications[1].options.tag).toBe("admin-payment-902");
+    expect(shownNotifications[0].options.vibrate).toEqual([180, 90, 180]);
+    expect(shownNotifications[0].options.silent).toBe(false);
+    expect(shownNotifications[1].options.vibrate).toBeUndefined();
+    expect(shownNotifications[1].options.silent).toBe(true);
+
+    // Tapping notification while app is closed -> opens /payments?ref=...
+    const closed1 = await dispatchClick("/payments?ref=BLT-DIG-20261220-AA11");
+    expect(closed1).toBe(true);
+    expect(openedWindows).toEqual(["/payments?ref=BLT-DIG-20261220-AA11"]);
+
+    // Malicious external actionUrl is sanitized back to /payments
+    await dispatchClick("https://evil.example/steal");
+    expect(openedWindows[1]).toBe("/payments");
+
+    // 2. Foreground push (open admin window client) -> broadcasts ADMIN_PUSH_RECEIVED + focuses/navigates on click
+    let focused = false;
+    openClients = [
+      {
+        url: "https://balanced-life-admin.pages.dev/dashboard",
+        focus: async () => {
+          focused = true;
+        },
+        navigate: async (u: string) => {
+          navigatedUrls.push(u);
+        },
+        postMessage: (m: unknown) => {
+          clientMessages.push(m);
+        },
+      },
+    ];
+    await dispatchPush({
+      title: "New Payment Awaiting Verification",
+      body: "A United Kingdom (GBP) Online Access bank transfer request is awaiting verification.",
+      actionUrl: "/payments?ref=BLT-DIG-20261220-CC33",
+      tag: "admin-payment-903",
+      soundEnabled: true,
+      vibrationEnabled: true,
+    });
+    expect(
+      clientMessages.some(
+        (m) => (m as { type?: string }).type === "ADMIN_PUSH_RECEIVED",
+      ),
+    ).toBe(true);
+
+    await dispatchClick("/payments?ref=BLT-DIG-20261220-CC33");
+    expect(focused).toBe(true);
+    expect(navigatedUrls).toContain("/payments?ref=BLT-DIG-20261220-CC33");
+    expect(
+      clientMessages.some(
+        (m) =>
+          (m as { type?: string; actionUrl?: string }).type ===
+            "ADMIN_NOTIFICATION_NAVIGATE" &&
+          (m as { actionUrl?: string }).actionUrl ===
+            "/payments?ref=BLT-DIG-20261220-CC33",
+      ),
+    ).toBe(true);
   });
 });

@@ -1,10 +1,11 @@
-import { useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { NavLink, useLocation, useNavigate } from "react-router-dom";
 import {
   Activity,
   Bell,
   BookOpen,
   Building2,
+  CheckCheck,
   ChevronRight,
   CreditCard,
   Download,
@@ -24,12 +25,26 @@ import {
   Users,
   X,
 } from "lucide-react";
+import { api } from "../api";
 import { AdminBrand } from "../components/Common";
 import { useAdminAuth } from "../context/AdminAuthContext";
 import { useTheme } from "../context/ThemeContext";
 import { useAdminPwa } from "../components/AdminPwaManager";
+import { sanitizeAdminReturnPath } from "../utils/adminPwa";
 import type { AdminPermission } from "../types";
 import type { AdminSectionId } from "../pages/AdminTypes";
+
+type AdminBellNotificationItem = {
+  id: number;
+  category: string;
+  title: string;
+  body: string;
+  actionUrl: string;
+  entityType: string;
+  entityId: string;
+  readAt: string | null;
+  createdAt: string;
+};
 
 export type AdminNavRoute = {
   id: AdminSectionId;
@@ -172,10 +187,90 @@ export function AdminShell({
 }) {
   const { admin, hasPermission, logout } = useAdminAuth();
   const { preference, resolvedTheme, cyclePreference } = useTheme();
-  const { isStandalone, promptInstall, openInstallGuide } = useAdminPwa();
+  const { isOnline, isStandalone, promptInstall, openInstallGuide } = useAdminPwa();
   const location = useLocation();
   const navigate = useNavigate();
   const [moreOpen, setMoreOpen] = useState(false);
+  const [bellOpen, setBellOpen] = useState(false);
+  const [bellItems, setBellItems] = useState<AdminBellNotificationItem[]>([]);
+  const [bellUnread, setBellUnread] = useState(0);
+  const [bellBusy, setBellBusy] = useState(false);
+  const bellRef = useRef<HTMLDivElement | null>(null);
+
+  const loadBellNotifications = useCallback(async () => {
+    if (!admin) return;
+    try {
+      const res = await api<{
+        unreadCount: number;
+        items: AdminBellNotificationItem[];
+      }>("/admin/me/notifications");
+      setBellItems(res.items || []);
+      setBellUnread(Number(res.unreadCount || 0));
+    } catch {
+      // Ignore transient network errors
+    }
+  }, [admin]);
+
+  useEffect(() => {
+    void loadBellNotifications();
+    if (!isOnline) return;
+    const timer = window.setInterval(() => {
+      void loadBellNotifications();
+    }, 30_000);
+    const onPushReceived = () => {
+      void loadBellNotifications();
+    };
+    window.addEventListener("bl-admin-push-received", onPushReceived);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("bl-admin-push-received", onPushReceived);
+    };
+  }, [loadBellNotifications, isOnline]);
+
+  useEffect(() => {
+    if (!bellOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setBellOpen(false);
+    };
+    const onClickOutside = (e: MouseEvent) => {
+      if (bellRef.current && !bellRef.current.contains(e.target as Node)) {
+        setBellOpen(false);
+      }
+    };
+    document.addEventListener("keydown", onKeyDown);
+    document.addEventListener("mousedown", onClickOutside);
+    return () => {
+      document.removeEventListener("keydown", onKeyDown);
+      document.removeEventListener("mousedown", onClickOutside);
+    };
+  }, [bellOpen]);
+
+  const markBellItemReadAndOpen = async (item: AdminBellNotificationItem) => {
+    setBellOpen(false);
+    if (!item.readAt) {
+      setBellItems((prev) =>
+        prev.map((n) => (n.id === item.id ? { ...n, readAt: new Date().toISOString() } : n)),
+      );
+      setBellUnread((c) => Math.max(0, c - 1));
+      api("/admin/me/notifications/read", { id: item.id }).catch(() => {});
+    }
+    navigate(sanitizeAdminReturnPath(item.actionUrl || "/payments"));
+  };
+
+  const markAllBellRead = async () => {
+    if (bellUnread === 0) return;
+    setBellBusy(true);
+    try {
+      await api("/admin/me/notifications/read", {});
+      const nowIso = new Date().toISOString();
+      setBellItems((prev) => prev.map((n) => ({ ...n, readAt: n.readAt || nowIso })));
+      setBellUnread(0);
+    } catch {
+      // ignore
+    } finally {
+      setBellBusy(false);
+    }
+  };
 
   const visibleRoutes = ADMIN_NAV_ROUTES.filter(
     (r) => !r.requiredPermission || hasPermission(r.requiredPermission),
@@ -208,6 +303,134 @@ export function AdminShell({
               <Shield size={13} aria-hidden="true" />
               {admin?.role.replace(/_/g, " ")}
             </span>
+            <div className="admin-bell-wrap" ref={bellRef}>
+              <button
+                type="button"
+                className="icon-button admin-bell-btn"
+                data-testid="admin-notification-bell"
+                aria-label={
+                  bellUnread > 0
+                    ? `Notifications (${bellUnread} unread)`
+                    : "Notifications (no unread alerts)"
+                }
+                aria-expanded={bellOpen}
+                aria-haspopup="dialog"
+                onClick={() => {
+                  setBellOpen((open) => {
+                    const next = !open;
+                    if (next) void loadBellNotifications();
+                    return next;
+                  });
+                }}
+              >
+                <Bell size={17} aria-hidden="true" />
+                {bellUnread > 0 && (
+                  <span
+                    className="admin-bell-badge"
+                    data-testid="admin-notification-bell-badge"
+                  >
+                    {bellUnread > 99 ? "99+" : bellUnread}
+                  </span>
+                )}
+              </button>
+
+              {bellOpen && (
+                <div
+                  className="admin-bell-popover"
+                  role="dialog"
+                  aria-label="Admin notifications"
+                  data-testid="admin-notification-popover"
+                >
+                  <div className="admin-bell-popover-head">
+                    <strong>
+                      Alerts {bellUnread > 0 ? `(${bellUnread} unread)` : ""}
+                    </strong>
+                    <div className="actions" style={{ gap: 6 }}>
+                      {bellUnread > 0 && (
+                        <button
+                          type="button"
+                          className="text-link"
+                          style={{ fontSize: "0.78rem", display: "inline-flex", alignItems: "center", gap: 4 }}
+                          disabled={bellBusy}
+                          onClick={() => void markAllBellRead()}
+                        >
+                          <CheckCheck size={14} aria-hidden="true" /> Mark all read
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="icon-button"
+                        style={{ width: 28, height: 28 }}
+                        aria-label="Close notifications"
+                        onClick={() => setBellOpen(false)}
+                      >
+                        <X size={15} aria-hidden="true" />
+                      </button>
+                    </div>
+                  </div>
+
+                  {bellItems.length === 0 ? (
+                    <div className="admin-bell-empty">
+                      No payment or security alerts yet.
+                    </div>
+                  ) : (
+                    <div className="admin-bell-list">
+                      {bellItems.slice(0, 12).map((item) => (
+                        <button
+                          key={item.id}
+                          type="button"
+                          className={`admin-bell-item${item.readAt ? "" : " unread"}`}
+                          onClick={() => void markBellItemReadAndOpen(item)}
+                        >
+                          <div className="admin-bell-item-top">
+                            <strong>{item.title}</strong>
+                            {!item.readAt && (
+                              <span className="admin-bell-dot" aria-label="Unread" />
+                            )}
+                          </div>
+                          <p>{item.body}</p>
+                          <small className="muted">
+                            {new Date(item.createdAt).toLocaleString("en-GB", {
+                              day: "2-digit",
+                              month: "short",
+                              hour: "2-digit",
+                              minute: "2-digit",
+                            })}
+                          </small>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+
+                  <div className="admin-bell-popover-foot">
+                    <button
+                      type="button"
+                      className="text-link"
+                      style={{ fontSize: "0.8rem" }}
+                      onClick={() => {
+                        setBellOpen(false);
+                        navigate("/activity#push-alerts");
+                      }}
+                    >
+                      Push Alert &amp; Device Settings
+                    </button>
+                    {hasPermission("payments.read") && (
+                      <button
+                        type="button"
+                        className="text-link"
+                        style={{ fontSize: "0.8rem" }}
+                        onClick={() => {
+                          setBellOpen(false);
+                          navigate("/payments");
+                        }}
+                      >
+                        Open Payments
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
             <button
               type="button"
               className="icon-button"

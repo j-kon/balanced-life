@@ -1033,10 +1033,52 @@ export const adminPushSubscriptions = sqliteTable("admin_push_subscriptions", {
   paymentAlertsEnabled: integer("payment_alerts_enabled", { mode: "boolean" })
     .notNull()
     .default(true),
+  soundEnabled: integer("sound_enabled", { mode: "boolean" })
+    .notNull()
+    .default(true),
+  vibrationEnabled: integer("vibration_enabled", { mode: "boolean" })
+    .notNull()
+    .default(true),
   status: text("status").notNull().default("active"),
   failureCount: integer("failure_count").notNull().default(0),
   lastError: text("last_error").notNull().default(""),
   lastSuccessAt: text("last_success_at"),
+  createdAt: text("created_at").notNull(),
+  updatedAt: text("updated_at").notNull(),
+});
+
+export const adminPushJobs = sqliteTable("admin_push_jobs", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  dedupeKey: text("dedupe_key").notNull().unique(),
+  eventType: text("event_type").notNull().default("payment_request"),
+  paymentId: integer("payment_id").references(() => bankTransferPayments.id, {
+    onDelete: "set null",
+  }),
+  paymentReference: text("payment_reference").notNull().default(""),
+  adminId: integer("admin_id")
+    .notNull()
+    .references(() => adminUsers.id, { onDelete: "cascade" }),
+  subscriptionId: integer("subscription_id")
+    .notNull()
+    .references(() => adminPushSubscriptions.id, { onDelete: "cascade" }),
+  title: text("title").notNull(),
+  body: text("body").notNull(),
+  actionUrl: text("action_url").notNull().default("/payments"),
+  tag: text("tag").notNull(),
+  soundEnabled: integer("sound_enabled", { mode: "boolean" })
+    .notNull()
+    .default(true),
+  vibrationEnabled: integer("vibration_enabled", { mode: "boolean" })
+    .notNull()
+    .default(true),
+  status: text("status").notNull().default("pending"),
+  attempts: integer("attempts").notNull().default(0),
+  maxAttempts: integer("max_attempts").notNull().default(5),
+  nextAttemptAt: text("next_attempt_at").notNull(),
+  lockedUntil: text("locked_until"),
+  lastStatusCode: integer("last_status_code"),
+  lastError: text("last_error").notNull().default(""),
+  sentAt: text("sent_at"),
   createdAt: text("created_at").notNull(),
   updatedAt: text("updated_at").notNull(),
 });

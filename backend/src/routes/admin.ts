@@ -75,6 +75,7 @@ import {
   previewNotificationCampaign,
   runNotificationWorkerCycle,
   searchNotificationReaders,
+  sendAdminTestPushNotificationLocal,
   type WebPushProvider,
 } from "../services/notifications.js";
 import type { ReaderAudienceSegment } from "../services/access.js";
@@ -3760,22 +3761,39 @@ export function registerAdminRoutes(
 
   app.get(prefix + "/admin/me/push-devices", async (req) => {
     const admin = requireAdmin(req);
+    const since24h = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
     const devices = db
       .select()
       .from(s.adminPushSubscriptions)
       .where(and(eq(s.adminPushSubscriptions.adminId, admin.id), eq(s.adminPushSubscriptions.status, "active")))
       .orderBy(desc(s.adminPushSubscriptions.id))
       .all();
+    const jobs = db
+      .select()
+      .from(s.adminPushJobs)
+      .where(eq(s.adminPushJobs.adminId, admin.id))
+      .all();
+    const pending = jobs.filter((j) => j.status === "pending" || j.status === "processing").length;
+    const sent24h = jobs.filter((j) => j.status === "sent" && j.sentAt && j.sentAt >= since24h).length;
+    const failed24h = jobs.filter(
+      (j) => (j.status === "failed" || j.status === "expired") && j.updatedAt >= since24h,
+    ).length;
     return {
       webPush: {
         configured: Boolean(pushProvider?.configured),
         publicKey: pushProvider?.publicKey || null,
       },
+      queueStats: { pending, sent24h, failed24h },
       devices: devices.map((d) => ({
         id: d.id,
+        endpoint: d.endpoint,
         deviceLabel: d.deviceLabel || "Admin Device",
         paymentAlertsEnabled: Boolean(d.paymentAlertsEnabled),
+        soundEnabled: d.soundEnabled !== false,
+        vibrationEnabled: d.vibrationEnabled !== false,
         status: d.status,
+        failureCount: Number(d.failureCount || 0),
+        lastError: d.lastError || "",
         lastSuccessAt: d.lastSuccessAt,
         createdAt: d.createdAt,
       })),
@@ -3790,6 +3808,8 @@ export function registerAdminRoutes(
         keys: z.object({ p256dh: z.string().min(16).max(512), auth: z.string().min(8).max(256) }),
         deviceLabel: z.string().trim().max(120).optional(),
         paymentAlertsEnabled: z.boolean().optional().default(true),
+        soundEnabled: z.boolean().optional().default(true),
+        vibrationEnabled: z.boolean().optional().default(true),
       })
       .parse(req.body || {});
     const nowIso = new Date().toISOString();
@@ -3804,7 +3824,11 @@ export function registerAdminRoutes(
         userAgent: ua,
         deviceLabel: data.deviceLabel || "Admin Device",
         paymentAlertsEnabled: data.paymentAlertsEnabled,
+        soundEnabled: data.soundEnabled,
+        vibrationEnabled: data.vibrationEnabled,
         status: "active",
+        failureCount: 0,
+        lastError: "",
         createdAt: nowIso,
         updatedAt: nowIso,
       })
@@ -3816,7 +3840,11 @@ export function registerAdminRoutes(
           authKey: data.keys.auth,
           deviceLabel: data.deviceLabel || "Admin Device",
           paymentAlertsEnabled: data.paymentAlertsEnabled,
+          soundEnabled: data.soundEnabled,
+          vibrationEnabled: data.vibrationEnabled,
           status: "active",
+          failureCount: 0,
+          lastError: "",
           updatedAt: nowIso,
         },
       })
@@ -3826,11 +3854,61 @@ export function registerAdminRoutes(
       ok: true,
       device: {
         id: saved.id,
+        endpoint: saved.endpoint,
         deviceLabel: saved.deviceLabel,
         paymentAlertsEnabled: Boolean(saved.paymentAlertsEnabled),
+        soundEnabled: saved.soundEnabled !== false,
+        vibrationEnabled: saved.vibrationEnabled !== false,
         status: saved.status,
       },
     };
+  });
+
+  app.patch(prefix + "/admin/me/push-preferences", async (req) => {
+    const admin = requireAdmin(req);
+    const data = z
+      .object({
+        endpoint: z.string().trim().max(2048).optional(),
+        paymentAlertsEnabled: z.boolean().optional(),
+        soundEnabled: z.boolean().optional(),
+        vibrationEnabled: z.boolean().optional(),
+      })
+      .parse(req.body || {});
+    const nowIso = new Date().toISOString();
+    const patch: Record<string, unknown> = { updatedAt: nowIso };
+    if (typeof data.paymentAlertsEnabled === "boolean") {
+      patch.paymentAlertsEnabled = data.paymentAlertsEnabled;
+    }
+    if (typeof data.soundEnabled === "boolean") {
+      patch.soundEnabled = data.soundEnabled;
+    }
+    if (typeof data.vibrationEnabled === "boolean") {
+      patch.vibrationEnabled = data.vibrationEnabled;
+    }
+    const whereClause = data.endpoint
+      ? and(
+          eq(s.adminPushSubscriptions.adminId, admin.id),
+          eq(s.adminPushSubscriptions.endpoint, data.endpoint),
+          eq(s.adminPushSubscriptions.status, "active"),
+        )
+      : and(
+          eq(s.adminPushSubscriptions.adminId, admin.id),
+          eq(s.adminPushSubscriptions.status, "active"),
+        );
+    db.update(s.adminPushSubscriptions).set(patch).where(whereClause).run();
+    return { ok: true };
+  });
+
+  app.post(prefix + "/admin/me/push-test", async (req) => {
+    const admin = requireAdmin(req);
+    const data = z
+      .object({
+        endpoint: z.string().trim().max(2048).optional(),
+      })
+      .parse(req.body || {});
+    return sendAdminTestPushNotificationLocal(store, pushProvider, admin, {
+      endpoint: data.endpoint,
+    });
   });
 
   app.post(prefix + "/admin/me/push-unsubscribe", async (req) => {

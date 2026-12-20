@@ -206,6 +206,39 @@ export function DashboardOverview({
 
   return (
     <div className="stack">
+      {/* Prominent Pending Payment Badge Bar */}
+      {(canPayments || canDigital) && (
+        <div
+          className={`panel admin-pending-banner${awaitingCount > 0 ? " has-pending" : ""}`}
+          role="region"
+          aria-label="Pending payment status"
+          data-testid="dashboard-pending-payment-badge"
+        >
+          <div className="admin-pending-banner-copy">
+            <span
+              className={`admin-pending-count-pill${awaitingCount > 0 ? " active" : ""}`}
+              data-testid="dashboard-pending-payment-count"
+            >
+              <Clock size={14} aria-hidden="true" />
+              {awaitingCount} pending {awaitingCount === 1 ? "payment" : "payments"}
+            </span>
+            <span className="muted" style={{ fontSize: "0.86rem" }}>
+              {awaitingCount > 0
+                ? "Bank transfer requests awaiting verification before Online Access is activated."
+                : "All Online Access bank transfer requests are verified."}
+            </span>
+          </div>
+          <button
+            type="button"
+            className={`button small${awaitingCount > 0 ? "" : " outline"}`}
+            onClick={() => onNavigate("Payments")}
+          >
+            <CreditCard size={15} aria-hidden="true" />
+            {awaitingCount > 0 ? "Review Pending Payments" : "Open Payments"}
+          </button>
+        </div>
+      )}
+
       {/* Pending Ownership Transfer Alert Banner */}
       {pendingTransfer && (
         <div

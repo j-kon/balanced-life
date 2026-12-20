@@ -4,7 +4,7 @@
  * - NEVER caches /api/*, authenticated HTML pages, payment records, customer data, or admin profiles.
  * - NEVER queues offline payment approvals or mutations for background replay.
  */
-const CACHE_NAME = "balanced-admin-public-v1";
+const CACHE_NAME = "balanced-admin-public-v2";
 const OFFLINE_URL = "/offline";
 const PUBLIC_STATIC_ASSETS = [
   "/icon.svg",
@@ -57,6 +57,9 @@ const OFFLINE_HTML = `<!doctype html>
 
 function sanitizeAdminActionUrl(rawUrl) {
   if (typeof rawUrl !== "string" || !rawUrl.startsWith("/") || rawUrl.startsWith("//")) {
+    return "/payments";
+  }
+  if (/[\s<>'"\\]/.test(rawUrl)) {
     return "/payments";
   }
   const clean = rawUrl.split(/[?#]/)[0];
@@ -146,34 +149,90 @@ self.addEventListener("fetch", (event) => {
 });
 
 self.addEventListener("push", (event) => {
+  // Unique fallback tag so consecutive payment notifications never overwrite one another
+  const uniqueFallbackTag = "admin-payment-" + Date.now();
   let payload = {
     title: "New Payment Awaiting Verification",
     body: "Open Balanced Life Admin to review pending bank transfers.",
     actionUrl: "/payments",
-    tag: "admin-payment-request",
+    tag: uniqueFallbackTag,
+    eventType: "payment_request",
+    soundEnabled: true,
+    vibrationEnabled: true,
+    vibrate: [180, 90, 180],
+    silent: false,
   };
   try {
     if (event.data) {
       const parsed = event.data.json();
+      const soundEnabled = parsed.soundEnabled !== false && parsed.silent !== true;
+      const vibrationEnabled = parsed.vibrationEnabled !== false;
+      const vibratePattern = Array.isArray(parsed.vibrate)
+        ? parsed.vibrate.filter((n) => typeof n === "number" && n >= 0 && n <= 1000).slice(0, 6)
+        : vibrationEnabled
+          ? [180, 90, 180]
+          : [];
       payload = {
-        title: typeof parsed.title === "string" ? parsed.title.slice(0, 120) : payload.title,
-        body: typeof parsed.body === "string" ? parsed.body.slice(0, 200) : payload.body,
+        title: typeof parsed.title === "string" && parsed.title.trim() ? parsed.title.slice(0, 120) : payload.title,
+        body: typeof parsed.body === "string" && parsed.body.trim() ? parsed.body.slice(0, 200) : payload.body,
         actionUrl: sanitizeAdminActionUrl(parsed.actionUrl),
-        tag: typeof parsed.tag === "string" ? parsed.tag.slice(0, 64) : payload.tag,
+        tag: typeof parsed.tag === "string" && parsed.tag.trim() ? parsed.tag.slice(0, 80) : uniqueFallbackTag,
+        eventType: typeof parsed.eventType === "string" ? parsed.eventType : "payment_request",
+        soundEnabled,
+        vibrationEnabled,
+        vibrate: vibratePattern,
+        silent: !soundEnabled,
       };
     }
   } catch {
-    // fallback to safe generic payload
+    // Fallback to safe PII-free generic payload
+  }
+
+  const notificationOptions = {
+    body: payload.body,
+    icon: "/icon-192.png",
+    badge: "/icon-192.png",
+    tag: payload.tag,
+    renotify: true,
+    silent: payload.silent,
+    data: {
+      actionUrl: payload.actionUrl,
+      eventType: payload.eventType,
+    },
+  };
+  if (payload.vibrationEnabled && payload.vibrate.length > 0) {
+    notificationOptions.vibrate = payload.vibrate;
   }
 
   event.waitUntil(
-    self.registration.showNotification(payload.title, {
-      body: payload.body,
-      icon: "/icon-192.png",
-      badge: "/icon-192.png",
-      tag: payload.tag,
-      data: { actionUrl: payload.actionUrl },
-    }),
+    Promise.all([
+      self.registration.showNotification(payload.title, notificationOptions),
+      self.clients
+        .matchAll({ type: "window", includeUncontrolled: true })
+        .then((clients) => {
+          for (const client of clients) {
+            if (client.url.startsWith(self.location.origin)) {
+              try {
+                client.postMessage({
+                  type: "ADMIN_PUSH_RECEIVED",
+                  payload: {
+                    title: payload.title,
+                    body: payload.body,
+                    actionUrl: payload.actionUrl,
+                    tag: payload.tag,
+                    eventType: payload.eventType,
+                    soundEnabled: payload.soundEnabled,
+                    vibrationEnabled: payload.vibrationEnabled,
+                  },
+                });
+              } catch {
+                // Ignore client messaging failure
+              }
+            }
+          }
+        })
+        .catch(() => {}),
+    ]),
   );
 });
 
@@ -181,11 +240,23 @@ self.addEventListener("notificationclick", (event) => {
   event.notification.close();
   const targetUrl = sanitizeAdminActionUrl(event.notification?.data?.actionUrl);
   event.waitUntil(
-    self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((clients) => {
+    self.clients.matchAll({ type: "window", includeUncontrolled: true }).then(async (clients) => {
       for (const client of clients) {
         if ("focus" in client && client.url.startsWith(self.location.origin)) {
+          try {
+            client.postMessage({
+              type: "ADMIN_NOTIFICATION_NAVIGATE",
+              actionUrl: targetUrl,
+            });
+          } catch {
+            // Fall through to navigate/focus
+          }
           if ("navigate" in client) {
-            client.navigate(targetUrl).catch(() => {});
+            try {
+              await client.navigate(targetUrl);
+            } catch {
+              // SPA message already triggered navigation
+            }
           }
           return client.focus();
         }

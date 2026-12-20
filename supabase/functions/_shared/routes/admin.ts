@@ -27,6 +27,7 @@ import {
   deriveDeviceLabel,
   formatCampaignSummary,
   formatNotificationEvent,
+  sendAdminTestPushNotification,
   validatePushEndpointUrl,
   validatePushKeys,
 } from "../notifications.ts";
@@ -1394,22 +1395,42 @@ export function registerAdminRoutes(router: EdgeRouter, sql: SqlClient) {
 
   router.get("/api/v1/admin/me/push-devices", async (ctx) => {
     const admin = requireAdmin(ctx);
+    const since24h = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
     const rows = await sql`
-      SELECT id, device_label, payment_alerts_enabled, status, last_success_at, created_at, updated_at
+      SELECT id, endpoint, device_label, payment_alerts_enabled, sound_enabled, vibration_enabled,
+             status, failure_count, last_error, last_success_at, created_at, updated_at
       FROM public.admin_push_subscriptions
       WHERE admin_id = ${admin.id} AND status = 'active'
       ORDER BY id DESC
+    `;
+    const [queueStats] = await sql`
+      SELECT
+        count(*) FILTER (WHERE status IN ('pending', 'processing'))::int AS pending_count,
+        count(*) FILTER (WHERE status = 'sent' AND sent_at >= ${since24h})::int AS sent_24h,
+        count(*) FILTER (WHERE status IN ('failed', 'expired') AND updated_at >= ${since24h})::int AS failed_24h
+      FROM public.admin_push_jobs
+      WHERE admin_id = ${admin.id}
     `;
     return {
       webPush: {
         configured: Boolean(ctx.config.webPush.configured && ctx.config.webPush.publicKey),
         publicKey: ctx.config.webPush.publicKey || null,
       },
+      queueStats: {
+        pending: Number(queueStats?.pending_count || 0),
+        sent24h: Number(queueStats?.sent_24h || 0),
+        failed24h: Number(queueStats?.failed_24h || 0),
+      },
       devices: rows.map((r) => ({
         id: Number(r.id),
+        endpoint: String(r.endpoint),
         deviceLabel: String(r.device_label || "Admin Device"),
         paymentAlertsEnabled: Boolean(r.payment_alerts_enabled),
+        soundEnabled: r.sound_enabled !== false,
+        vibrationEnabled: r.vibration_enabled !== false,
         status: String(r.status),
+        failureCount: Number(r.failure_count || 0),
+        lastError: String(r.last_error || ""),
         lastSuccessAt: r.last_success_at ? String(r.last_success_at) : null,
         createdAt: String(r.created_at),
       })),
@@ -1424,6 +1445,8 @@ export function registerAdminRoutes(router: EdgeRouter, sql: SqlClient) {
         keys: z.object({ p256dh: z.string().min(16).max(512), auth: z.string().min(8).max(256) }),
         deviceLabel: z.string().trim().max(120).optional(),
         paymentAlertsEnabled: z.boolean().optional().default(true),
+        soundEnabled: z.boolean().optional().default(true),
+        vibrationEnabled: z.boolean().optional().default(true),
       })
       .parse(ctx.body);
     const safeEndpoint = validatePushEndpointUrl(data.endpoint);
@@ -1433,10 +1456,12 @@ export function registerAdminRoutes(router: EdgeRouter, sql: SqlClient) {
     const [saved] = await sql`
       INSERT INTO public.admin_push_subscriptions (
         admin_id, endpoint, p256dh_key, auth_key, user_agent, device_label,
-        payment_alerts_enabled, status, failure_count, last_error, created_at, updated_at
+        payment_alerts_enabled, sound_enabled, vibration_enabled,
+        status, failure_count, last_error, created_at, updated_at
       ) VALUES (
         ${admin.id}, ${safeEndpoint}, ${data.keys.p256dh}, ${data.keys.auth},
         ${ctx.userAgent.slice(0, 240)}, ${label}, ${data.paymentAlertsEnabled},
+        ${data.soundEnabled}, ${data.vibrationEnabled},
         'active', 0, '', ${nowIso}, ${nowIso}
       )
       ON CONFLICT (endpoint) DO UPDATE SET
@@ -1446,21 +1471,72 @@ export function registerAdminRoutes(router: EdgeRouter, sql: SqlClient) {
         user_agent = EXCLUDED.user_agent,
         device_label = EXCLUDED.device_label,
         payment_alerts_enabled = EXCLUDED.payment_alerts_enabled,
+        sound_enabled = EXCLUDED.sound_enabled,
+        vibration_enabled = EXCLUDED.vibration_enabled,
         status = 'active',
         failure_count = 0,
         last_error = '',
         updated_at = EXCLUDED.updated_at
-      RETURNING id, device_label, payment_alerts_enabled, status
+      RETURNING id, endpoint, device_label, payment_alerts_enabled, sound_enabled, vibration_enabled, status
     `;
     return {
       ok: true,
       device: {
         id: Number(saved.id),
+        endpoint: String(saved.endpoint),
         deviceLabel: String(saved.device_label),
         paymentAlertsEnabled: Boolean(saved.payment_alerts_enabled),
+        soundEnabled: saved.sound_enabled !== false,
+        vibrationEnabled: saved.vibration_enabled !== false,
         status: String(saved.status),
       },
     };
+  });
+
+  router.patch("/api/v1/admin/me/push-preferences", async (ctx) => {
+    const admin = requireAdmin(ctx);
+    const data = z
+      .object({
+        endpoint: z.string().trim().max(2048).optional(),
+        paymentAlertsEnabled: z.boolean().optional(),
+        soundEnabled: z.boolean().optional(),
+        vibrationEnabled: z.boolean().optional(),
+      })
+      .parse(ctx.body || {});
+    const nowIso = new Date().toISOString();
+    if (data.endpoint) {
+      await sql`
+        UPDATE public.admin_push_subscriptions
+        SET payment_alerts_enabled = COALESCE(${data.paymentAlertsEnabled ?? null}, payment_alerts_enabled),
+            sound_enabled = COALESCE(${data.soundEnabled ?? null}, sound_enabled),
+            vibration_enabled = COALESCE(${data.vibrationEnabled ?? null}, vibration_enabled),
+            updated_at = ${nowIso}
+        WHERE admin_id = ${admin.id} AND endpoint = ${data.endpoint} AND status = 'active'
+      `;
+    } else {
+      await sql`
+        UPDATE public.admin_push_subscriptions
+        SET payment_alerts_enabled = COALESCE(${data.paymentAlertsEnabled ?? null}, payment_alerts_enabled),
+            sound_enabled = COALESCE(${data.soundEnabled ?? null}, sound_enabled),
+            vibration_enabled = COALESCE(${data.vibrationEnabled ?? null}, vibration_enabled),
+            updated_at = ${nowIso}
+        WHERE admin_id = ${admin.id} AND status = 'active'
+      `;
+    }
+    return { ok: true };
+  });
+
+  router.post("/api/v1/admin/me/push-test", async (ctx) => {
+    const admin = requireAdmin(ctx);
+    const data = z
+      .object({
+        endpoint: z.string().trim().max(2048).optional(),
+      })
+      .parse(ctx.body || {});
+    const result = await sendAdminTestPushNotification(sql, ctx.config, admin, {
+      endpoint: data.endpoint,
+    });
+    return result;
   });
 
   router.post("/api/v1/admin/me/push-unsubscribe", async (ctx) => {

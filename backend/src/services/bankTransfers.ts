@@ -891,7 +891,7 @@ export function createGuestPaymentRequestLocal(
         category: "payment_request",
         title: notifTitle,
         body: notifBody,
-        actionUrl: "/payments",
+        actionUrl: `/payments?ref=${encodeURIComponent(paymentReference)}`,
         entityType: "bank_transfer_payment",
         entityId: String(created.id),
         createdAt: nowIso,

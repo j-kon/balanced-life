@@ -27,7 +27,11 @@ import {
   processEmailWebhookEvent,
   verifyEmailUnsubscribeToken,
 } from "../services/emailQueue.js";
-import { getNotificationPreferences } from "../services/notifications.js";
+import {
+  enqueueAdminPaymentRequestPushJobsLocal,
+  getNotificationPreferences,
+  processAdminPushQueueBatchLocal,
+} from "../services/notifications.js";
 import { getAppSettings } from "../services/settings.js";
 import { hasPremiumAccess } from "../services/subscriptions.js";
 import {
@@ -141,11 +145,30 @@ export function registerPublicRoutes(
         confirmAlreadyTransferred: z.boolean().optional(),
       })
       .parse(req.body || {});
-    return createGuestPaymentRequestLocal(store, {
+    const created = createGuestPaymentRequestLocal(store, {
       ...data,
       user: req.user ?? null,
       ip: req.ip,
     });
+    if (!created.reused) {
+      try {
+        enqueueAdminPaymentRequestPushJobsLocal(store, {
+          paymentId: created.paymentId,
+          paymentReference: created.paymentReference,
+          country: created.country,
+          currency: created.currency,
+          requiresManualReconciliation: created.requiresManualReconciliation,
+        });
+        await processAdminPushQueueBatchLocal(store, pushProvider, {
+          paymentId: created.paymentId,
+          limit: 100,
+          maxBatches: 10,
+        });
+      } catch {
+        // Never block guest payment submission on push delivery errors
+      }
+    }
+    return created;
   });
 
   app.get(prefix + "/online-access/payment-requests/status", async (req) => {

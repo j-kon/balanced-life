@@ -3,6 +3,8 @@ import { Link, useNavigate } from "react-router-dom";
 import {
   AlertTriangle,
   Bell,
+  BellRing,
+  CheckCircle2,
   Copy,
   Download,
   KeyRound,
@@ -13,12 +15,20 @@ import {
   UserCog,
   UserPlus,
   Users,
+  Vibrate,
+  Volume2,
 } from "lucide-react";
 import { api } from "../api";
 import { Empty, ErrorBox, Loading } from "../components/Common";
 import { useAdminPwa } from "../components/AdminPwaManager";
 import { useAdminAuth } from "../context/AdminAuthContext";
 import {
+  getAdminNotificationPermission,
+  getCurrentAdminPushSubscription,
+  getLocalAlertPrefs,
+  isAdminPushSupported,
+  playAdminAlertFeedback,
+  setLocalAlertPrefs,
   subscribeAdminPushNotifications,
   unsubscribeCurrentAdminBrowserPush,
 } from "../utils/adminPwa";
@@ -58,7 +68,7 @@ type StaffResponse = {
 export function ActivitySecurityPage() {
   const { admin, unusedRecoveryCodesCount, refresh, toast, hasPermission } =
     useAdminAuth();
-  const { isStandalone, promptInstall, openInstallGuide } = useAdminPwa();
+  const { isStandalone, platform, promptInstall, openInstallGuide } = useAdminPwa();
   const navigate = useNavigate();
   const canAudit = hasPermission("audit.read");
   const isOwner = admin?.role === "owner";
@@ -82,14 +92,45 @@ export function ActivitySecurityPage() {
   const [rotateOtp, setRotateOtp] = useState("");
 
   // Admin Push Notifications state
-  const [pushDevicesCount, setPushDevicesCount] = useState(0);
+  const [pushDevices, setPushDevices] = useState<
+    Array<{
+      id: number;
+      endpoint?: string;
+      deviceLabel: string;
+      paymentAlertsEnabled: boolean;
+      soundEnabled?: boolean;
+      vibrationEnabled?: boolean;
+      status: string;
+      lastSuccessAt: string | null;
+      lastError?: string;
+    }>
+  >([]);
+  const [pushVapidConfigured, setPushVapidConfigured] = useState(true);
+  const [pushQueueStats, setPushQueueStats] = useState<{
+    pending: number;
+    sent24h: number;
+    failed24h: number;
+  }>({ pending: 0, sent24h: 0, failed24h: 0 });
+  const [currentDeviceEndpoint, setCurrentDeviceEndpoint] = useState<string | null>(null);
+  const [notificationPermission, setNotificationPermission] = useState<
+    NotificationPermission | "unsupported"
+  >(() => getAdminNotificationPermission());
+  const [alertPrefs, setAlertPrefs] = useState(() => getLocalAlertPrefs());
   const [pushBusy, setPushBusy] = useState(false);
+  const [pushTestBusy, setPushTestBusy] = useState(false);
   const [pushError, setPushError] = useState("");
-  const pushSupported =
-    typeof window !== "undefined" &&
-    "serviceWorker" in navigator &&
-    "PushManager" in window &&
-    typeof Notification !== "undefined";
+  const [pushTestResult, setPushTestResult] = useState<{
+    ok: boolean;
+    message: string;
+  } | null>(null);
+  const pushSupported = isAdminPushSupported();
+  const pushDevicesCount = pushDevices.length;
+  const isCurrentDeviceRegistered = Boolean(
+    notificationPermission === "granted" &&
+      currentDeviceEndpoint &&
+      pushDevices.some((d) => d.endpoint === currentDeviceEndpoint && d.status === "active"),
+  );
+  const isIosBrowserNotInstalled = platform === "ios" && !isStandalone;
 
   // Audit Activity state
   const [auditData, setAuditData] = useState<ActivityResponse | null>(null);
@@ -151,9 +192,45 @@ export function ActivitySecurityPage() {
   }, [isOwner]);
 
   const loadPushDevices = useCallback(async () => {
+    setNotificationPermission(getAdminNotificationPermission());
     try {
-      const res = await api<{ devices: Array<{ id: number }> }>("/admin/me/push-devices");
-      setPushDevicesCount((res.devices || []).length);
+      const [res, localSub] = await Promise.all([
+        api<{
+          webPush?: { configured: boolean; publicKey: string | null };
+          queueStats?: { pending: number; sent24h: number; failed24h: number };
+          devices: Array<{
+            id: number;
+            endpoint?: string;
+            deviceLabel: string;
+            paymentAlertsEnabled: boolean;
+            soundEnabled?: boolean;
+            vibrationEnabled?: boolean;
+            status: string;
+            lastSuccessAt: string | null;
+            lastError?: string;
+          }>;
+        }>("/admin/me/push-devices"),
+        getCurrentAdminPushSubscription(),
+      ]);
+      const list = res.devices || [];
+      setPushDevices(list);
+      if (typeof res.webPush?.configured === "boolean") {
+        setPushVapidConfigured(res.webPush.configured);
+      }
+      if (res.queueStats) {
+        setPushQueueStats(res.queueStats);
+      }
+      const endpoint = localSub?.endpoint || null;
+      setCurrentDeviceEndpoint(endpoint);
+      const matched = endpoint ? list.find((d) => d.endpoint === endpoint) : null;
+      if (matched) {
+        const synced = {
+          soundEnabled: matched.soundEnabled !== false,
+          vibrationEnabled: matched.vibrationEnabled !== false,
+        };
+        setAlertPrefs(synced);
+        setLocalAlertPrefs(synced);
+      }
     } catch {
       // ignore if unavailable
     }
@@ -217,6 +294,7 @@ export function ActivitySecurityPage() {
   async function enablePushAlerts() {
     setPushBusy(true);
     setPushError("");
+    setPushTestResult(null);
     try {
       const keyRes = await api<{ configured: boolean; publicKey: string }>(
         "/admin/me/push-public-key",
@@ -226,10 +304,11 @@ export function ActivitySecurityPage() {
           "Web Push VAPID keys are not configured on the server yet. Email alerts remain active.",
         );
       }
-      await subscribeAdminPushNotifications(keyRes.publicKey);
+      await subscribeAdminPushNotifications(keyRes.publicKey, alertPrefs);
       await loadPushDevices();
       toast("Payment push alerts enabled for this device.");
     } catch (err) {
+      setNotificationPermission(getAdminNotificationPermission());
       setPushError((err as Error).message || "Could not enable push alerts.");
     } finally {
       setPushBusy(false);
@@ -239,6 +318,7 @@ export function ActivitySecurityPage() {
   async function disablePushAlerts() {
     setPushBusy(true);
     setPushError("");
+    setPushTestResult(null);
     try {
       const endpoint = await unsubscribeCurrentAdminBrowserPush();
       if (endpoint) {
@@ -250,6 +330,63 @@ export function ActivitySecurityPage() {
       setPushError((err as Error).message || "Could not disable push alerts.");
     } finally {
       setPushBusy(false);
+    }
+  }
+
+  async function updateAlertPref(patch: {
+    soundEnabled?: boolean;
+    vibrationEnabled?: boolean;
+  }) {
+    const next = { ...alertPrefs, ...patch };
+    setAlertPrefs(next);
+    setLocalAlertPrefs(next);
+    if (next.soundEnabled || next.vibrationEnabled) {
+      playAdminAlertFeedback(next);
+    }
+    try {
+      await api(
+        "/admin/me/push-preferences",
+        {
+          endpoint: currentDeviceEndpoint || undefined,
+          soundEnabled: next.soundEnabled,
+          vibrationEnabled: next.vibrationEnabled,
+        },
+        "PATCH",
+      );
+    } catch {
+      // Local preference saved even if device isn't subscribed yet
+    }
+  }
+
+  async function sendTestPush() {
+    setPushTestBusy(true);
+    setPushError("");
+    setPushTestResult(null);
+    try {
+      const res = await api<{
+        ok: boolean;
+        configured: boolean;
+        targetedDevices: number;
+        sent: number;
+        retried: number;
+        failed: number;
+        expired: number;
+        message: string;
+      }>("/admin/me/push-test", {
+        endpoint: currentDeviceEndpoint || undefined,
+      });
+      setPushTestResult({ ok: Boolean(res.ok), message: res.message });
+      if (res.ok) {
+        playAdminAlertFeedback(alertPrefs);
+        toast(res.message);
+      }
+      await loadPushDevices();
+    } catch (err) {
+      const msg = (err as Error).message || "Could not send test notification.";
+      setPushTestResult({ ok: false, message: msg });
+      setPushError(msg);
+    } finally {
+      setPushTestBusy(false);
     }
   }
 
@@ -576,24 +713,102 @@ export function ActivitySecurityPage() {
         </div>
       </div>
 
-      {/* Phase 7: Admin PWA & Optional Payment Push Alerts */}
-      <div className="panel stack" data-testid="admin-pwa-settings-card">
+      {/* Phase 7: Admin PWA & Real-Time Payment Push Alerts */}
+      <div
+        className="panel stack"
+        id="push-alerts"
+        data-testid="admin-pwa-settings-card"
+      >
         <div className="section-title" style={{ margin: 0 }}>
           <div>
             <h2>
               <Smartphone size={20} /> Admin Mobile App (PWA) &amp; Payment Alerts
             </h2>
             <p className="muted" style={{ margin: 0 }}>
-              Install Balanced Life Admin separately from the reader app. Push
-              alerts notify you when a new payment awaits verification without
-              showing customer emails or financial details on the lock screen.
+              Receive instant push alerts whenever a reader submits{" "}
+              <strong>I&apos;ve Made Payment</strong> (Nigeria, USA, or UK) —
+              even when the app is closed. Customer emails, names, and receipts
+              are never shown on the lock screen.
             </p>
           </div>
-          <span className="pill">
-            {isStandalone ? "Installed App" : "Browser Mode"}
-          </span>
+          <div className="admin-chip-row">
+            <span className="pill">
+              {isStandalone ? "Installed App" : "Browser Mode"}
+            </span>
+            <span
+              className={`admin-status-chip ${
+                isCurrentDeviceRegistered
+                  ? "verified"
+                  : notificationPermission === "denied"
+                    ? "rejected"
+                    : "warning"
+              }`}
+              data-testid="push-current-device-status"
+            >
+              {isCurrentDeviceRegistered
+                ? "Enabled on this device"
+                : notificationPermission === "denied"
+                  ? "Blocked in browser settings"
+                  : isIosBrowserNotInstalled
+                    ? "Install App First (iPhone)"
+                    : "Not enabled on this device"}
+            </span>
+          </div>
         </div>
+
+        <div className="admin-push-meta-bar">
+          <span>
+            Active devices on your account: <strong>{pushDevicesCount}</strong>
+          </span>
+          <span>
+            Push service:{" "}
+            <strong>
+              {pushVapidConfigured ? "Ready (VAPID active)" : "Not configured"}
+            </strong>
+          </span>
+          {(pushQueueStats.sent24h > 0 ||
+            pushQueueStats.pending > 0 ||
+            pushQueueStats.failed24h > 0) && (
+            <span>
+              24h delivery: <strong>{pushQueueStats.sent24h}</strong> sent
+              {pushQueueStats.pending > 0
+                ? ` · ${pushQueueStats.pending} queued`
+                : ""}
+              {pushQueueStats.failed24h > 0
+                ? ` · ${pushQueueStats.failed24h} failed/expired`
+                : ""}
+            </span>
+          )}
+        </div>
+
+        {notificationPermission === "denied" && (
+          <div className="notice" role="alert">
+            <AlertTriangle size={16} aria-hidden="true" />
+            <span>
+              Notifications are blocked for this site. Open your browser or phone
+              notification settings for Balanced Life Admin, allow notifications,
+              then tap <strong>Enable Alerts on This Device</strong> again.
+            </span>
+          </div>
+        )}
+
         <ErrorBox message={pushError} />
+
+        {pushTestResult && (
+          <div
+            className={`notice${pushTestResult.ok ? " success" : ""}`}
+            role="status"
+            data-testid="push-test-result"
+          >
+            {pushTestResult.ok ? (
+              <CheckCircle2 size={16} aria-hidden="true" />
+            ) : (
+              <AlertTriangle size={16} aria-hidden="true" />
+            )}
+            <span>{pushTestResult.message}</span>
+          </div>
+        )}
+
         <div className="actions">
           {!isStandalone && (
             <button
@@ -615,20 +830,32 @@ export function ActivitySecurityPage() {
             <>
               <button
                 type="button"
-                className="button outline small"
+                className={isCurrentDeviceRegistered ? "button outline small" : "button small"}
                 disabled={pushBusy}
+                data-testid="push-enable-button"
                 onClick={() => void enablePushAlerts()}
               >
                 <Bell size={15} />{" "}
-                {pushDevicesCount > 0
-                  ? `Payment Alerts Active (${pushDevicesCount})`
-                  : "Enable Payment Push Alerts"}
+                {isCurrentDeviceRegistered
+                  ? "Refresh Alerts on This Device"
+                  : "Enable Alerts on This Device"}
               </button>
-              {pushDevicesCount > 0 && (
+              <button
+                type="button"
+                className="button outline small"
+                disabled={pushTestBusy || pushDevicesCount === 0}
+                data-testid="push-test-button"
+                onClick={() => void sendTestPush()}
+              >
+                <BellRing size={15} />{" "}
+                {pushTestBusy ? "Sending Test..." : "Send Test Notification"}
+              </button>
+              {isCurrentDeviceRegistered && (
                 <button
                   type="button"
-                  className="button outline small"
+                  className="button outline small danger-outline"
                   disabled={pushBusy}
+                  data-testid="push-disable-button"
                   onClick={() => void disablePushAlerts()}
                 >
                   Disable Alerts on This Device
@@ -640,6 +867,78 @@ export function ActivitySecurityPage() {
               Push alerts are unavailable in this browser; email alerts remain active.
             </span>
           )}
+        </div>
+
+        <div className="admin-push-prefs-row">
+          <label className="admin-push-toggle">
+            <input
+              type="checkbox"
+              data-testid="push-sound-toggle"
+              checked={alertPrefs.soundEnabled}
+              onChange={(e) =>
+                void updateAlertPref({ soundEnabled: e.target.checked })
+              }
+            />
+            <Volume2 size={15} aria-hidden="true" />
+            <span>Notification sound</span>
+          </label>
+          <label className="admin-push-toggle">
+            <input
+              type="checkbox"
+              data-testid="push-vibration-toggle"
+              checked={alertPrefs.vibrationEnabled}
+              onChange={(e) =>
+                void updateAlertPref({ vibrationEnabled: e.target.checked })
+              }
+            />
+            <Vibrate size={15} aria-hidden="true" />
+            <span>Vibration (where supported)</span>
+          </label>
+        </div>
+
+        <div
+          className="admin-install-guide-grid"
+          data-testid="push-install-guide-cards"
+        >
+          <div className="admin-sub-panel stack" style={{ gap: 6 }}>
+            <strong style={{ fontSize: "0.9rem" }}>
+              iPhone Setup (iOS 16.4+ Safari)
+            </strong>
+            <ol className="admin-install-steps" style={{ margin: 0 }}>
+              <li>Open Balanced Life Admin in Safari.</li>
+              <li>
+                Tap <strong>Share</strong> and choose{" "}
+                <strong>Add to Home Screen</strong>.
+              </li>
+              <li>
+                Open <strong>BL Admin</strong> from your Home Screen and sign in.
+              </li>
+              <li>
+                Return here and tap <strong>Enable Alerts on This Device</strong>.
+              </li>
+            </ol>
+          </div>
+          <div className="admin-sub-panel stack" style={{ gap: 6 }}>
+            <strong style={{ fontSize: "0.9rem" }}>
+              Android Setup (Chrome / Edge)
+            </strong>
+            <ol className="admin-install-steps" style={{ margin: 0 }}>
+              <li>
+                Tap <strong>Install Admin App</strong> (or browser menu →{" "}
+                <strong>Install app</strong>).
+              </li>
+              <li>
+                Launch <strong>BL Admin</strong> from your Home Screen.
+              </li>
+              <li>
+                Tap <strong>Enable Alerts on This Device</strong> and tap{" "}
+                <strong>Allow</strong>.
+              </li>
+              <li>
+                Tap <strong>Send Test Notification</strong> to confirm alerts work.
+              </li>
+            </ol>
+          </div>
         </div>
       </div>
 

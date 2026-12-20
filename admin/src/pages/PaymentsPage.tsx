@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Link } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 import { CheckCircle2, CreditCard, Landmark, Search } from "lucide-react";
 import { useAdminAuth } from "../context/AdminAuthContext";
 import { ConfirmDialog, Empty, ErrorBox, PaginationBar } from "../components/Common";
@@ -46,6 +46,8 @@ export function PaymentsPage({
   onRefresh?: () => void;
 }) {
   const { hasPermission } = useAdminAuth();
+  const [searchParams] = useSearchParams();
+  const deepLinkRef = (searchParams.get("ref") || "").trim();
   const canWriteDigital = hasPermission("digital_orders.write");
   const canWritePayments = hasPermission("payments.write");
 
@@ -241,6 +243,7 @@ export function PaymentsPage({
       <PendingPaymentsQueue
         items={data.pendingPayments || []}
         title="Pending Online Access Payments"
+        initialReference={deepLinkRef}
         onUpdated={() => {
           setTransferQueueRefreshNonce((n) => n + 1);
           onRefresh?.();

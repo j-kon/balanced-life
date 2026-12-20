@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState, type ReactNode } from "react";
-import { Navigate, Route, Routes, useNavigate } from "react-router-dom";
+import { Navigate, Route, Routes, useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import { CheckCircle2, X } from "lucide-react";
 import { api, invalidatePendingApiRequests, setApiSessionScope } from "./api";
 import {
@@ -9,7 +9,11 @@ import {
 } from "./context/AdminAuthContext";
 import { ThemeProvider } from "./context/ThemeContext";
 import { AdminPwaProvider } from "./components/AdminPwaManager";
-import { unsubscribeCurrentAdminBrowserPush } from "./utils/adminPwa";
+import {
+  playAdminAlertFeedback,
+  sanitizeAdminReturnPath,
+  unsubscribeCurrentAdminBrowserPush,
+} from "./utils/adminPwa";
 import { Empty, ErrorBox, Loading } from "./components/Common";
 import { useData } from "./hooks/useData";
 import { AdminShell, SECTION_TO_PATH } from "./layouts/AdminShell";
@@ -43,6 +47,16 @@ function AdminWorkspace({ section }: { section: AdminSectionId }) {
   const { data, error, reload } = useData<AdminOverviewData>("/admin/overview");
   const [busy, setBusy] = useState(false);
   const [formError, setFormError] = useState("");
+
+  useEffect(() => {
+    const onPushReceived = () => {
+      reload();
+    };
+    window.addEventListener("bl-admin-push-received", onPushReceived);
+    return () => {
+      window.removeEventListener("bl-admin-push-received", onPushReceived);
+    };
+  }, [reload]);
 
   async function save(
     path: string,
@@ -236,9 +250,17 @@ function RequireVerifiedAdmin({
   children: ReactNode;
 }) {
   const { admin, mfaChallengeRequired } = useAdminAuth();
-  if (!admin) return <Navigate to="/login" replace />;
+  const location = useLocation();
+  const currentTarget = sanitizeAdminReturnPath(
+    `${location.pathname}${location.search || ""}`,
+  );
+  const nextQuery =
+    currentTarget && currentTarget !== "/dashboard"
+      ? `?next=${encodeURIComponent(currentTarget)}`
+      : "";
+  if (!admin) return <Navigate to={`/login${nextQuery}`} replace />;
   if (mfaChallengeRequired || (admin.mfaEnabled && !admin.mfaVerified)) {
-    return <Navigate to="/mfa-verify" replace />;
+    return <Navigate to={`/mfa-verify${nextQuery}`} replace />;
   }
   return <>{children}</>;
 }
@@ -272,6 +294,67 @@ function RootRedirect() {
     return <Navigate to="/mfa-verify" replace />;
   }
   return <Navigate to="/dashboard" replace />;
+}
+
+function LoginRedirectIfAuthenticated() {
+  const [searchParams] = useSearchParams();
+  const nextPath = sanitizeAdminReturnPath(searchParams.get("next"));
+  return <Navigate to={nextPath} replace />;
+}
+
+function AdminServiceWorkerBridge({
+  sessionReady,
+  toast,
+}: {
+  sessionReady: boolean;
+  toast: (message: string) => void;
+}) {
+  const navigate = useNavigate();
+
+  useEffect(() => {
+    if (typeof window === "undefined" || !("serviceWorker" in navigator)) return;
+    const onMessage = (event: MessageEvent) => {
+      const msg = event.data as
+        | {
+            type?: string;
+            actionUrl?: string;
+            payload?: {
+              title?: string;
+              body?: string;
+              actionUrl?: string;
+              soundEnabled?: boolean;
+              vibrationEnabled?: boolean;
+            };
+          }
+        | undefined;
+      if (!msg || typeof msg !== "object") return;
+      if (msg.type === "ADMIN_NOTIFICATION_NAVIGATE" && msg.actionUrl) {
+        const target = sanitizeAdminReturnPath(msg.actionUrl);
+        if (sessionReady) {
+          navigate(target);
+        } else {
+          navigate(`/login?next=${encodeURIComponent(target)}`);
+        }
+      } else if (msg.type === "ADMIN_PUSH_RECEIVED") {
+        playAdminAlertFeedback({
+          soundEnabled: msg.payload?.soundEnabled,
+          vibrationEnabled: msg.payload?.vibrationEnabled,
+        });
+        if (sessionReady && msg.payload?.title) {
+          toast(msg.payload.title);
+        }
+        window.dispatchEvent(
+          new CustomEvent("bl-admin-push-received", { detail: msg.payload || {} }),
+        );
+      }
+    };
+    navigator.serviceWorker.addEventListener("message", onMessage);
+    return () => {
+      navigator.serviceWorker.removeEventListener("message", onMessage);
+    };
+  }, [navigate, sessionReady, toast]);
+
+  return null;
 }
 
 export default function App() {
@@ -381,13 +464,15 @@ export default function App() {
             </div>
           )}
 
+          <AdminServiceWorkerBridge sessionReady={sessionReady} toast={toast} />
+
           <Routes>
             <Route path="/" element={<RootRedirect />} />
             <Route
               path="/login"
               element={
                 sessionReady ? (
-                  <Navigate to="/dashboard" replace />
+                  <LoginRedirectIfAuthenticated />
                 ) : (
                   <AdminLoginPage />
                 )

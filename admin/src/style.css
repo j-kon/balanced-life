@@ -678,6 +678,7 @@ footer {
   display: flex;
   flex-direction: column;
   gap: 18px;
+  min-width: 0;
 }
 .stack .button {
   align-self: flex-start;
@@ -1260,6 +1261,9 @@ label small {
   border: 1px solid var(--border);
   border-radius: 10px;
   margin-bottom: 22px;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
 }
 .panel h2 {
   font-size: 1.9rem;
@@ -3105,7 +3109,10 @@ tr:last-child td {
 }
 
 .admin-layout.admin-standalone {
+  width: 100%;
   max-width: 1320px;
+  min-width: 0;
+  box-sizing: border-box;
   margin: 24px auto 56px;
   padding: 0 28px;
 }
@@ -4194,6 +4201,10 @@ body {
   }
   .admin-layout.admin-standalone {
     display: block;
+    width: 100%;
+    max-width: 100%;
+    min-width: 0;
+    box-sizing: border-box;
     padding: 14px 14px calc(92px + env(safe-area-inset-bottom));
   }
   .admin-main {
@@ -4618,7 +4629,237 @@ body {
   background: var(--warn-bg);
 }
 
+/* Header Notification Bell & Responsive Popover */
+.admin-bell-wrap {
+  position: relative;
+}
+
+.admin-bell-btn {
+  position: relative;
+}
+
+.admin-bell-badge {
+  position: absolute;
+  top: -4px;
+  right: -4px;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--wine);
+  color: #fff;
+  font-size: 0.68rem;
+  font-weight: 700;
+  line-height: 18px;
+  text-align: center;
+  border: 2px solid var(--bg-surface);
+  pointer-events: none;
+}
+
+.admin-bell-popover {
+  position: absolute;
+  top: calc(100% + 10px);
+  right: 0;
+  width: min(360px, calc(100vw - 24px));
+  max-height: 70dvh;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  box-shadow: 0 18px 40px rgba(24, 16, 12, 0.22);
+  z-index: 80;
+  overflow: hidden;
+}
+
+.admin-bell-popover-head,
+.admin-bell-popover-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-surface-alt);
+}
+
+.admin-bell-popover-foot {
+  border-bottom: 0;
+  border-top: 1px solid var(--border);
+  flex-wrap: wrap;
+}
+
+.admin-bell-list {
+  display: grid;
+  overflow-y: auto;
+  max-height: 48dvh;
+}
+
+.admin-bell-item {
+  width: 100%;
+  text-align: left;
+  background: transparent;
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  padding: 12px 14px;
+  display: grid;
+  gap: 4px;
+  cursor: pointer;
+  color: var(--ink);
+  font: inherit;
+}
+
+.admin-bell-item:last-child {
+  border-bottom: 0;
+}
+
+.admin-bell-item.unread {
+  background: var(--bg-surface-soft);
+}
+
+.admin-bell-item:hover {
+  background: var(--bg-surface-alt);
+}
+
+.admin-bell-item-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.admin-bell-item strong {
+  font-size: 0.86rem;
+  color: var(--wine);
+}
+
+.admin-bell-item p {
+  margin: 0;
+  font-size: 0.8rem;
+  line-height: 1.4;
+  color: var(--ink-soft, var(--muted));
+  overflow-wrap: anywhere;
+}
+
+.admin-bell-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--wine);
+  flex-shrink: 0;
+}
+
+.admin-bell-empty {
+  padding: 20px 14px;
+  text-align: center;
+  font-size: 0.86rem;
+  color: var(--muted);
+}
+
+/* Dashboard Pending Payment Badge Bar */
+.admin-pending-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 14px 18px;
+}
+
+.admin-pending-banner.has-pending {
+  border-color: var(--gold);
+  background: var(--warn-bg);
+}
+
+.admin-pending-banner-copy {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  min-width: 0;
+  flex: 1 1 220px;
+}
+
+.admin-pending-count-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 11px;
+  border-radius: 999px;
+  font-size: 0.82rem;
+  font-weight: 700;
+  background: var(--bg-surface-alt);
+  color: var(--ink);
+  border: 1px solid var(--border);
+  white-space: nowrap;
+}
+
+.admin-pending-count-pill.active {
+  background: var(--wine);
+  color: #fff;
+  border-color: var(--wine);
+}
+
+/* Deep-link highlighted payment card */
+.admin-payment-card.highlighted {
+  border: 2px solid var(--gold);
+  box-shadow: 0 0 0 3px rgba(196, 154, 69, 0.2);
+}
+
+/* Push alert controls & iPhone/Android guides */
+.admin-push-meta-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px 18px;
+  font-size: 0.84rem;
+  color: var(--muted);
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--bg-surface-alt);
+  border: 1px solid var(--border);
+}
+
+.admin-push-prefs-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px 20px;
+  align-items: center;
+}
+
+.admin-push-toggle {
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.88rem;
+  cursor: pointer;
+  margin: 0;
+}
+
+.admin-push-toggle input[type="checkbox"] {
+  width: 18px;
+  height: 18px;
+  min-height: 0;
+  padding: 0;
+  margin: 0;
+  flex-shrink: 0;
+  accent-color: var(--wine);
+}
+
+.admin-install-guide-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
+  gap: 12px;
+}
+
 @media (max-width: 480px) {
+  .admin-bell-popover {
+    position: fixed;
+    top: 64px;
+    right: 12px;
+    left: 12px;
+    width: auto;
+  }
   .panel {
     padding: 16px;
   }

@@ -17,6 +17,7 @@ import { api } from "../api";
 import { AdminBrand, ErrorBox } from "../components/Common";
 import { useAdminAuth } from "../context/AdminAuthContext";
 import { generateQrSvgMarkup } from "../utils/qr";
+import { sanitizeAdminReturnPath } from "../utils/adminPwa";
 import type { PublicAdmin } from "../types";
 
 function AdminAuthLayout({
@@ -106,6 +107,8 @@ function PasswordInput({
 export function AdminLoginPage() {
   const { refresh } = useAdminAuth();
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
+  const nextPath = sanitizeAdminReturnPath(searchParams.get("next"));
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
@@ -121,12 +124,16 @@ export function AdminLoginPage() {
         nextStep: "dashboard" | "enroll_mfa" | "verify_mfa";
       }>("/admin/auth/login", { email, password });
       await refresh();
+      const nextSuffix =
+        nextPath && nextPath !== "/dashboard"
+          ? `?next=${encodeURIComponent(nextPath)}`
+          : "";
       if (res.nextStep === "verify_mfa") {
-        navigate("/mfa-verify", { replace: true });
+        navigate(`/mfa-verify${nextSuffix}`, { replace: true });
       } else if (res.nextStep === "enroll_mfa") {
         navigate("/mfa-setup", { replace: true });
       } else {
-        navigate("/dashboard", { replace: true });
+        navigate(nextPath, { replace: true });
       }
     } catch (err) {
       setError((err as Error).message);
@@ -401,6 +408,8 @@ export function AdminMfaEnrollPage() {
 export function AdminMfaChallengePage() {
   const { admin, refresh, logout } = useAdminAuth();
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
+  const nextPath = sanitizeAdminReturnPath(searchParams.get("next"));
   const [useRecovery, setUseRecovery] = useState(false);
   const [code, setCode] = useState("");
   const [recoveryCode, setRecoveryCode] = useState("");
@@ -418,7 +427,7 @@ export function AdminMfaChallengePage() {
         await api("/admin/auth/mfa/verify", { code });
       }
       await refresh();
-      navigate("/dashboard", { replace: true });
+      navigate(nextPath, { replace: true });
     } catch (err) {
       setError((err as Error).message);
     } finally {
